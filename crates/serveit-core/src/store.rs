@@ -1097,6 +1097,18 @@ impl Db {
         })
     }
 
+    /// The user abandoned a deploy that was still in flight. A deploy that already finished is
+    /// left as it is; returns whether this one was cancelled.
+    pub fn cancel_deploy(&self, id: i64) -> Result<bool> {
+        self.with(|c| {
+            Ok(c.execute(
+                "UPDATE deploys SET status = ?2, pid = NULL, port = NULL, finished_at = ?3
+                 WHERE id = ?1 AND status IN ('queued','cloning','building','starting')",
+                params![id, status::CANCELLED, now()],
+            )? > 0)
+        })
+    }
+
     /// Mark a live deploy as no longer running (e.g. it could not be restarted).
     pub fn mark_stopped(&self, deploy_id: i64, error: Option<&str>) -> Result<()> {
         self.with(|c| {

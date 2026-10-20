@@ -36,8 +36,43 @@ pub async fn trigger(state: &AppState, project_id: i64, source: &str) -> Result<
 
 /// Run an already-queued deploy in the background.
 pub fn spawn_deploy(state: &AppState, project_id: i64, deploy_id: i64) {
-    let state = state.clone();
-    tokio::spawn(async move { run(state, project_id, deploy_id).await });
+    let task_state = state.clone();
+    // Spawned and registered under one lock: the task takes the same lock to deregister itself,
+    // so it cannot finish before it is in the map and leave a stale entry.
+    let mut tasks = state.deploy_tasks.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = tokio::spawn(async move { run(task_state, project_id, deploy_id).await });
+    tasks.insert(deploy_id, handle);
+}
+
+/// The deploy is about to go live, which must not be interrupted half way. Returns false if it
+/// was cancelled just before this.
+fn commit(state: &AppState, deploy_id: i64) -> bool {
+    state.deploy_tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id).is_some()
+}
+
+/// Abandon a deploy that is still cloning, building or starting. Whatever it started is stopped
+/// and the previous release keeps serving. Once a deploy has begun going live it is too late.
+pub async fn cancel_deploy(state: &AppState, project_id: i64, deploy_id: i64) -> Result<()> {
+    let deploy = state
+        .db
+        .get_deploy(deploy_id)?
+        .filter(|d| d.project_id == project_id)
+        .context("deploy not found")?;
+    if !status::is_active(&deploy.status) {
+        bail!("only a deploy that is still in progress can be cancelled (this one is {})", deploy.status);
+    }
+    let handle = state.deploy_tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
+    let Some(handle) = handle else {
+        bail!("this deploy is already going live and can no longer be cancelled");
+    };
+    // Aborting drops the task at its next await: its build processes are killed and it lets go
+    // of the project lock. Wait for that before touching anything it might still be writing.
+    handle.abort();
+    let _ = handle.await;
+    state.runner.stop(deploy_id, STOP_GRACE).await;
+    state.db.cancel_deploy(deploy_id)?;
+    append_log(&state.paths.build_log(project_id, deploy_id), "deploy cancelled");
+    Ok(())
 }
 
 /// The variables a project's processes get. A preview runs whatever was pushed to a branch, so
@@ -82,6 +117,7 @@ async fn run(state: AppState, project_id: i64, deploy_id: i64) {
             crate::alerts::notify_deploy(&state, project_id, deploy_id, Some(&msg));
         }
     }
+    state.deploy_tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
 }
 
 pub(crate) fn git(args: &[&str]) -> Command {
@@ -178,6 +214,11 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path) 
     // ---- start next to the old release, gate on health, then swap ----
     db.set_deploy_status(deploy_id, status::STARTING)?;
     let (port, _) = start_and_gate(state, &project, deploy_id, &plan, env, log).await?;
+    if !commit(state, deploy_id) {
+        // Cancelled a moment ago: that cancel is aborting this task and cleans up after it. Wait
+        // for it rather than going on to fail the deploy over the cancelled status.
+        std::future::pending::<()>().await;
+    }
     go_live(state, project_id, deploy_id, port, &plan, log).await
 }
 
@@ -373,6 +414,31 @@ fn prune(state: &AppState, project_id: i64) {
     }
 }
 
+/// Take the project's live release down without deleting anything. The release stays the
+/// project's current one, marked stopped, so it stays down across serveit restarts until the
+/// next deploy or rollback.
+pub async fn stop_project(state: &AppState, project_id: i64) -> Result<()> {
+    let lock = state.project_lock(project_id);
+    let _guard = lock.lock().await;
+    let project = state.db.get_project(project_id)?.context("project not found")?;
+    let current = project.current_deploy_id.context("this project has no release running")?;
+    let deploy = state.db.get_deploy(current)?.context("live deploy row is missing")?;
+    if deploy.status != status::LIVE {
+        bail!("only a running project can be stopped (this one is {})", deploy.status);
+    }
+    // Stop routing to it, let accepted requests finish, then stop it. The route itself stays so
+    // the project's counters and domains do; the proxy answers 503 until it is deployed again.
+    if let Some(old) = state.proxy.set_upstream(project_id, None, None) {
+        old.wait_drained(DRAIN_TIMEOUT).await;
+    }
+    state.runner.stop(current, STOP_GRACE).await;
+    state.db.mark_stopped(current, None)?;
+    // Uptime checks skip a project with no upstream, so nothing would ever close an outage
+    // that was open when it was stopped.
+    state.db.resolve_alert("down", &format!("p:{project_id}"))?;
+    Ok(())
+}
+
 /// Stop the project's running release and remove everything it owns.
 pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     // Previews first: deleting the parent's row would cascade to theirs in the database but
@@ -429,19 +495,27 @@ pub async fn reconcile(state: &AppState) {
             return;
         }
     };
-    // Units left running by a crash that no project points at any more.
-    let keep: std::collections::HashSet<i64> =
-        projects.iter().filter_map(|p| p.current_deploy_id).collect();
+    // What to bring back: each project's current release, unless the user stopped it.
+    let mut relaunch_these = Vec::new();
+    for project in projects {
+        let Some(deploy_id) = project.current_deploy_id else {
+            continue;
+        };
+        if matches!(state.db.get_deploy(deploy_id), Ok(Some(d)) if d.stopped_on_purpose()) {
+            tracing::info!("{} was stopped; leaving it down", project.name);
+            continue;
+        }
+        relaunch_these.push((project, deploy_id));
+    }
+    // Units left running by a crash that nothing is going to relaunch.
+    let keep: std::collections::HashSet<i64> = relaunch_these.iter().map(|(_, id)| *id).collect();
     for instance in state.runner.running_instances().await {
         if !keep.contains(&instance) {
             tracing::warn!("stopping orphaned instance {instance}");
             state.runner.stop(instance, STOP_GRACE).await;
         }
     }
-    for project in projects {
-        let Some(deploy_id) = project.current_deploy_id else {
-            continue;
-        };
+    for (project, deploy_id) in relaunch_these {
         let state = state.clone();
         tokio::spawn(async move {
             let lock = state.project_lock(project.id);
@@ -519,4 +593,138 @@ async fn relaunch(state: &AppState, project: &Project, deploy_id: i64) -> Result
         .proxy
         .set_upstream(project.id, Some(Upstream::new(deploy_id, port)), plan.rate_limit);
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::test_state;
+
+    /// A project whose release `id` is live, with the proxy pointing at it.
+    fn live_project(state: &AppState, name: &str) -> (i64, i64) {
+        let project = state.db.create_project(name, "/r", "main").unwrap();
+        let deploy = state.db.create_deploy(project, "main", "manual").unwrap();
+        state.db.promote_deploy(project, deploy).unwrap();
+        state.proxy.set_upstream(project, Some(Upstream::new(deploy, 1)), None);
+        (project, deploy)
+    }
+
+    #[tokio::test]
+    async fn stopping_takes_the_app_offline_and_keeps_the_release() {
+        let state = test_state();
+        let (project, deploy) = live_project(&state, "api");
+        state.db.open_alert("down", &format!("p:{project}"), Some(project), "api is down").unwrap();
+
+        stop_project(&state, project).await.unwrap();
+
+        assert!(state.proxy.upstream_of(project).is_none(), "traffic no longer reaches it");
+        assert!(state.proxy.stats_of(project).is_some(), "but its route and counters stay");
+        let row = state.db.get_deploy(deploy).unwrap().unwrap();
+        assert!(row.stopped_on_purpose(), "{row:?}");
+        assert_eq!(state.db.get_project(project).unwrap().unwrap().current_deploy_id, Some(deploy));
+        assert!(state.db.firing_alerts().unwrap().is_empty(), "an open outage is closed");
+
+        let again = stop_project(&state, project).await.unwrap_err();
+        assert!(format!("{again:#}").contains("stopped"), "{again:#}");
+    }
+
+    #[tokio::test]
+    async fn a_restart_leaves_a_stopped_project_down_but_retries_a_failed_relaunch() {
+        let state = test_state();
+        let (kept_down, kept_deploy) = live_project(&state, "kept-down");
+        let (_, failed_deploy) = live_project(&state, "failed");
+        stop_project(&state, kept_down).await.unwrap();
+        // What a relaunch that could not start leaves behind.
+        state.db.mark_stopped(failed_deploy, Some("boom")).unwrap();
+
+        reconcile(&state).await;
+
+        // The failed one is attempted again (this one has no plan to start, so it fails
+        // differently); the stopped one is not touched.
+        for _ in 0..100 {
+            let error = state.db.get_deploy(failed_deploy).unwrap().unwrap().error;
+            if error.as_deref() != Some("boom") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let retried = state.db.get_deploy(failed_deploy).unwrap().unwrap();
+        assert_ne!(retried.error.as_deref(), Some("boom"), "a failed relaunch is retried");
+        let untouched = state.db.get_deploy(kept_deploy).unwrap().unwrap();
+        assert!(untouched.stopped_on_purpose(), "{untouched:?}");
+        assert!(state.proxy.upstream_of(kept_down).is_none());
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_build_kills_it_and_leaves_the_project_free_to_deploy_again() {
+        let state = test_state();
+        let repo = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(
+            repo.path().join("serveit.toml"),
+            "[app]\nstart = \"sleep 60\"\n[build]\ncommands = [\"echo $$ > building.pid; sleep 60\"]\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "x"]);
+        let project = state.db.create_project("slow", &repo.path().to_string_lossy(), "main").unwrap();
+
+        let deploy = trigger(&state, project, "test").await.unwrap();
+        let pidfile = state.paths.release_dir(project, deploy).join("building.pid");
+        let mut pid = String::new();
+        for _ in 0..300 {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                pid = text.trim().to_string();
+                if !pid.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!pid.is_empty(), "the build started: {:?}", state.db.get_deploy(deploy).unwrap());
+        assert!(alive(&pid));
+
+        cancel_deploy(&state, project, deploy).await.unwrap();
+
+        assert_eq!(state.db.get_deploy(deploy).unwrap().unwrap().status, status::CANCELLED);
+        for _ in 0..100 {
+            if !alive(&pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive(&pid), "the build process is gone");
+        assert!(state.project_lock(project).try_lock().is_ok(), "the project lock was released");
+        assert!(state.deploy_tasks.lock().unwrap().is_empty());
+        assert!(state.db.get_project(project).unwrap().unwrap().current_deploy_id.is_none());
+        let again = cancel_deploy(&state, project, deploy).await.unwrap_err();
+        assert!(format!("{again:#}").contains("in progress"), "{again:#}");
+    }
+
+    #[tokio::test]
+    async fn a_deploy_that_has_started_going_live_cannot_be_cancelled() {
+        let state = test_state();
+        let project = state.db.create_project("api", "/r", "main").unwrap();
+        let deploy = state.db.create_deploy(project, "main", "manual").unwrap();
+        state.db.set_deploy_status(deploy, status::STARTING).unwrap();
+        // No registered task: it has passed `commit` (or never had one).
+        let err = cancel_deploy(&state, project, deploy).await.unwrap_err();
+        assert!(format!("{err:#}").contains("going live"), "{err:#}");
+        assert_eq!(state.db.get_deploy(deploy).unwrap().unwrap().status, status::STARTING);
+        assert!(!commit(&state, deploy), "and nothing is left to commit");
+    }
 }

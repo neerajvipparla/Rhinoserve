@@ -268,6 +268,8 @@ pub fn project(v: &ProjectPage) -> Markup {
     let busy = v.deploys.iter().any(|d| status::is_active(&d.status));
     let current = v.deploys.iter().find(|d| Some(d.id) == p.current_deploy_id);
     let live = current.filter(|d| d.status == status::LIVE);
+    let stopped = current.is_some_and(|d| d.status == status::STOPPED);
+    let stopped_on_purpose = current.is_some_and(|d| d.stopped_on_purpose());
     page(&p.name, Some(v.user), Nav::Projects, busy, html! {
         @match v.parent {
             Some(parent) => { a.crumb href=(format!("/projects/{}", parent.id)) { (icon("back")) (parent.name) } }
@@ -278,13 +280,20 @@ pub fn project(v: &ProjectPage) -> Markup {
                 div.row {
                     h1 { (p.name) }
                     @if let Some(d) = current { (status_badge(&d.status)) }
-                    @if v.uptime.down_alert { span.badge.destructive data-health="down" { span.dot.down {} "down" } }
+                    @if stopped {}
+                    @else if v.uptime.down_alert { span.badge.destructive data-health="down" { span.dot.down {} "down" } }
                     @else if v.uptime.last.as_ref().is_some_and(|c| c.ok) { span.badge.success data-health="up" { span.dot.up {} "up" } }
                 }
                 p.muted { span.mono { (p.repo_url) } " · branch " code { (p.branch) } }
             }
             div.actions {
                 a.btn.outline href=(format!("/projects/{}/logs", p.id)) { (icon("terminal")) "Logs" }
+                @if live.is_some() {
+                    form method="post" action=(format!("/projects/{}/stop", p.id))
+                        onsubmit="return confirm('Stop this project? Its app goes offline until you deploy again.')" {
+                        button.btn.outline type="submit" { (icon("stop")) "Stop" }
+                    }
+                }
                 form method="post" action=(format!("/projects/{}/deploy", p.id)) {
                     button.btn type="submit" { (icon("play")) "Deploy " (p.branch) }
                 }
@@ -292,6 +301,9 @@ pub fn project(v: &ProjectPage) -> Markup {
         }
         @if let Some(parent) = v.parent {
             div style="margin-bottom:16px" { (alert("", &format!("Branch preview of {}. It follows {} and gets the parent's preview variables.", parent.name, p.branch))) }
+        }
+        @if stopped_on_purpose {
+            div style="margin-bottom:16px" { (alert("", "Stopped. Nothing is served until you deploy again.")) }
         }
         @if let Some(e) = v.error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
         @if let Some(n) = v.note { div style="margin-bottom:16px" { (alert("success", n)) } }
@@ -326,6 +338,12 @@ pub fn project(v: &ProjectPage) -> Markup {
                                     td.muted { (d.source) }
                                     td.muted.nowrap { (fmt_ts(d.created_at)) }
                                     td.num {
+                                        @if status::is_active(&d.status) {
+                                            form method="post" action=(format!("/projects/{}/deploys/{}/cancel", p.id, d.id))
+                                                onsubmit="return confirm('Cancel this deploy? The build is stopped and the current release keeps running.')" {
+                                                button.btn.outline.sm type="submit" { (icon("stop")) "Cancel" }
+                                            }
+                                        }
                                         @if v.rollbackable.contains(&d.id) {
                                             form method="post" action=(format!("/projects/{}/rollback/{}", p.id, d.id))
                                                 onsubmit="return confirm('Switch traffic back to this release?')" {
@@ -672,7 +690,7 @@ const LOG_JS: &str = r#"
     else if(['queued','cloning','building','starting'].indexOf(s)>=0)c='badge warning';
     st.innerHTML='<span class="'+c+'"></span>'; st.firstChild.textContent=s;
   });
-  es.addEventListener('done',function(){ es.close(); });
+  es.addEventListener('done',function(){ es.close(); var c=document.getElementById('cancel'); if(c) c.remove(); });
 })();
 "#;
 
@@ -686,6 +704,12 @@ pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
                 p.muted { code { (short(&d.commit_sha)) } " · " span.mono { (d.branch) } " · " (d.source) }
             }
             div.actions {
+                @if status::is_active(&d.status) {
+                    form #cancel method="post" action=(format!("/projects/{}/deploys/{}/cancel", p.id, d.id))
+                        onsubmit="return confirm('Cancel this deploy? The build is stopped and the current release keeps running.')" {
+                        button.btn.outline.sm type="submit" { (icon("stop")) "Cancel deploy" }
+                    }
+                }
                 a.btn.outline.sm href=(format!("/projects/{}/deploys/{}/log", p.id, d.id)) { "Raw build log" }
                 a.btn.outline.sm href=(format!("/projects/{}/deploys/{}/app-log", p.id, d.id)) { "App output" }
             }

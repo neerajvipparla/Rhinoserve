@@ -53,8 +53,10 @@ pub fn router(state: AppState) -> Router {
             post(hooks::github).layer(axum::extract::DefaultBodyLimit::max(hooks::MAX_BODY)),
         )
         .route("/projects/{id}/rollback/{did}", post(rollback))
+        .route("/projects/{id}/stop", post(stop_project))
         .route("/projects/{id}/delete", post(delete_project))
         .route("/projects/{id}/deploys/{did}", get(deploy_page))
+        .route("/projects/{id}/deploys/{did}/cancel", post(cancel_deploy))
         .route("/projects/{id}/deploys/{did}/stream", get(deploy_stream))
         .route("/projects/{id}/deploys/{did}/log", get(build_log))
         .route("/projects/{id}/deploys/{did}/app-log", get(app_log))
@@ -839,6 +841,47 @@ async fn rollback(
     match deploy::rollback(&state, id, did).await {
         Ok(()) => {
             state.audit(&user.username, &ip, "deploy.rollback", &p.name, &format!("back to deploy {did}"));
+            Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+        }
+        Err(e) => Ok(html_status(
+            StatusCode::BAD_REQUEST,
+            render_project(&state, &user, &p, &headers, Some(&format!("{e:#}")))?,
+        )),
+    }
+}
+
+async fn cancel_deploy(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
+    Path((id, did)): Path<(i64, i64)>,
+    headers: HeaderMap,
+) -> Res {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    match deploy::cancel_deploy(&state, id, did).await {
+        Ok(()) => {
+            state.audit(&user.username, &ip, "deploy.cancel", &p.name, &format!("deploy {did}"));
+            Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+        }
+        Err(e) => Ok(html_status(
+            StatusCode::BAD_REQUEST,
+            render_project(&state, &user, &p, &headers, Some(&format!("{e:#}")))?,
+        )),
+    }
+}
+
+async fn stop_project(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Res {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    match deploy::stop_project(&state, id).await {
+        Ok(()) => {
+            let kind = if p.parent_id.is_some() { "preview.stop" } else { "project.stop" };
+            state.audit(&user.username, &ip, kind, &p.name, "");
             Ok(Redirect::to(&format!("/projects/{id}")).into_response())
         }
         Err(e) => Ok(html_status(
