@@ -9,7 +9,7 @@ use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
 const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at,\
     webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
     preview_inherit_env,doppler_token,doppler_preview_token,\
-    install_command,build_commands,start_command,health_path";
+    install_command,build_commands,start_command,health_path,public_port";
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
@@ -36,6 +36,7 @@ fn project_row(r: &Row) -> crate::sql::Result<Project> {
         build_commands: r.get(18)?,
         start_command: r.get(19)?,
         health_path: r.get(20)?,
+        public_port: r.get(21)?,
     })
 }
 
@@ -271,6 +272,40 @@ impl Db {
         self.with(|c| {
             c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, secret])?;
             Ok(())
+        })
+    }
+
+    /// Give a project a fixed public port, or take it away with `None`. A port can belong to only
+    /// one project; the error names the owner.
+    pub fn set_public_port(&self, id: i64, port: Option<u16>) -> Result<()> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                if let Some(port) = port {
+                    let owner: Option<String> = tx
+                        .query_row(
+                            "SELECT name FROM projects WHERE public_port = ?1 AND id != ?2",
+                            params![port, id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(owner) = owner {
+                        bail!("port {port} is already the public port of project `{owner}`");
+                    }
+                }
+                tx.execute("UPDATE projects SET public_port = ?2 WHERE id = ?1", params![id, port])?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Projects that have a public port, with the port.
+    pub fn public_ports(&self) -> Result<Vec<(i64, u16)>> {
+        self.with(|c| {
+            Ok(c.query_all(
+                "SELECT id, public_port FROM projects WHERE public_port IS NOT NULL ORDER BY id",
+                (),
+                |r| Ok((r.get::<i64>(0)?, r.get::<u16>(1)?)),
+            )?)
         })
     }
 
@@ -1590,5 +1625,21 @@ mod tests {
         db.set_commands(p, &crate::config::CommandOverrides { build: Some("  \n ".into()), ..Default::default() }).unwrap();
         let g = get();
         assert_eq!((g.install_command, g.build_commands, g.start_command, g.health_path), (None, None, None, None));
+    }
+    #[test]
+    fn a_public_port_belongs_to_one_project_and_can_be_cleared() {
+        let db = Db::open_test().unwrap();
+        let (a, b) = (db.create_project("a", "/r", "main").unwrap(), db.create_project("b", "/r", "main").unwrap());
+        assert_eq!(db.get_project(a).unwrap().unwrap().public_port, None);
+        db.set_public_port(a, Some(9090)).unwrap();
+        assert_eq!(db.get_project(a).unwrap().unwrap().public_port, Some(9090));
+        let err = db.set_public_port(b, Some(9090)).unwrap_err().to_string();
+        assert!(err.contains("already the public port of project `a`"), "{err}");
+        db.set_public_port(a, Some(9090)).unwrap(); // saving the same value again is fine
+        db.set_public_port(b, Some(9091)).unwrap();
+        assert_eq!(db.public_ports().unwrap(), vec![(a, 9090), (b, 9091)]);
+        db.set_public_port(a, None).unwrap();
+        db.set_public_port(b, Some(9090)).unwrap(); // freed ports can be reused
+        assert_eq!(db.public_ports().unwrap(), vec![(b, 9090)]);
     }
 }

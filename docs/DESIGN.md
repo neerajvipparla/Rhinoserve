@@ -543,6 +543,33 @@ Where the code differs from, or narrows, the design above:
   to single-line commands, at most 20 build lines and 2000 characters each. A command is a shell
   string supplied by someone already logged in as an admin: this widens nothing the repository's
   own `serveit.toml` could not already do.
+- **Public ports:** a project can ask the proxy to also listen on a fixed port (project page >
+  "Public port"), so a cloud firewall or security group can name one stable port and the project is
+  reachable by IP with no hostname. A request on it goes to that project whatever its Host header
+  says, or without one, through the same route as host routing: rate limiting, metrics (counted
+  under the project, never as "unrouted"), the route table and zero-downtime swaps all apply. The
+  app itself still gets a fresh internal `$PORT` on every deploy; only the public side is fixed, so
+  a redeploy never changes what is exposed. The listener binds on the IP of `--proxy-bind`
+  (`0.0.0.0:80` publishes on every interface, `127.0.0.1:80` keeps it local) and needs the proxy
+  to be on.
+  - **Safe changes.** The form binds the new port before keeping the setting: a port something else
+    holds, or one that needs root, is refused with the reason and the old port stays open. A port
+    belongs to one project (unique index, friendly error). Moving or removing it closes the old
+    listener and waits for the socket to be released, so the number can be reused at once;
+    connections already in flight finish. Deleting a project closes its port. After a restart,
+    ports are reopened before serving; a failure is logged and shown on the page, and never stops
+    serveit from starting.
+  - **Pieces.** `Proxy::serve_project` (+ `forward(.., fixed)`), `ports.rs` (`sync` makes open
+    listeners match the database), `POST /projects/{id}/public-port`, migration 12 (SQLite) / 5
+    (PostgreSQL), `db import-sqlite` copies the column. Previews have no public port (they use
+    hostnames). The audit log records the port number (it is not a secret).
+  - **Not built:** TLS on a public port (it is plain HTTP like the proxy), per-port IP allow lists,
+    and opening the OS firewall: that stays in your cloud security rules, which is the point.
+  - **Tests.** Proxy: any/no Host header, two ports two projects, rate limiting, redeploy, 503,
+    closed on abort. Manager: follows the database, moves, busy port, no proxy. Handler: validation,
+    revert on failure, audit. `scripts/smoke.sh` (19 checks): reached by IP and port, redeploy under
+    load with no failed request, restored after a restart, closed on delete. Not run on PostgreSQL
+    for this change.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
 - **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`

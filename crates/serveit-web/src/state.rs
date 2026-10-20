@@ -42,6 +42,8 @@ pub struct Inner {
     unauth_audit: Mutex<(Instant, u32)>,
     /// username -> (failed attempts, window start)
     pub(crate) login_failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Fixed public ports the proxy listens on for individual projects.
+    pub public_ports: crate::ports::PublicPorts,
 }
 
 #[derive(Clone)]
@@ -59,6 +61,7 @@ impl AppState {
             preview_lock: Mutex::default(),
             unauth_audit: Mutex::new((Instant::now(), 0)),
             login_failures: Mutex::default(),
+            public_ports: Default::default(),
         }))
     }
 
@@ -98,6 +101,17 @@ impl AppState {
 /// A state backed by an in-memory database, for unit tests.
 #[cfg(test)]
 pub fn test_state() -> AppState {
+    test_state_with(None)
+}
+
+/// Like [`test_state`], with the proxy "enabled" on this address (public ports bind on its IP).
+#[cfg(test)]
+pub fn test_state_with_proxy(addr: std::net::SocketAddr) -> AppState {
+    test_state_with(Some(addr))
+}
+
+#[cfg(test)]
+fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
     // A directory of its own that exists, so the host sampler can measure its disk and tests
     // that write files (project ids repeat from 1) cannot see each other's.
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -110,7 +124,7 @@ pub fn test_state() -> AppState {
         Proxy::new("http"),
         Opts {
             secure_cookies: false,
-            proxy_bind: None,
+            proxy_bind,
             dashboard_host: None,
             poll_interval: None,
             monitor_interval: std::time::Duration::from_secs(60),

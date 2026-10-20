@@ -386,6 +386,54 @@ async fn a_scan_of_random_paths_cannot_grow_the_route_table() {
     assert_eq!(snaps.iter().map(|(_, s)| s.requests).sum::<u64>(), (routes::MAX_ROUTES + 40) as u64, "every request is still counted");
 }
 
+/// A public port: every request goes to its project whatever Host says, or without one.
+#[tokio::test]
+async fn a_public_port_serves_its_project_for_any_host_and_survives_a_swap() {
+    let proxy = Proxy::new("http");
+    let (a, b) = (spawn_app("a").await, spawn_app("b").await);
+    proxy.set_upstream(1, Some(Upstream::new(10, a)), Some(RateLimit { requests_per_second: 1, burst: 3 }));
+    proxy.set_upstream(2, Some(Upstream::new(20, b)), None);
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port1 = l1.local_addr().unwrap();
+    let task = tokio::spawn(proxy.clone().serve_project(1, l1, std::future::pending()));
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = l2.local_addr().unwrap();
+    tokio::spawn(proxy.clone().serve_project(2, l2, std::future::pending()));
+
+    // Any Host, including one no project has, reaches the port's project; two ports, two projects.
+    let (code, _, body) = fetch(port1, "totally.unknown.example", "GET", "/", "", b"").await;
+    assert_eq!((code, body.as_str()), (200, "app a"));
+    assert_eq!(fetch(port2, "127.0.0.1:1", "GET", "/", "", b"").await.2, "app b");
+
+    // No Host header at all (HTTP/1.0 style) still works, and the app sees a Host.
+    let mut s = TcpStream::connect(port2).await.unwrap();
+    s.write_all(b"GET /hdrs HTTP/1.0\r\n\r\n").await.unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).await.unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200") || raw.starts_with("HTTP/1.0 200"), "{raw}");
+    assert!(raw.contains("host=127.0.0.1:"), "the upstream's own authority is used: {raw}");
+
+    // Rate limiting and counters apply exactly as on the host-routed path.
+    for _ in 0..4 {
+        fetch(port1, "x", "GET", "/", "", b"").await;
+    }
+    let s1 = snap_of(&proxy, 1);
+    assert_eq!((s1.requests, s1.s2xx, s1.limited), (5, 3, 2), "{s1:?}");
+    assert_eq!(proxy.unrouted(), 0, "a public port never counts as unrouted");
+
+    // A new release behind the same port: the port does not change, so nothing client-side does.
+    let c = spawn_app("a2").await;
+    proxy.set_upstream(2, Some(Upstream::new(21, c)), None);
+    assert_eq!(fetch(port2, "x", "GET", "/", "", b"").await.2, "app a2");
+
+    // A project with no live release answers 503 on its port, and an aborted listener is gone.
+    proxy.set_upstream(2, None, None);
+    assert_eq!(fetch(port2, "x", "GET", "/", "", b"").await.0, 503);
+    task.abort();
+    let _ = task.await;
+    assert!(TcpStream::connect(port1).await.is_err(), "the port is closed once its listener stops");
+}
+
 #[tokio::test]
 async fn counters_survive_a_redeploy_swap_and_bytes_match_what_clients_got() {
     let proxy = Proxy::new("http");

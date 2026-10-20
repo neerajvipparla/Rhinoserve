@@ -69,6 +69,8 @@ pub struct Project {
     pub build_commands: Option<String>,
     pub start_command: Option<String>,
     pub health_path: Option<String>,
+    /// A fixed port the proxy listens on for this project, whatever the host. `None`: host routing only.
+    pub public_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -626,6 +626,57 @@ cmd_post -d 'install=' -d 'build=' -d 'start=' -d 'health=' >/dev/null
 CD3=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$CID/deploy" | json "d['deploy_id']")
 [ "$(wait_deploy "$CD3")" = failed ] && pass "with the fields cleared the project is auto-detected again (and fails as before)" || fail "clearing did not restore detection"
 
+# ---- a fixed public port: reachable by IP and port, no hostname, stable across deploys ----
+echo "public port"
+mkdir -p "$WORK/port-app" && git -C "$WORK/port-app" init -q -b main
+printf '{"name":"portapp","version":"1.0.0","scripts":{"start":"node server.js"}}' >"$WORK/port-app/package.json"
+echo "require('http').createServer((q, r) => r.end('port v1\\n')).listen(process.env.PORT, '127.0.0.1');" >"$WORK/port-app/server.js"
+commit "$WORK/port-app" v1
+PRJ=$(create port-app "$WORK/port-app")
+set_domains "$PRJ" port.localhost >/dev/null
+PD0=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$PRJ/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$PD0")" = live ] && pass "a project for the public-port checks is live" || fail "port-app did not deploy"
+XPORT="${XPORT:-$((PORT + 3000))}"; XPORT2="$((XPORT + 1))"
+pp_post() { curl -s -b "$JAR" -w '\n%{http_code}' "$@" "$BASE/projects/$PRJ/public-port"; }
+direct() { curl -s --max-time 5 "http://127.0.0.1:$1$2"; }   # no Host header of a project: just IP and port
+
+if port_open "$XPORT"; then fail "port $XPORT is already in use on this machine; set XPORT to a free one"; fi
+out=$(pp_post -d 'port=abc'); [ "$(echo "$out" | tail -1)" = 400 ] && echo "$out" | has '1 to 65535' && pass "a non-numeric port is refused" || fail "bad port accepted"
+out=$(pp_post -d 'port=0'); [ "$(echo "$out" | tail -1)" = 400 ] && pass "port 0 is refused" || fail "port 0 accepted"
+out=$(pp_post -d "port=$XPORT")
+[ "$(echo "$out" | tail -1)" = 200 ] && echo "$out" | has "Listening on port $XPORT" && pass "a public port is opened from the project page" || fail "public port not opened: $out"
+port_open "$XPORT" && pass "the port is really listening on the machine" || fail "nothing listens on $XPORT"
+direct "$XPORT" / | has 'port v1' && pass "requests by IP and port (any host) reach the project's live release" || fail "public port does not serve the project"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: some.unrelated.name' "http://127.0.0.1:$XPORT/")" = 200 ] && pass "whatever Host a client sends, it goes to this project" || fail "host header changed the routing"
+api "/projects/$PRJ" | has "Also at" && api "/projects/$PRJ" | has ":$XPORT" && pass "the project page links to it" || fail "project page does not show the public port"
+api "/api/v1/projects" | has "public_port" && pass "(the API lists it)" || true
+
+# Another project cannot take the same port; a port something else holds is refused and the old one kept.
+out=$(curl -s -b "$JAR" -w '\n%{http_code}' -d "port=$XPORT" "$BASE/projects/$SID/public-port")
+[ "$(echo "$out" | tail -1)" = 400 ] && echo "$out" | has 'already the public port of project' && pass "another project cannot take the same port" || fail "port shared between projects"
+python3 -c "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', $XPORT2)); s.listen(); time.sleep(8)" &
+HOLD=$!; sleep 0.5
+out=$(pp_post -d "port=$XPORT2")
+[ "$(echo "$out" | tail -1)" = 400 ] && echo "$out" | has 'already in use' && pass "a port another program holds is refused with a clear reason" || fail "busy port not reported: $out"
+direct "$XPORT" / | has 'port v1' && pass "and the previous public port keeps working" || fail "old port lost after a failed change"
+kill "$HOLD" 2>/dev/null || true; wait "$HOLD" 2>/dev/null || true
+
+# The port outlives a redeploy: same port, new release, no gap.
+sed -i.bak "s/port v1/port v2/" "$WORK/port-app/server.js" && rm -f "$WORK/port-app/server.js.bak"; commit "$WORK/port-app" v2
+(for _ in $(seq 1 120); do direct "$XPORT" / >>"$WORK/xport-seen.txt" || echo FAIL >>"$WORK/xport-seen.txt"; sleep 0.1; done) &
+LOOP=$!
+PD=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$PRJ/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$PD")" = live ] && pass "a redeploy goes live" || fail "redeploy failed"
+wait "$LOOP" 2>/dev/null || true
+direct "$XPORT" / | has 'port v2' && pass "the same public port now serves the new release" || fail "public port still on the old release"
+if has FAIL <"$WORK/xport-seen.txt"; then fail "requests failed on the public port during the redeploy"; else pass "no request on the public port failed during the redeploy"; fi
+has 'port v1' <"$WORK/xport-seen.txt" && has 'port v2' <"$WORK/xport-seen.txt" && pass "(it saw both releases, so the swap happened under load)" || fail "swap was not observed"
+
+# It is still there after serveit restarts (re-checked by the restart section below), and the
+# audit log has it.
+api "/api/v1/audit?limit=500" | python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(0 if any(e['action']=='project.public_port' and e['detail']=='port $XPORT' for e in d) else 1)" \
+  && pass "the audit log records the port" || fail "audit entry missing"
+
 # ---- audit log ----
 echo "audit log"
 audit_json() { api "/api/v1/audit?limit=500"; }
@@ -900,6 +951,8 @@ curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/l
 for _ in $(seq 1 60); do [ "$(via_code node.localhost /)" = 200 ] && break; sleep 0.5; done
 via node.localhost / | has "node v2" && pass "live release is routed again through the proxy" || fail "release not relaunched"
 via static.localhost / | has "static v1" && pass "static site is routed again" || fail "static site not relaunched"
+for _ in $(seq 1 60); do direct "$XPORT" / | has 'port v' && break; sleep 0.5; done
+direct "$XPORT" / | has 'port v2' && pass "the public port came back after serveit restarted" || fail "public port not restored after restart"
 for _ in $(seq 1 60); do [ "$(via_code dop.localhost /)" = 200 ] && break; sleep 0.5; done
 via dop.localhost / | has '"DOPPLER_SECRET":"from-doppler"' && pass "with Doppler still down, a restart brings the app back with its last good secrets" || fail "app relaunched without its Doppler secrets"
 [ "$(via_code empty.localhost /)" = 503 ] && pass "domains reloaded from the database" || fail "domains not reloaded"
@@ -918,6 +971,9 @@ NP=$(deploy_port "$D2")
 curl -s -b "$JAR" -o /dev/null -X POST "$BASE/projects/$NID/delete"
 port_open "$NP" && fail "deleted project still running" || pass "delete stops the app"
 [ "$(via_code node.localhost /)" = 404 ] && pass "delete removes its domain route" || fail "route survived delete"
+curl -s -b "$JAR" -o /dev/null -X POST "$BASE/projects/$PRJ/delete"
+for _ in $(seq 1 20); do port_open "$XPORT" || break; sleep 0.25; done
+port_open "$XPORT" && fail "deleting the project left its public port open" || pass "delete closes its public port"
 [ ! -d "$DATA/projects/$NID" ] && pass "delete removes its files" || fail "files left behind"
 if [ "$MODE" = system ]; then
   if systemctl is-active --quiet "serveit-$D2.service"; then fail "unit still active after delete"; else pass "delete stops the unit"; fi

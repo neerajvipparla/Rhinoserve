@@ -43,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}/settings", post(save_settings))
         .route("/projects/{id}/doppler", post(save_doppler))
         .route("/projects/{id}/commands", post(save_commands))
+        .route("/projects/{id}/public-port", post(save_public_port))
         .route("/projects/{id}/domains", post(save_domains))
         .route("/projects/{id}/auto-deploy", post(save_auto_deploy))
         .route("/projects/{id}/webhook/regenerate", post(regenerate_webhook))
@@ -569,6 +570,7 @@ fn render_project_in(
         routes: &routes,
         route_hours,
         note,
+        public_port: state.public_ports.status(state, p.id),
     }))
 }
 
@@ -592,6 +594,71 @@ async fn project_page(
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let hours = q.routes.filter(|h| ROUTE_WINDOWS.contains(h)).unwrap_or(24);
     Ok(html(render_project_in(&state, &user, &p, &headers, None, None, hours)?))
+}
+
+#[derive(Deserialize)]
+struct PublicPortForm {
+    /// Empty removes the public port.
+    #[serde(default)]
+    port: String,
+}
+
+/// Give the project a fixed public port (or remove it). The listener is started before the
+/// setting is kept: a port that cannot be opened is reported and nothing changes.
+async fn save_public_port(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(f): Form<PublicPortForm>,
+) -> Res {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    if p.parent_id.is_some() {
+        return Err(AppError::NotFound); // previews are reached by hostname
+    }
+    let refuse = |msg: String| -> Res {
+        let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+        Ok(html_status(StatusCode::BAD_REQUEST, render_project(&state, &user, &p, &headers, Some(&msg))?))
+    };
+    let raw = f.port.trim();
+    let wanted: Option<u16> = if raw.is_empty() {
+        None
+    } else {
+        match raw.parse::<u16>() {
+            Ok(port) if port >= 1 => Some(port),
+            _ => return refuse("the port must be a number from 1 to 65535".into()),
+        }
+    };
+    if wanted.is_some() && state.opts.proxy_bind.is_none() {
+        return refuse("the proxy is off. Start serveit with --proxy-bind (for example 0.0.0.0:80) to use public ports".into());
+    }
+    if let Err(e) = state.db.set_public_port(id, wanted) {
+        return refuse(format!("{e}"));
+    }
+    let errors = crate::ports::sync(&state).await;
+    if let Some((_, why)) = errors.into_iter().find(|(project, _)| *project == id) {
+        // Put the old value back so the page never claims a port that is not open.
+        state.db.set_public_port(id, p.public_port)?;
+        crate::ports::sync(&state).await;
+        return refuse(why);
+    }
+    state.audit(
+        &user.username,
+        &ip,
+        "project.public_port",
+        &p.name,
+        &match wanted {
+            Some(port) => format!("port {port}"),
+            None => "removed".to_string(),
+        },
+    );
+    let note = match wanted {
+        Some(port) => format!("Listening on port {port}. Open it in your firewall or cloud security rules to reach this project directly."),
+        None => "Public port removed.".to_string(),
+    };
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    Ok(html(render_project_in(&state, &user, &p, &headers, None, Some(&note), 24)?))
 }
 
 #[derive(Deserialize)]
@@ -1607,6 +1674,83 @@ mod tests {
         assert_eq!(names, ["a-app", "b-app"]);
         assert!(scan_repos(&root.join("missing")).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_public_port_form_validates_opens_the_port_and_reverts_on_failure() {
+        let state = crate::state::test_state_with_proxy("127.0.0.1:0".parse().unwrap());
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        let user = state.db.user_for_session("tok").unwrap().unwrap();
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let call = |port: String| {
+            let (state, user) = (state.clone(), user.clone());
+            async move {
+                save_public_port(State(state), AuthUser(user), ClientIp("127.0.0.1".into()), Path(id), HeaderMap::new(), Form(PublicPortForm { port }))
+                    .await
+                    .ok()
+                    .unwrap()
+            }
+        };
+        let body = |r: Response| async move { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() };
+
+        for bad in ["abc", "0", "70000", "-5", "80 80"] {
+            let r = call(bad.to_string()).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+            assert!(body(r).await.contains("1 to 65535"));
+        }
+        assert_eq!(state.db.get_project(id).unwrap().unwrap().public_port, None);
+
+        let port = free();
+        let r = call(port.to_string()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let page = body(r).await;
+        assert!(page.contains(&format!("Listening on port {port}")) && page.contains("listening"), "{page}");
+        assert!(page.contains(&format!(":{port}")), "the page links to it");
+        assert_eq!(state.public_ports.open(), vec![port]);
+
+        // A port something else holds is refused and the saved value is unchanged.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap().port();
+        let r = call(busy.to_string()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("already in use"));
+        assert_eq!(state.db.get_project(id).unwrap().unwrap().public_port, Some(port), "the old port is kept");
+        assert_eq!(state.public_ports.open(), vec![port], "and still open");
+
+        // Another project cannot take the same port.
+        let other = state.db.create_project("web", "/r", "main").unwrap();
+        let other_port = free();
+        state.db.set_public_port(other, Some(other_port)).unwrap();
+        let err = state.db.set_public_port(other, Some(port)).unwrap_err().to_string();
+        assert!(err.contains("already the public port of project `api`"));
+
+        // The audit log records the port (it is not a secret) and removal.
+        let audit = state.db.recent_audit(20, None).unwrap();
+        assert!(audit.iter().any(|e| e.action == "project.public_port" && e.detail == format!("port {port}")));
+        let page = body(call(String::new()).await).await;
+        assert!(page.contains("Public port removed"));
+        assert_eq!(state.public_ports.open(), vec![other_port], "only api's port closed; web's stays open");
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+        assert!(state.db.recent_audit(20, None).unwrap().iter().any(|e| e.action == "project.public_port" && e.detail == "removed"));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn the_public_port_form_needs_the_proxy() {
+        let state = crate::state::test_state(); // proxy off
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        let user = state.db.user_for_session("tok").unwrap().unwrap();
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        let r = save_public_port(State(state.clone()), AuthUser(user), ClientIp("127.0.0.1".into()), Path(id), HeaderMap::new(), Form(PublicPortForm { port: "9090".into() }))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap().contains("--proxy-bind"));
+        assert_eq!(state.db.get_project(id).unwrap().unwrap().public_port, None);
     }
 
     #[test]
