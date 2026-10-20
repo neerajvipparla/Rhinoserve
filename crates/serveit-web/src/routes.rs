@@ -402,20 +402,37 @@ async fn local_repos(state: &AppState) -> Vec<String> {
     tokio::task::spawn_blocking(move || scan_repos(&dir)).await.unwrap_or_default()
 }
 
+/// How many folder levels below the root are searched (1 = only its direct children).
+const REPO_SCAN_DEPTH: usize = 2;
+
 fn scan_repos(dir: &FsPath) -> Vec<String> {
-    let mut repos: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join(".git").exists())
-        .filter_map(|p| p.to_str().map(str::to_string))
-        // Anything the form would refuse anyway (e.g. a space in the path) is not worth offering.
-        .filter(|p| util::validate_repo_url(p).is_ok())
-        .collect();
-    repos.sort_unstable();
-    repos.truncate(MAX_LOCAL_REPOS);
-    repos
+    let mut found = Vec::new();
+    collect_repos(dir, REPO_SCAN_DEPTH, &mut found);
+    // Anything the form would refuse anyway (e.g. a space in the path) is not worth offering.
+    found.retain(|p| util::validate_repo_url(p).is_ok());
+    found.sort_unstable();
+    found.truncate(MAX_LOCAL_REPOS);
+    found
+}
+
+/// Gathers git repositories under `dir`, not looking inside a repository or a hidden folder.
+fn collect_repos(dir: &FsPath, depth: usize, out: &mut Vec<String>) {
+    if depth == 0 || out.len() >= MAX_LOCAL_REPOS {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == "Library" || name == "node_modules" || !path.is_dir() {
+            continue;
+        }
+        if path.join(".git").exists() {
+            out.extend(path.to_str().map(str::to_string));
+        } else {
+            collect_repos(&path, depth - 1, out);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1641,13 +1658,23 @@ mod tests {
     fn scan_repos_lists_only_git_folders() {
         let root = std::env::temp_dir().join(format!("serveit-repos-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["b-app/.git", "a-app/.git", "plain", "has space/.git"] {
+        for d in [
+            "b-app/.git",
+            "a-app/.git",
+            "plain",
+            "has space/.git",
+            "group/c-app/.git",
+            "group/deep/d-app/.git",
+            ".hidden/e-app/.git",
+            "a-app/inner/f-app/.git",
+        ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         std::fs::write(root.join("file.txt"), "").unwrap();
         let found = scan_repos(&root);
-        let names: Vec<_> = found.iter().map(|p| FsPath::new(p).file_name().unwrap().to_str().unwrap()).collect();
-        assert_eq!(names, ["a-app", "b-app"]);
+        let names: Vec<_> = found.iter().map(|p| p.strip_prefix(root.to_str().unwrap()).unwrap()).collect();
+        // Direct children and one level down; not too deep, hidden, inside a repo, or space-y.
+        assert_eq!(names, ["/a-app", "/b-app", "/group/c-app"]);
         assert!(scan_repos(&root.join("missing")).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
