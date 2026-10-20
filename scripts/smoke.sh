@@ -583,6 +583,49 @@ api "/projects/$DID/deploys/$DD2/log" | has 'rather than ship stale secrets' && 
 via dop.localhost / | has '"DOPPLER_SECRET":"from-doppler"' && pass "the live release keeps serving untouched" || fail "live release disturbed by the failed deploy"
 # Left down on purpose: the restart below must bring the app back from the last good copy.
 
+# ---- custom build and start commands set on the project page ----
+echo "custom commands"
+mkdir -p "$WORK/custom-app" && git -C "$WORK/custom-app" init -q -b main
+echo "just a readme: nothing serveit can detect" >"$WORK/custom-app/README.md"
+cat >"$WORK/custom-app/hello.sh" <<'EOF'
+#!/bin/sh
+echo "hello from a custom build" > greeting.txt
+EOF
+commit "$WORK/custom-app" v1
+CID=$(create custom-app "$WORK/custom-app")
+set_domains "$CID" custom.localhost >/dev/null
+cmd_post() { curl -s -b "$JAR" -w '\n%{http_code}' "$@" "$BASE/projects/$CID/commands"; }
+
+CD0=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$CID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$CD0")" = failed ] && pass "a repo with no recognised stack fails to deploy by default" || fail "unexpected: $(deploy_status "$CD0")"
+api "/projects/$CID/deploys/$CD0/log" | hasI 'serveit.toml' && pass "and the log suggests setting a start command" || fail "no hint in the log"
+
+out=$(cmd_post --data-urlencode "start=python3 -m http.server \$PORT --bind 127.0.0.1" --data-urlencode "build=sh hello.sh" -d 'install=' -d 'health=/greeting.txt')
+[ "$(echo "$out" | tail -1)" = 200 ] && echo "$out" | has 'Your commands apply' && pass "custom build and start commands are saved from the project page" || fail "save failed: $out"
+out=$(cmd_post --data-urlencode $'start=python3 -m http.server\nrm -rf /' -d 'build=' -d 'install=' -d 'health=')
+[ "$(echo "$out" | tail -1)" = 400 ] && echo "$out" | has 'single line' && pass "a multi-line start command is refused" || fail "bad command accepted"
+
+CD1=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$CID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$CD1")" = live ] && pass "the repo deploys with only the commands from the page" || { api "/projects/$CID/deploys/$CD1/log"; fail "custom deploy failed"; }
+log1=$(api "/projects/$CID/deploys/$CD1/log")
+echo "$log1" | has "using the project's own build, start, health" && pass "the build log says custom commands are in use" || fail "log does not mention them"
+echo "$log1" | has 'sh hello.sh' && pass "and shows the build command that ran" || fail "build command not run"
+via custom.localhost /greeting.txt | has 'hello from a custom build' && pass "the app started by the custom command serves what the custom build produced" || fail "custom app not serving"
+api "/api/v1/audit?limit=500" | python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(0 if any(e['action']=='project.commands' and e['target']=='custom-app' and e['detail']=='custom: build, start, health' for e in d) else 1)" \
+  && pass "the audit log names the fields changed" || fail "audit entry wrong"
+api "/api/v1/audit?limit=500" | has 'http.server' && fail "the audit log recorded the command text" || pass "and not the commands themselves"
+
+# A failing custom build stops the deploy and leaves the live release serving.
+cmd_post --data-urlencode "start=python3 -m http.server \$PORT --bind 127.0.0.1" --data-urlencode "build=sh -c 'exit 7'" -d 'install=' -d 'health=/greeting.txt' >/dev/null
+CD2=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$CID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$CD2")" = failed ] && pass "a failing custom build command fails the deploy" || fail "failing build did not fail the deploy"
+via custom.localhost /greeting.txt | has 'hello from a custom build' && pass "and the live release keeps serving" || fail "live release disturbed"
+
+# Clearing the fields returns to detection.
+cmd_post -d 'install=' -d 'build=' -d 'start=' -d 'health=' >/dev/null
+CD3=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$CID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$CD3")" = failed ] && pass "with the fields cleared the project is auto-detected again (and fails as before)" || fail "clearing did not restore detection"
+
 # ---- audit log ----
 echo "audit log"
 audit_json() { api "/api/v1/audit?limit=500"; }

@@ -529,6 +529,20 @@ Where the code differs from, or narrows, the design above:
     that secrets reach the app and its build, win over manual values, never appear in `ps`, the
     log or the audit log, that an outage fails a deploy but not a restart, and that the cache is
     mode 600. Not run under real systemd, or against PostgreSQL, for this change.
+- **Custom commands:** the project page has a "Build and start commands" card for an install
+  command, build commands (one per line), a start command and a health path. A field that is set
+  replaces what `serveit.toml` or stack detection would use; a blank one leaves detection in
+  charge. This covers stacks serveit does not know, wrong guesses, and toolchains installed off
+  the default PATH (a missing tool shows as `go: not found` in the deploy log; install it on the
+  server or put its full path in the command). The commands run exactly as detected ones do: in the
+  release directory, as the project's own unprivileged user under systemd, with the project's
+  environment (including Doppler's), `$PORT` set, and the build timeout. A preview uses its
+  parent's commands. Stored in `projects` (migration 11 / 4); applied in `deploy::execute` through
+  `ProjectConfig::apply_overrides`; the deploy log notes which were used; the audit log records
+  which *fields* changed but never their text (a command line can carry a token). Input is limited
+  to single-line commands, at most 20 build lines and 2000 characters each. A command is a shell
+  string supplied by someone already logged in as an admin: this widens nothing the repository's
+  own `serveit.toml` could not already do.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
 - **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`
