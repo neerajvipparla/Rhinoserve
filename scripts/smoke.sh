@@ -22,6 +22,7 @@ PORT="${PORT:-18080}"
 PPORT="${PPORT:-$((PORT + 1000))}"
 BASE="http://127.0.0.1:$PORT"
 PROXY="http://127.0.0.1:$PPORT"
+DPORT="${DPORT:-$((PORT + 500))}"   # the stand-in for api.doppler.com
 # Not under /tmp in system mode: units get a private /tmp and would not see the releases.
 if [ "$MODE" = system ]; then DATA=/srv/serveit-smoke; else DATA="$WORK/data"; fi
 JAR="$WORK/cookies.txt"
@@ -30,10 +31,12 @@ SERVER_PID=""
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; echo "--- server log ---"; tail -40 "$WORK/server.log" 2>/dev/null || true; exit 1; }
 RECV_PID=""
+DOP_PID=""
 cleanup() {
   touch "$WORK/stop-loop" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
   [ -n "$RECV_PID" ] && kill "$RECV_PID" 2>/dev/null || true
+  [ -n "$DOP_PID" ] && kill "$DOP_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -49,7 +52,7 @@ via() { curl -s -H "Host: $1" "$PROXY$2"; }            # via host path: request 
 via_code() { curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" "$PROXY$2"; }
 
 start_server() {
-  SERVEIT_SECRET_TEST=hunter2 "$BIN" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" serve --bind "127.0.0.1:$PORT" \
+  SERVEIT_DOPPLER_API="http://127.0.0.1:$DPORT" SERVEIT_SECRET_TEST=hunter2 "$BIN" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" serve --bind "127.0.0.1:$PORT" \
     --proxy-bind "127.0.0.1:$PPORT" --dashboard-host dash.localhost --poll-interval 2 --monitor-interval 2 --log-max-mb 1 --check-interval 2 >>"$WORK/server.log" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 50); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && return; sleep 0.1; done
@@ -491,6 +494,95 @@ if [ "$MODE" = system ]; then
   if id "sv-$ZID" >/dev/null 2>&1 || id "sv-$AID" >/dev/null 2>&1; then fail "project users left behind"; else pass "their system users were removed"; fi
 fi
 
+# ---- Doppler: variables fetched from Doppler at deploy time ----
+# A stand-in Doppler (it only accepts one token, and its mode is read from a file, so the test can
+# take it "down"). It answers slowly so the deploy's curl is visible in `ps` for a while.
+echo "doppler"
+DTOKEN="dp.st.prd.SMOKETOKEN1234567890"
+echo ok >"$WORK/doppler-mode"; : >"$WORK/doppler-seen"
+cat >"$WORK/fake-doppler.py" <<'PYEOF'
+import http.server, os, sys, time
+PORT, WORK, TOKEN = int(sys.argv[1]), sys.argv[2], os.environ['DTOKEN']
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        auth = self.headers.get('Authorization', '')
+        open(WORK + '/doppler-seen', 'a').write(self.path + ' ' + auth + '\n')
+        time.sleep(0.8)
+        mode = open(WORK + '/doppler-mode').read().strip()
+        if mode == 'down':
+            code, body = 503, b'{"messages":["maintenance"]}'
+        elif auth != 'Bearer ' + TOKEN:
+            code, body = 401, b'{"messages":["Invalid Auth token"],"success":false}'
+        else:
+            code, body = 200, b'{"DOPPLER_SECRET":"from-doppler","GREETING":"doppler wins","API_KEY":"sk_live_smoke","DOPPLER_CONFIG":"prd"}'
+        self.send_response(code); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+http.server.ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()
+PYEOF
+DTOKEN="$DTOKEN" python3 "$WORK/fake-doppler.py" "$DPORT" "$WORK" &
+DOP_PID=$!
+sleep 0.5
+mkdir -p "$WORK/doppler-app" && git -C "$WORK/doppler-app" init -q -b main
+cat >"$WORK/doppler-app/package.json" <<'JSEOF'
+{"name":"dop","version":"1.0.0","scripts":{"build":"env > .build-env","start":"node server.js"}}
+JSEOF
+cat >"$WORK/doppler-app/server.js" <<'JSEOF'
+const fs = require('fs');
+require('http').createServer((req, res) => {
+  let build = ''; try { build = fs.readFileSync('.build-env', 'utf8'); } catch (e) {}
+  res.end(JSON.stringify({ run: process.env, build }));
+}).listen(process.env.PORT, '127.0.0.1');
+JSEOF
+commit "$WORK/doppler-app" v1
+DID=$(create doppler-app "$WORK/doppler-app")
+set_domains "$DID" dop.localhost >/dev/null
+curl -s -b "$JAR" -o /dev/null --data-urlencode $'env=GREETING=manual\nDOPPLER_SECRET=manual-value\nKEEP=kept' -d 'branch=main' "$BASE/projects/$DID/settings"
+dop_post() { curl -s -b "$JAR" -w '\n%{http_code}' "$@" "$BASE/projects/$DID/doppler"; }
+
+out=$(dop_post -d 'action=save' -d 'token=not-a-token')
+echo "$out" | has 'service token' && [ "$(echo "$out" | tail -1)" = 400 ] && pass "a token that is not a service token is refused" || fail "bad token accepted"
+out=$(dop_post -d 'action=save' -d 'token=dp.st.prd.WRONGTOKEN1234567890')
+echo "$out" | has 'rejected the token' && [ "$(echo "$out" | tail -1)" = 400 ] && pass "a token Doppler rejects is refused (it is checked before saving)" || fail "rejected token was saved"
+if echo "$out" | has 'WRONGTOKEN'; then fail "an error page echoed the token"; else pass "and the error does not echo the token"; fi
+out=$(dop_post -d 'action=save' -d "token=$DTOKEN")
+echo "$out" | has 'Connected to Doppler' && [ "$(echo "$out" | tail -1)" = 200 ] && pass "the right token is verified and saved" || fail "token not saved: $out"
+if echo "$out" | has 'SMOKETOKEN'; then fail "the page shows the saved token"; else pass "the saved token is shown only masked"; fi
+if api "/api/v1/projects/$DID" | has 'SMOKETOKEN'; then fail "the JSON API leaks the Doppler token"; else pass "the JSON API never includes it"; fi
+
+# The deploy runs curl while the stand-in is slow: sample the process list across that window.
+: >"$WORK/doppler-ps"; : >"$WORK/doppler-leak"
+( for _ in $(seq 1 80); do ps -eo args | grep -E '[c]url .*--max-redirs' >>"$WORK/doppler-ps" || true; ps -eo args | grep 'SMOKETOKE[N]' >>"$WORK/doppler-leak" || true; sleep 0.05; done ) &
+SAMPLER=$!
+DD=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$DID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$DD")" = live ] && pass "a deploy with Doppler secrets goes live" || { api "/projects/$DID/deploys/$DD/log"; fail "doppler deploy failed"; }
+wait "$SAMPLER" 2>/dev/null || true
+[ -s "$WORK/doppler-ps" ] && pass "(precondition) curl was running while the secrets were fetched" || fail "never saw curl, so the check below proves nothing"
+if [ -s "$WORK/doppler-leak" ]; then fail "the Doppler token appears in a command line: $(cat "$WORK/doppler-leak")"; else pass "the token appears in no process's command line"; fi
+[ -z "$(ls "$DATA/tmp" 2>/dev/null)" ] && pass "the temporary credential files were deleted" || fail "left behind: $(ls "$DATA/tmp")"
+has 'Bearer dp.st.prd' <"$WORK/doppler-seen" && pass "Doppler received the token as a bearer credential" || fail "Doppler never saw the token"
+via dop.localhost / | python3 -c "
+import sys, json
+d = json.load(sys.stdin); e = d['run']
+assert e['DOPPLER_SECRET'] == 'from-doppler', 'doppler must win over the manual value'
+assert e['GREETING'] == 'doppler wins' and e['API_KEY'] == 'sk_live_smoke'
+assert e['KEEP'] == 'kept', 'variables only set by hand survive'
+assert 'DOPPLER_SECRET=from-doppler' in d['build'] and 'API_KEY=sk_live_smoke' in d['build'], 'the build sees the secrets too'
+" && pass "the app and its build get Doppler's values over the manual ones; manual-only values survive" || fail "environment wrong"
+logtext=$(api "/projects/$DID/deploys/$DD/log")
+echo "$logtext" | has 'doppler: fetched 4 variable' && pass "the deploy log says how many variables were fetched" || fail "no fetch note in the log"
+if echo "$logtext" | hasE 'sk_live_smoke|from-doppler'; then fail "the deploy log contains a secret value"; else pass "and never a value"; fi
+[ "$(stat -c %a "$DATA/doppler/$DID.json" 2>/dev/null || stat -f %Lp "$DATA/doppler/$DID.json")" = 600 ] && pass "the fallback copy of the secrets is mode 600" || fail "fallback copy has the wrong mode"
+api "/api/v1/audit?limit=500" | python3 -c "import sys,json; d=json.load(sys.stdin); assert any(e['action']=='doppler.connect' and e['detail']=='production token set' for e in d); assert 'SMOKETOKEN' not in json.dumps(d)" \
+  && pass "the audit log records the connection, not the token" || fail "audit log wrong"
+
+echo "doppler outage"
+echo down >"$WORK/doppler-mode"
+DD2=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$DID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$DD2")" = failed ] && pass "with Doppler down a new deploy fails instead of shipping without its secrets" || fail "deploy did not fail"
+api "/projects/$DID/deploys/$DD2/log" | has 'rather than ship stale secrets' && pass "and says why" || fail "no explanation in the log"
+via dop.localhost / | has '"DOPPLER_SECRET":"from-doppler"' && pass "the live release keeps serving untouched" || fail "live release disturbed by the failed deploy"
+# Left down on purpose: the restart below must bring the app back from the last good copy.
+
 # ---- audit log ----
 echo "audit log"
 audit_json() { api "/api/v1/audit?limit=500"; }
@@ -765,6 +857,8 @@ curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/l
 for _ in $(seq 1 60); do [ "$(via_code node.localhost /)" = 200 ] && break; sleep 0.5; done
 via node.localhost / | has "node v2" && pass "live release is routed again through the proxy" || fail "release not relaunched"
 via static.localhost / | has "static v1" && pass "static site is routed again" || fail "static site not relaunched"
+for _ in $(seq 1 60); do [ "$(via_code dop.localhost /)" = 200 ] && break; sleep 0.5; done
+via dop.localhost / | has '"DOPPLER_SECRET":"from-doppler"' && pass "with Doppler still down, a restart brings the app back with its last good secrets" || fail "app relaunched without its Doppler secrets"
 [ "$(via_code empty.localhost /)" = 503 ] && pass "domains reloaded from the database" || fail "domains not reloaded"
 sleep 10
 [ "$(events alert.firing)" = "$FIRING_BEFORE_RESTART" ] && pass "restarting serveit raised no false 'down' alert while apps were being brought back" || fail "a false alert fired across the restart"

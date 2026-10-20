@@ -59,6 +59,14 @@ pub fn effective_env(state: &AppState, project: &Project) -> Result<Vec<(String,
     }
 }
 
+/// The variables a project's processes get: the manually entered ones with its Doppler secrets
+/// on top. `allow_cache` lets a Doppler outage fall back to the last good fetch (restarts and
+/// rollbacks); a new deploy passes `false` so it never ships stale secrets unnoticed.
+pub async fn runtime_env(state: &AppState, project: &Project, allow_cache: bool, log: Option<&Path>) -> Result<Vec<(String, String)>> {
+    let base = effective_env(state, project)?;
+    crate::doppler::apply(state, project, base, allow_cache, log).await
+}
+
 async fn run(state: AppState, project_id: i64, deploy_id: i64) {
     let lock = state.project_lock(project_id);
     let _guard = lock.lock().await;
@@ -94,7 +102,8 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path) 
     let project = db
         .get_project(project_id)?
         .context("project was deleted before the deploy started")?;
-    let env = effective_env(state, &project)?;
+    // Fetched before anything is cloned or built, so a Doppler problem stops the deploy early.
+    let env = runtime_env(state, &project, false, Some(log)).await?;
 
     // ---- clone / fetch ----
     db.set_deploy_status(deploy_id, status::CLONING)?;
@@ -163,7 +172,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path) 
 
     // ---- start next to the old release, gate on health, then swap ----
     db.set_deploy_status(deploy_id, status::STARTING)?;
-    let (port, _) = start_and_gate(state, &project, deploy_id, &plan, log).await?;
+    let (port, _) = start_and_gate(state, &project, deploy_id, &plan, env, log).await?;
     go_live(state, project_id, deploy_id, port, &plan, log).await
 }
 
@@ -174,9 +183,9 @@ async fn start_and_gate(
     project: &Project,
     deploy_id: i64,
     plan: &Plan,
+    env: Vec<(String, String)>,
     log: &Path,
 ) -> Result<(u16, Option<u32>)> {
-    let env = effective_env(state, project)?;
     let reservation = alloc_port()?;
     let port = reservation.port();
     let started = state
@@ -272,7 +281,9 @@ pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Resu
     let log = state.paths.build_log(project_id, deploy_id);
     append_log(&log, &format!("rollback: bringing release {deploy_id} back"));
     let result = async {
-        let (port, _) = start_and_gate(state, &project, deploy_id, &plan, &log).await?;
+        // A rollback is what you reach for during an incident: Doppler being down must not stop it.
+        let env = runtime_env(state, &project, true, Some(&log)).await?;
+        let (port, _) = start_and_gate(state, &project, deploy_id, &plan, env, &log).await?;
         go_live(state, project_id, deploy_id, port, &plan, &log).await
     }
     .await;
@@ -361,6 +372,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     state.db.delete_project(project_id)?;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
     sync_hosts(state)?;
+    let _ = std::fs::remove_file(state.paths.doppler_cache(project_id));
     let dir = state.paths.project_dir(project_id);
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;
@@ -453,7 +465,7 @@ async fn relaunch(state: &AppState, project: &Project, deploy_id: i64) -> Result
         tracing::warn!("{}: running instance {deploy_id} is not answering; restarting it", project.name);
         state.runner.stop(deploy_id, Duration::from_secs(5)).await;
     }
-    let env = effective_env(state, project)?;
+    let env = runtime_env(state, project, true, None).await?;
     let reservation = alloc_port()?;
     let port = reservation.port();
     let started = state

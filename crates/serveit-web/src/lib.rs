@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod charts;
 pub mod deploy;
+pub mod doppler;
 pub mod hooks;
 pub mod logs;
 pub mod monitor;

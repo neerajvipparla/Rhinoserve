@@ -252,6 +252,8 @@ pub struct ProjectPage<'a> {
     /// Busiest routes over the last `route_hours` hours.
     pub routes: &'a [RouteTotals],
     pub route_hours: i64,
+    /// A positive message to show above the page (for example after connecting Doppler).
+    pub note: Option<&'a str>,
 }
 
 pub fn project(v: &ProjectPage) -> Markup {
@@ -285,6 +287,7 @@ pub fn project(v: &ProjectPage) -> Markup {
             div style="margin-bottom:16px" { (alert("", &format!("Branch preview of {}. It follows {} and gets the parent's preview variables.", parent.name, p.branch))) }
         }
         @if let Some(e) = v.error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
+        @if let Some(n) = v.note { div style="margin-bottom:16px" { (alert("success", n)) } }
         div.stack {
             @if live.is_some() || (v.proxy_port.is_some() && !v.domains.is_empty()) {
                 div.row.small {
@@ -351,6 +354,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                         div.field { button.btn type="submit" { "Save" } }
                     }
                 }))
+                (doppler_card(v))
             }
 
             section.card style="border-color:color-mix(in oklab,var(--destructive) 40%,transparent)" {
@@ -362,6 +366,53 @@ pub fn project(v: &ProjectPage) -> Markup {
                     }
                 }
             }
+        }
+    })
+}
+
+/// Where this project's variables can come from Doppler. Tokens are write-only: the page shows
+/// only a masked form of a saved one.
+fn doppler_card(v: &ProjectPage) -> Markup {
+    let p = v.project;
+    let status = |label: &str, token: &Option<String>| -> Markup {
+        html! {
+            div.row.small {
+                strong { (label) }
+                @match token {
+                    Some(t) => { span.badge.success { "connected" } code { (crate::doppler::mask(t)) } }
+                    None => { span.badge.outline { "not connected" } }
+                }
+            }
+        }
+    };
+    card(Some("Doppler"), Some("Fetch this project's environment variables from Doppler at every deploy, instead of copying them here."), html! {
+        (status("Production", &p.doppler_token))
+        (status("Previews", &p.doppler_preview_token))
+        form method="post" action=(format!("/projects/{}/doppler", p.id)) style="margin-top:12px" autocomplete="off" {
+            input type="hidden" name="action" value="save";
+            div.field { label for="dt" { "Service token for production" }
+                input.input #dt type="password" name="token" placeholder="dp.st.prd.…" autocomplete="off" spellcheck="false"; }
+            div.field { label for="dpt" { "Service token for branch previews (optional)" }
+                input.input #dpt type="password" name="preview_token" placeholder="dp.st.dev.…" autocomplete="off" spellcheck="false";
+                p.help { "Use a different Doppler config here. Previews run code from any branch, so they never get the production token unless you also enable \"previews inherit production variables\"." } }
+            div.field { button.btn type="submit" { "Verify and save" } }
+        }
+        @if p.doppler_token.is_some() || p.doppler_preview_token.is_some() {
+            div.row style="margin-top:4px" {
+                form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="test"; button.btn.outline.sm type="submit" { "Test connection" } }
+                @if p.doppler_token.is_some() {
+                    form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="production"; button.btn.ghost.sm type="submit" { "Remove production token" } }
+                }
+                @if p.doppler_preview_token.is_some() {
+                    form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="preview"; button.btn.ghost.sm type="submit" { "Remove preview token" } }
+                }
+            }
+        }
+        p.help style="margin-top:8px" {
+            "Create a " strong { "service token" } " on the Doppler config's Access tab (it starts with " code { "dp.st." } "). "
+            "Doppler's values override same-named variables typed in Settings. They are fetched before each build, so builds see them too. "
+            "If Doppler is unreachable a new deploy stops instead of shipping stale secrets; restarts and rollbacks use the last good copy. "
+            "The token is stored like other secrets here (plaintext until milestone 6) and is never shown again."
         }
     })
 }

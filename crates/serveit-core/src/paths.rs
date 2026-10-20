@@ -19,6 +19,12 @@ impl Paths {
         self.root.join("serveit.db")
     }
 
+    /// The last successful Doppler fetch for a project, kept under a root-only directory so a
+    /// Doppler outage cannot stop an app from being restarted or rolled back.
+    pub fn doppler_cache(&self, project: i64) -> PathBuf {
+        self.root.join("doppler").join(format!("{project}.json"))
+    }
+
     pub fn project_dir(&self, project: i64) -> PathBuf {
         self.root.join("projects").join(project.to_string())
     }

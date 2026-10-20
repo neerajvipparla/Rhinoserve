@@ -494,6 +494,38 @@ Where the code differs from, or narrows, the design above:
     throwaway containers (a plain server and a TLS server with a private CA); `PG_VERSION=15` picks
     the version. The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184
     end-to-end checks with `SERVEIT_DATABASE_URL` set.
+- **Doppler:** a project's environment variables can come from Doppler instead of the settings form.
+  The owner pastes a Doppler *service token* (`dp.st.…`, which names one project and config by
+  itself) on the project page; serveit verifies it against Doppler before saving it, and from then
+  on downloads that config's secrets at every deploy. They are merged over the manually entered
+  variables (**Doppler wins** on a clash; manual-only variables survive) and are what the build,
+  the running app, restarts and rollbacks all see. The fetch happens before anything is cloned or
+  built, so a Doppler problem stops a deploy early.
+  - **No stale secrets.** If Doppler cannot be reached, a *new deploy fails* (the live release keeps
+    serving) rather than shipping without, or with old, secrets. Restarting an app after serveit
+    restarts, and rolling back, fall back to the last successful fetch, kept in
+    `<data dir>/doppler/<project>.json` (directory 0700, file 0600, root only), so an outage never
+    blocks recovery. The copy is removed with the project or when its token is removed.
+  - **Previews.** A branch preview never gets the production token. A project may have a second
+    token for previews (a different Doppler config); production's secrets only reach previews if
+    the owner also enabled "previews inherit production variables", and the preview's own secrets
+    then win.
+  - **Secret handling.** The request is made by `curl`, with the token in a 0600 config file that is
+    deleted right after (the alert-delivery pattern), so it is never on a command line. Tokens are
+    write-only in the UI (shown masked), never in the JSON API, errors, the audit log or the deploy
+    log; the log records how many variables were fetched, never their names or values. Tokens are
+    stored in plaintext in the database like the other secrets here, until encryption (milestone 6);
+    with PostgreSQL that means they sit in the hosted database.
+  - **Pieces.** `doppler.rs` (fetch, parse, merge, cache), `deploy::runtime_env`, the Doppler card
+    and `POST /projects/{id}/doppler` (`save` verifies and stores, `test` lists variable names,
+    `remove`), migration 10 (SQLite) / 3 (PostgreSQL). `SERVEIT_DOPPLER_API` overrides the API URL
+    (tests, gateways). Not built: Doppler webhooks to redeploy when a secret changes (redeploy by
+    hand for now) and encrypting the stored token.
+  - **Tests.** Unit tests for token validation, response parsing, precedence, the cache, previews
+    and the page; `scripts/smoke.sh` runs a stand-in Doppler and checks, with the real binary,
+    that secrets reach the app and its build, win over manual values, never appear in `ps`, the
+    log or the audit log, that an outage fails a deploy but not a restart, and that the cache is
+    mode 600. Not run under real systemd, or against PostgreSQL, for this change.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
 - **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`

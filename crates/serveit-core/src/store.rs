@@ -8,7 +8,7 @@ use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
 
 const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at,\
     webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
-    preview_inherit_env";
+    preview_inherit_env,doppler_token,doppler_preview_token";
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
@@ -29,6 +29,8 @@ fn project_row(r: &Row) -> crate::sql::Result<Project> {
         max_previews: r.get(12)?,
         preview_env: r.get(13)?,
         preview_inherit_env: r.get::<i64>(14)? != 0,
+        doppler_token: r.get(15)?,
+        doppler_preview_token: r.get(16)?,
     })
 }
 
@@ -264,6 +266,23 @@ impl Db {
         self.with(|c| {
             c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, secret])?;
             Ok(())
+        })
+    }
+
+    /// Set (or clear, with `None`) a project's Doppler service tokens. `None` leaves a token
+    /// as it is; `Some("")` removes it.
+    pub fn set_doppler_tokens(&self, id: i64, token: Option<&str>, preview_token: Option<&str>) -> Result<()> {
+        let clean = |t: Option<&str>| t.map(|t| t.trim().to_string());
+        self.with(|c| {
+            c.transaction(|tx| {
+                if let Some(t) = clean(token) {
+                    tx.execute("UPDATE projects SET doppler_token = ?2 WHERE id = ?1", params![id, Some(t).filter(|t| !t.is_empty())])?;
+                }
+                if let Some(t) = clean(preview_token) {
+                    tx.execute("UPDATE projects SET doppler_preview_token = ?2 WHERE id = ?1", params![id, Some(t).filter(|t| !t.is_empty())])?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -1517,5 +1536,21 @@ mod tests {
         assert_eq!(db.route_totals(p, 0, 10).unwrap()[0].req, 1);
         db.delete_project(p).unwrap();
         assert!(db.route_totals(p, 0, 10).unwrap().is_empty(), "history goes with the project");
+    }
+    #[test]
+    fn doppler_tokens_are_stored_cleared_and_never_serialized() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        let get = || db.get_project(p).unwrap().unwrap();
+        assert_eq!((get().doppler_token, get().doppler_preview_token), (None, None));
+        db.set_doppler_tokens(p, Some("  dp.st.prd.secretvalue  "), Some("dp.st.dev.other")).unwrap();
+        assert_eq!(get().doppler_token.as_deref(), Some("dp.st.prd.secretvalue"), "trimmed");
+        assert_eq!(get().doppler_preview_token.as_deref(), Some("dp.st.dev.other"));
+        // None leaves a token alone; an empty string removes it.
+        db.set_doppler_tokens(p, None, Some("")).unwrap();
+        assert_eq!(get().doppler_token.as_deref(), Some("dp.st.prd.secretvalue"));
+        assert_eq!(get().doppler_preview_token, None);
+        let json = serde_json::to_string(&get()).unwrap();
+        assert!(!json.contains("secretvalue") && !json.contains("doppler"), "{json}");
     }
 }

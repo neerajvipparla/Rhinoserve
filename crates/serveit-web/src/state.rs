@@ -96,10 +96,14 @@ impl AppState {
 /// A state backed by an in-memory database, for unit tests.
 #[cfg(test)]
 pub fn test_state() -> AppState {
+    // A directory of its own that exists, so the host sampler can measure its disk and tests
+    // that write files (project ids repeat from 1) cannot see each other's.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!("serveit-test-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
     AppState::new(
         Db::open_test().unwrap(),
-        // A directory that exists, so the host sampler can measure its disk.
-        Paths::new(std::env::temp_dir()),
+        Paths::new(dir),
         Arc::new(serveit_run::DevRunner::new()),
         Proxy::new("http"),
         Opts {

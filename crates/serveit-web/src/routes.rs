@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}", get(project_page))
         .route("/projects/{id}/deploy", post(trigger_deploy))
         .route("/projects/{id}/settings", post(save_settings))
+        .route("/projects/{id}/doppler", post(save_doppler))
         .route("/projects/{id}/domains", post(save_domains))
         .route("/projects/{id}/auto-deploy", post(save_auto_deploy))
         .route("/projects/{id}/webhook/regenerate", post(regenerate_webhook))
@@ -430,7 +431,7 @@ fn render_project(
     headers: &HeaderMap,
     error: Option<&str>,
 ) -> Res<Markup> {
-    render_project_in(state, user, p, headers, error, 24)
+    render_project_in(state, user, p, headers, error, None, 24)
 }
 
 /// Like [`render_project`], with the window (in hours) the routes table covers.
@@ -440,6 +441,7 @@ fn render_project_in(
     p: &Project,
     headers: &HeaderMap,
     error: Option<&str>,
+    note: Option<&str>,
     route_hours: i64,
 ) -> Res<Markup> {
     let deploys = state.db.list_deploys(p.id, 30)?;
@@ -539,6 +541,7 @@ fn render_project_in(
         rate_limit,
         routes: &routes,
         route_hours,
+        note,
     }))
 }
 
@@ -561,7 +564,108 @@ async fn project_page(
 ) -> Res {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let hours = q.routes.filter(|h| ROUTE_WINDOWS.contains(h)).unwrap_or(24);
-    Ok(html(render_project_in(&state, &user, &p, &headers, None, hours)?))
+    Ok(html(render_project_in(&state, &user, &p, &headers, None, None, hours)?))
+}
+
+#[derive(Deserialize)]
+struct DopplerForm {
+    /// `save`, `remove` or `test`.
+    action: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    preview_token: String,
+    /// For `remove`: `production` or `preview`.
+    #[serde(default)]
+    which: String,
+}
+
+/// Connect a project to Doppler, disconnect it, or check the connection. A token is verified
+/// against Doppler before it is saved, and is never shown again (only a masked form).
+async fn save_doppler(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(f): Form<DopplerForm>,
+) -> Res {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    if p.parent_id.is_some() {
+        return Err(AppError::NotFound); // a preview uses its parent's settings
+    }
+    let page = |status: StatusCode, error: Option<&str>, note: Option<&str>| -> Res {
+        let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+        Ok(html_status(status, render_project_in(&state, &user, &p, &headers, error, note, 24)?))
+    };
+    let fail = |msg: String| page(StatusCode::BAD_REQUEST, Some(&msg), None);
+    match f.action.as_str() {
+        "save" => {
+            let (prod, preview) = (f.token.trim(), f.preview_token.trim());
+            if prod.is_empty() && preview.is_empty() {
+                return fail("paste a Doppler service token first".into());
+            }
+            let mut counts = Vec::new();
+            for (label, token) in [("production", prod), ("preview", preview)] {
+                if token.is_empty() {
+                    continue;
+                }
+                if let Err(e) = crate::doppler::check_token(token) {
+                    return fail(format!("{label} token: {e}"));
+                }
+                match crate::doppler::fetch(state.paths.root(), token).await {
+                    Ok(fetched) => counts.push(format!("{label}: {} variable(s)", fetched.vars.len())),
+                    Err(e) => return fail(format!("{label} token: {e:#}")),
+                }
+            }
+            state.db.set_doppler_tokens(id, (!prod.is_empty()).then_some(prod), (!preview.is_empty()).then_some(preview))?;
+            state.audit(
+                &user.username,
+                &ip,
+                "doppler.connect",
+                &p.name,
+                &format!("{} token set", [(!prod.is_empty()).then_some("production"), (!preview.is_empty()).then_some("preview")].into_iter().flatten().collect::<Vec<_>>().join(" and ")),
+            );
+            page(StatusCode::OK, None, Some(&format!("Connected to Doppler ({}). Variables are fetched on the next deploy.", counts.join(", "))))
+        }
+        "remove" => {
+            let (prod, preview) = match f.which.as_str() {
+                "production" => (Some(""), None),
+                "preview" => (None, Some("")),
+                _ => return fail("unknown token".into()),
+            };
+            state.db.set_doppler_tokens(id, prod, preview)?;
+            if f.which == "production" {
+                let _ = std::fs::remove_file(state.paths.doppler_cache(id));
+            }
+            state.audit(&user.username, &ip, "doppler.disconnect", &p.name, &format!("{} token removed", f.which));
+            page(StatusCode::OK, None, Some("Disconnected. The running app keeps the variables it has; the next deploy will not fetch them."))
+        }
+        "test" => {
+            let mut parts = Vec::new();
+            for (label, token) in [("production", &p.doppler_token), ("preview", &p.doppler_preview_token)] {
+                let Some(token) = token else { continue };
+                match crate::doppler::fetch(state.paths.root(), token).await {
+                    Ok(fetched) => {
+                        let names: Vec<&str> = fetched.vars.iter().map(|(k, _)| k.as_str()).take(40).collect();
+                        let more = fetched.vars.len().saturating_sub(names.len());
+                        parts.push(format!(
+                            "{label}: {} variable(s): {}{}",
+                            fetched.vars.len(),
+                            names.join(", "),
+                            if more > 0 { format!(" and {more} more") } else { String::new() }
+                        ));
+                    }
+                    Err(e) => return fail(format!("{label} token: {e:#}")),
+                }
+            }
+            if parts.is_empty() {
+                return fail("this project is not connected to Doppler".into());
+            }
+            page(StatusCode::OK, None, Some(&format!("Doppler is reachable. {}", parts.join(" · "))))
+        }
+        _ => fail("unknown action".into()),
+    }
 }
 
 async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
@@ -1272,7 +1376,7 @@ mod tests {
             (p, sample("POST /login", 20, 20, 0, 0, 0)),
         ]).unwrap();
 
-        let page = |hours| render_project_in(&state, &user, &state.db.get_project(p).unwrap().unwrap(), &HeaderMap::new(), None, hours).ok().unwrap().into_string();
+        let page = |hours| render_project_in(&state, &user, &state.db.get_project(p).unwrap().unwrap(), &HeaderMap::new(), None, None, hours).ok().unwrap().into_string();
         let html = page(24);
         for needle in ["Routes", "/orders/:id", "/login", "Rate limited", "Server errors", "(80.0%)", "?routes=6", "(other)"] {
             assert!(html.contains(needle), "page is missing {needle}");
@@ -1287,8 +1391,81 @@ mod tests {
 
         // Another project with no traffic gets the empty state, not an empty table.
         let q = state.db.create_project("quiet", "/r", "main").unwrap();
-        let empty = render_project_in(&state, &user, &state.db.get_project(q).unwrap().unwrap(), &HeaderMap::new(), None, 24).ok().unwrap().into_string();
+        let empty = render_project_in(&state, &user, &state.db.get_project(q).unwrap().unwrap(), &HeaderMap::new(), None, None, 24).ok().unwrap().into_string();
         assert!(empty.contains("No requests in the last 24 hour(s)"));
+    }
+
+    #[tokio::test]
+    async fn connecting_doppler_verifies_the_token_hides_it_and_never_audits_it() {
+        use axum::routing::get;
+        let _serial = crate::doppler::API_LOCK.lock().await;
+        // A fake Doppler that accepts exactly one token.
+        let app = axum::Router::new().route(
+            "/v3/configs/config/secrets/download",
+            get(|h: HeaderMap| async move {
+                if h.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer dp.st.prd.GOODTOKEN1234567890") {
+                    (StatusCode::OK, "{\"DATABASE_URL\":\"postgres://x\",\"STRIPE_KEY\":\"sk_live_hunter2\"}")
+                } else {
+                    (StatusCode::UNAUTHORIZED, "{\"messages\":[\"Invalid Auth token\"]}")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        unsafe { std::env::set_var("SERVEIT_DOPPLER_API", &url) };
+
+        let state = crate::state::test_state();
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        let user = state.db.user_for_session("tok").unwrap().unwrap();
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        let call = |action: &str, token: &str, which: &str| {
+            let state = state.clone();
+            let user = user.clone();
+            let form = DopplerForm { action: action.into(), token: token.into(), preview_token: String::new(), which: which.into() };
+            async move {
+                save_doppler(State(state), AuthUser(user), ClientIp("127.0.0.1".into()), Path(id), HeaderMap::new(), Form(form))
+                    .await
+                    .ok()
+                    .unwrap()
+            }
+        };
+        let body = |r: Response| async move { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() };
+
+        // A wrong kind of token and a token Doppler rejects are both refused, and nothing is stored.
+        let r = call("save", "not-a-token", "").await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("service token"));
+        let r = call("save", "dp.st.prd.WRONGTOKEN1234567890", "").await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let page = body(r).await;
+        assert!(page.contains("rejected the token") && !page.contains("WRONGTOKEN"), "an error never echoes the token");
+        assert_eq!(state.db.get_project(id).unwrap().unwrap().doppler_token, None);
+
+        // The right token is verified, stored, and shown only masked.
+        let r = call("save", "dp.st.prd.GOODTOKEN1234567890", "").await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let page = body(r).await;
+        assert!(page.contains("Connected to Doppler") && page.contains("2 variable(s)"), "{page}");
+        assert!(page.contains("dp.st.prd.…7890") && !page.contains("GOODTOKEN"), "the saved token is masked");
+        assert_eq!(state.db.get_project(id).unwrap().unwrap().doppler_token.as_deref(), Some("dp.st.prd.GOODTOKEN1234567890"));
+
+        // Testing lists variable names, never values.
+        let page = body(call("test", "", "").await).await;
+        assert!(page.contains("DATABASE_URL") && page.contains("STRIPE_KEY"), "{page}");
+        assert!(!page.contains("hunter2") && !page.contains("postgres://x"), "values are never shown");
+
+        // The audit log records that a token was set, not the token.
+        let audit = state.db.recent_audit(50, None).unwrap();
+        assert!(audit.iter().any(|e| e.action == "doppler.connect" && e.detail == "production token set"));
+        assert!(audit.iter().all(|e| !e.detail.contains("GOODTOKEN") && !e.target.contains("GOODTOKEN")));
+
+        // Removing disconnects.
+        let page = body(call("remove", "", "production").await).await;
+        assert!(page.contains("Disconnected") && page.contains("not connected"));
+        assert_eq!(state.db.get_project(id).unwrap().unwrap().doppler_token, None);
+        assert_eq!(call("test", "", "").await.status(), StatusCode::BAD_REQUEST, "nothing to test once disconnected");
     }
 
     #[test]

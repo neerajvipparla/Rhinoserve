@@ -178,6 +178,10 @@ CREATE TABLE route_metrics (
     PRIMARY KEY (project_id, route, ts)
 );
 CREATE INDEX route_metrics_ts ON route_metrics(ts);
+"#,
+r#"
+ALTER TABLE projects ADD COLUMN doppler_token TEXT;
+ALTER TABLE projects ADD COLUMN doppler_preview_token TEXT;
 "#];
 
 // ---- the shared dialect, translated ----

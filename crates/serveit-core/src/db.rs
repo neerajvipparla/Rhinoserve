@@ -195,6 +195,12 @@ INSERT INTO checks_new (project_id, ts, ok, status, latency_ms)
 DROP TABLE checks;
 ALTER TABLE checks_new RENAME TO checks;
 CREATE INDEX checks_project_ts ON checks(project_id, ts);
+"#,
+r#"
+-- Doppler service tokens: a project's variables can come from Doppler instead of (or on top of)
+-- the ones typed into the settings form. Stored in plaintext like the other secrets here.
+ALTER TABLE projects ADD COLUMN doppler_token TEXT;
+ALTER TABLE projects ADD COLUMN doppler_preview_token TEXT;
 "#];
 
 /// The database: SQLite in a file under the data directory (the default), or a PostgreSQL server
