@@ -1,0 +1,89 @@
+use serde::{Deserialize, Serialize};
+
+pub mod status {
+    pub const QUEUED: &str = "queued";
+    pub const CLONING: &str = "cloning";
+    pub const BUILDING: &str = "building";
+    pub const STARTING: &str = "starting";
+    pub const LIVE: &str = "live";
+    pub const SUPERSEDED: &str = "superseded";
+    pub const FAILED: &str = "failed";
+    pub const STOPPED: &str = "stopped";
+
+    /// In-flight states: the deploy task is (or should be) running.
+    pub fn is_active(s: &str) -> bool {
+        matches!(s, QUEUED | CLONING | BUILDING | STARTING)
+    }
+
+    /// The log for this deploy will not grow any more.
+    pub fn is_terminal(s: &str) -> bool {
+        matches!(s, LIVE | SUPERSEDED | FAILED | STOPPED)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+    pub repo_url: String,
+    pub branch: String,
+    pub auto_deploy: bool,
+    /// `KEY=VALUE` lines. Stored in plaintext until encrypted variables land (milestone 6).
+    #[serde(skip)]
+    pub env: String,
+    pub current_deploy_id: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Deploy {
+    pub id: i64,
+    pub project_id: i64,
+    pub branch: String,
+    pub commit_sha: Option<String>,
+    pub status: String,
+    pub port: Option<u16>,
+    pub pid: Option<u32>,
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub plan: Option<String>,
+    pub source: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+/// What to run for a release. Serialized into `deploys.plan` so a release can be
+/// restarted after serveit restarts without re-detecting the stack.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunKind {
+    Command { cmd: String },
+    Static { dir: String, spa: bool },
+}
+
+/// Per-client-IP token bucket applied by the proxy to one project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimit {
+    pub requests_per_second: u32,
+    pub burst: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub stack: String,
+    pub install: Option<String>,
+    pub build: Vec<String>,
+    pub run: RunKind,
+    /// Custom health path. `None` means any answer to `GET /` other than 502-504.
+    pub health: Option<String>,
+    /// `#[serde(default)]`: plans stored before milestone 3 have no such field.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
+}

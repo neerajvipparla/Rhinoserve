@@ -1,0 +1,109 @@
+//! The dashboard, JSON API and deploy pipeline.
+
+pub mod deploy;
+pub mod routes;
+pub mod state;
+pub mod views;
+
+use anyhow::{Context, Result};
+use serveit_proxy::{DASHBOARD, Upstream};
+use state::AppState;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+/// After a shutdown signal, servers get this long to finish requests. Open SSE log streams
+/// and WebSockets would otherwise keep them waiting forever.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Serve the dashboard (and the proxy, if `opts.proxy_bind` is set) until Ctrl-C or SIGTERM,
+/// then stop every app this process started.
+pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
+    deploy::reconcile(&state).await;
+
+    let dashboard = TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding {bind}"))?;
+    tracing::info!("dashboard listening on http://{bind}");
+    if let Some(host) = &state.opts.dashboard_host {
+        let port = dashboard.local_addr()?.port();
+        state.proxy.set_upstream(DASHBOARD, Some(Upstream::new(0, port)), None);
+        tracing::info!("dashboard also served through the proxy on host {host}");
+    }
+    let proxy_listener = match state.opts.proxy_bind {
+        Some(addr) => {
+            let l = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding proxy on {addr}"))?;
+            tracing::info!("proxy listening on http://{addr}");
+            Some(l)
+        }
+        None => None,
+    };
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop_tx.send(true);
+    });
+
+    let dashboard_server = with_deadline(
+        axum::serve(dashboard, routes::router(state.clone()))
+            .with_graceful_shutdown(stopped(stop_rx.clone()))
+            .into_future(),
+        stop_rx.clone(),
+    );
+    let proxy_server = async {
+        match proxy_listener {
+            Some(l) => {
+                with_deadline(
+                    state.proxy.clone().serve(l, stopped(stop_rx.clone())),
+                    stop_rx.clone(),
+                )
+                .await
+            }
+            None => Ok(()),
+        }
+    };
+    tokio::try_join!(dashboard_server, proxy_server)?;
+
+    if state.runner.survives_restart() {
+        tracing::info!("shutting down: apps keep running and will be adopted on the next start");
+    } else {
+        tracing::info!("shutting down: stopping apps");
+        state.runner.stop_all().await;
+    }
+    Ok(())
+}
+
+async fn stopped(mut rx: watch::Receiver<bool>) {
+    let _ = rx.wait_for(|stop| *stop).await;
+}
+
+/// Run `server`; once shutdown is signalled give it `SHUTDOWN_GRACE` and then give up on it.
+async fn with_deadline(
+    server: impl Future<Output = std::io::Result<()>>,
+    rx: watch::Receiver<bool>,
+) -> Result<()> {
+    tokio::select! {
+        result = server => result.map_err(Into::into),
+        _ = async {
+            stopped(rx).await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => {
+            tracing::warn!("closing connections that were still open after {}s", SHUTDOWN_GRACE.as_secs());
+            Ok(())
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).expect("installing SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}

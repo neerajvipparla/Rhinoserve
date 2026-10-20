@@ -1,0 +1,342 @@
+# serveit design
+
+A single-binary, Docker-free deploy and observability server for backends. Modeled on
+deploywithox.com (ox) and Coolify, built in Rust.
+
+Sections marked **Observed** come from ox's public docs (features, security, ox-skill.md,
+operate/leaving). Sections marked **Ours** are our own design, because ox does not document them.
+
+## Goals
+
+- Connect a git repo, pick branches, push, and the app builds and goes live.
+- Build and serve any branch, including per-branch previews.
+- One dashboard with login: deploys, logs, metrics, uptime, alerts, env vars.
+- No Docker. Light: one static binary, SQLite, no external services required.
+
+## Non-goals (v1)
+
+- Multi-server fleets (single server only; agent mode is a later milestone).
+- Managed databases (Postgres/Redis provisioning) and backups.
+- Team accounts and billing.
+
+## Topology (Ours, chosen)
+
+One `serveit` binary on the server, running as root under a systemd unit `serveit.service`.
+It contains:
+
+| Component | Job |
+|---|---|
+| `api` | JSON API + SSE streams, session and token auth |
+| `ui` | Dashboard, embedded in the binary (server-rendered HTML with maud, one inline script for log streaming, no Node build step) |
+| `git` | Clone/fetch via the system `git`; webhook receiver; polling fallback |
+| `builder` | Stack detection, build steps, build logs |
+| `runner` | Writes and controls one systemd unit per app release |
+| `proxy` | Hostname router + TLS (ACME), zero-downtime upstream swap |
+| `monitor` | Uptime checks, cgroup/proc metrics, alert rules |
+| `store` | SQLite (WAL) for state; files under `/srv/serveit` |
+
+## Deploy pipeline
+
+**Observed in ox:** build on the server, health-check, then switch traffic; a failed build leaves
+the live release running; the last 3 releases are kept for instant rollback.
+
+**Ours:**
+
+1. Trigger: webhook push, poll tick, manual button, or `serveit deploy`.
+2. Resolve the commit for the branch and create a `deploy` row (`queued`).
+3. `git remote update` on a bare mirror at `<data-dir>/projects/<id>/repo.git`, then
+   `git archive <sha> | tar -x` into `<data-dir>/projects/<id>/releases/<deploy-id>`.
+4. Detect the stack (see below) and run install and build as the project user, in a transient
+   sandboxed systemd scope, streaming output to the build log.
+5. Allocate a free port and write `serveit-<project>-<id>.service` (see Runtime).
+6. Start the unit and poll the health path until healthy or timeout.
+7. On healthy: atomically switch the proxy route to the new port, then stop the old unit after a
+   drain period. On failure: stop the new unit, mark `failed`, keep the old release live.
+8. Prune releases beyond the last 3. Rollback = start an old release's unit and switch the route.
+
+Per-project deploy lock: one deploy at a time, newer pushes supersede queued ones.
+
+## Environments and branches
+
+- A project has a production branch (default `main`), optional staging branch, and optional
+  preview mode: any pushed branch (or PR, later) gets `<branch-slug>.<project>.<base-domain>`.
+- Auto-deploy is a per-branch toggle. Previews are capped (default 3, oldest evicted).
+- Variables: per project, with per-environment overrides; stored encrypted at rest (see Security).
+
+## Stack detection and config
+
+**Observed in ox:** zero-config detection for common stacks; optional `ox.toml` with app, static,
+build, workers, cron, services, tools, storage and limits tables; the detected plan is shown before
+running.
+
+**Ours:** `serveit.toml` in the repo, a subset of ox's schema for v1:
+
+```toml
+domains = ["api.example.com"]
+
+[app]
+start  = "./target/release/api"   # default: detected
+health = "/healthz"               # default: any non-502-504 answer to GET /
+memory = "512M"
+port   = 0                        # 0 = allocate, passed as $PORT
+
+[build]
+install  = "npm ci"               # default: detected from lockfile
+commands = ["npm run build"]
+
+[workers]
+queue = "node worker.js"
+
+[cron.nightly]
+schedule = "0 3 * * *"            # UTC
+run      = "node jobs/nightly.js"
+
+[storage]
+keep = ["uploads"]                # persisted across releases
+```
+
+Detection order for v1: Rust (`Cargo.toml`), Go (`go.mod`), Node (`package.json` + lockfile),
+Python (`pyproject.toml`/`requirements.txt`), static (`index.html`). Toolchain versions come
+from `rust-toolchain.toml`, `.nvmrc`, `go.mod`, `.python-version`, installed on demand with `mise`
+(optional dependency; clear error if missing).
+
+## Runtime and isolation
+
+**Observed in ox:** one system user per project; hardened systemd unit with no extra privileges;
+cannot see other users' processes, load kernel modules, or write outside its directories; memory
+and CPU limits per project slice; ports reachable only by the project and the proxy.
+
+**Ours:** per release unit, generated from a template:
+
+```ini
+[Service]
+User=sv-<project>
+WorkingDirectory=/srv/serveit/<project>/releases/<id>
+EnvironmentFile=/srv/serveit/<project>/env/<environment>.env   # root-owned, group-readable
+Environment=PORT=<port>
+ExecStart=<start>
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/serveit/<project>/data
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=<memory>
+IPAddressDeny=169.254.169.254      # block cloud metadata
+```
+
+`Dev mode` (`serveit --dev`) replaces systemd with a plain child-process supervisor so the whole
+flow can be tested on macOS.
+
+## Proxy and TLS
+
+- Built on `hyper` + `rustls`. Routes by `Host` header from an in-memory table kept in sync with
+  SQLite. Route updates are atomic (`ArcSwap`), which gives the zero-downtime switch.
+- ACME HTTP-01 for each domain, certificates stored on disk, renewed at 30 days left. WebSocket
+  upgrade passthrough.
+- The dashboard is served on its own hostname through the same proxy.
+
+## Rolling swap (Kubernetes-style, no pods)
+
+The public address never changes: the proxy owns `:80/:443` and each app has a route
+`host -> upstream`. A deploy replaces the upstream, not a port.
+
+1. Start the new release on a fresh port (`PORT=<free>`), next to the old one.
+2. Gate: poll `health` until it passes N times in a row (default 3, 1s apart), within a timeout.
+   If it never passes, kill the new one and leave the old one serving.
+3. Swap: atomically replace the route's upstream with the new port. New requests go to the new
+   release; requests already in flight finish on the old one.
+4. Drain: wait until the old upstream has no open requests or the drain timeout passes
+   (default 30s; WebSockets get a close frame), then stop its unit.
+5. The new release is now "current". Rollback is the same swap in reverse to a kept release.
+
+Optional `replicas = N` runs N instances per release and rolls them one at a time
+(`maxSurge=1`, `maxUnavailable=0`). The proxy round-robins across healthy instances. Apps that
+cannot run two copies set `stop_before_start = true` and accept a short gap.
+
+Caveats we do not hide: database migrations must be backward compatible while both releases
+overlap, and the per-project deploy lock still allows only one rollout at a time.
+
+## API gateway and rate limiting
+
+serveit exposes two kinds of API:
+
+- **Management API** (`/api/v1/...` on the dashboard hostname): drives the UI and CLI. Session
+  cookie or API token auth, CSRF on browser calls, login throttling.
+- **Front door for your backends:** the proxy is the entry point for every app, so it applies
+  policy before a request reaches the app.
+
+Per-route proxy policy, set in the dashboard or in `serveit.toml`:
+
+```toml
+[app.rate_limit]
+requests_per_second = 50      # token bucket per client IP
+burst               = 100
+key                 = "ip"    # or "header:X-Api-Key"
+max_body            = "10M"
+max_connections     = 1000    # per route
+```
+
+Over the limit returns `429` with `Retry-After`. Counters are in memory (`governor`), so they
+reset on restart and are not shared across servers. Also applied globally: header size limits,
+slow-client timeouts, and a lower limit on the dashboard's login endpoint.
+
+## Observability
+
+**Observed in ox:** live logs for apps, jobs and deploys; checks every minute; usage charts with
+one-minute points for 24h and 15-minute points for 30 days; alerts for failed runs, crashing
+processes, unresponsive sites, high CPU/memory, nearly full disk; email and signed webhooks.
+
+**Ours:**
+
+- Logs: `journalctl -u <unit> -o json -f`, streamed to the UI over SSE; build logs stored as files.
+- Metrics: sample each unit's cgroup (`cpu.stat`, `memory.current`) and host `/proc` every 60s into
+  SQLite, with rollup from 1-minute to 15-minute buckets.
+- Uptime: HTTP check per domain every 60s.
+- Alerts: rules evaluated by `monitor`; sinks are signed webhook (HMAC-SHA256) and SMTP.
+- Audit log: logins, variable reads/writes, deploys, rollbacks, in SQLite.
+
+## Auth and security
+
+- Username + password (argon2id), optional TOTP, session cookie (`HttpOnly`, `Secure`,
+  `SameSite=Lax`), CSRF token on mutating requests, login rate limiting.
+- API tokens (hashed in DB) for the CLI.
+- First run: `serveit init` creates the admin user and prints a one-time setup URL.
+- Variables are encrypted with a key stored in `/etc/serveit/master.key` (mode 0600).
+- Webhooks are verified with `X-Hub-Signature-256`.
+- Private repos: deploy key per project (generated by serveit, shown once in the UI).
+
+## Data model (SQLite)
+
+`users`, `sessions`, `api_tokens`, `projects`, `repos`, `branches`, `environments`, `variables`,
+`deploys`, `releases`, `routes`, `domains`, `metrics_1m`, `metrics_15m`, `checks`, `alerts`,
+`alert_events`, `audit`.
+
+## Workspace layout
+
+```
+Cargo.toml                 # workspace
+crates/serveit-core        # config, models, store (rusqlite)
+crates/serveit-build       # detection, builder
+crates/serveit-run         # systemd + dev supervisor
+crates/serveit-proxy       # router + ACME
+crates/serveit-monitor     # metrics, checks, alerts
+crates/serveit-web         # axum API, SSE, templates, assets
+crates/serveit             # binary: server + CLI (clap)
+```
+
+## As built: milestones 1, 2 and 3
+
+Where the code differs from, or narrows, the design above:
+
+- **Crates:** `serveit-core`, `serveit-build`, `serveit-run`, `serveit-proxy`, `serveit-web` and
+  the `serveit` binary. `monitor` does not exist yet.
+- **Data dir:** `--data-dir` (or `SERVEIT_DATA_DIR`) is the only path setting. Default is
+  `./.serveit` with `--dev`, else `/srv/serveit`. Per project: `repo.git`, `releases/<deploy-id>`,
+  `logs/build-<id>.log`, `logs/app-<id>.log`. Paths use ids, never names.
+- **Runner:** a `Runner` trait with two implementations. `DevRunner` (`--dev`): plain child
+  processes, each in its own process group so stopping `npm start` also stops its `node`; runs on
+  macOS. `SystemdRunner` (default): see "Systemd runner" below. Without `--dev`, `serve` refuses
+  to start unless it is root on a Linux host running systemd.
+- **Static sites** are served in-process by `ServeDir` on a reserved port, so every release is
+  "an upstream on a port", which is what the proxy routes to.
+- **Ports:** `alloc_port()` returns a reservation that holds the socket bound until the runner
+  takes it. Closing and re-binding left a window in which concurrent deploys could get the same
+  port (found by a flaky test).
+- **Deploys:** states `queued -> cloning -> building -> starting -> live | failed`, then
+  `superseded` / `stopped`. Health gate: 3 consecutive passes within 60s; default accepts any
+  answer to `GET /` except 502-504, a custom `app.health` path must answer 2xx/3xx. After the gate:
+  promote in the database, swap the proxy route, drain the old release (up to 30s), stop it.
+  The live release is always kept on disk, plus the 2 newest other live/superseded ones.
+- **Restart:** apps die with serveit in dev mode, so on startup serveit fails interrupted deploys
+  and relaunches each project's live release from its stored plan on a fresh port.
+- **`serveit.toml`:** only `app.start`, `app.health`, `build.install`, `build.commands`,
+  `static.dir`, `static.spa`. Designed-but-unbuilt keys log a warning in the build log; unknown
+  keys warn too. Toolchains must already be on `PATH` (no `mise` yet).
+- **Auth:** argon2id passwords; session token is 32 random bytes in an `HttpOnly; SameSite=Lax`
+  cookie with only its SHA-256 stored; `Secure` only with `--secure-cookies` (Safari drops
+  Secure cookies on plain-http localhost). CSRF is an `Origin`-vs-`Host` check on every
+  non-GET. Five failed logins per username lock it for five minutes (in memory).
+  TOTP and API tokens are not built; the JSON API uses the session cookie.
+- **Not built yet:** TLS, `serveit install` (unit file, firewall, directories), TOTP, API tokens, webhooks and auto-deploy,
+  encrypted variables (project variables are plaintext `KEY=VALUE` text until milestone 6),
+  stop/start buttons, `max_body` / `max_connections` limits.
+- **Known limits:** each release builds from scratch (no build cache), `git submodules` are not
+  checked out, and project deletion waits for any in-flight deploy to finish.
+- **Proxy (`serveit-proxy`):** enabled with `serve --proxy-bind ADDR`; `--dashboard-host H` also
+  serves the dashboard on `H`. Built on axum + the hyper-util client. Routes `Host` (lowercased,
+  port and trailing dot dropped) to a project; request and response bodies are streamed with no
+  size limit; hop-by-hop headers are stripped; `X-Forwarded-For/Host/Proto` are set by the proxy
+  (the client IP is the TCP peer, never a client-supplied header). Upgrades (WebSocket) are
+  tunnelled and keep the upstream "in flight" until they close. 404 unknown host, 503 no live
+  release, 502 upstream failed, 504 no response headers within 120s, 429 rate limited.
+- **Swap:** the route table is `host -> project -> Arc<Upstream>`; swapping replaces the `Arc`
+  under one write lock. Each `Upstream` counts in-flight requests via a guard that lives inside
+  the response body, so the count drops only when the body finishes streaming.
+- **Rollback:** `POST /projects/{id}/rollback/{deploy}` on a superseded release whose files and
+  plan still exist. Same health gate, swap and drain as a deploy, no rebuild. It reuses the
+  target deploy's row and log rather than creating a new deploy.
+- **Domains:** managed in the dashboard (table `domains`, unique across projects, DNS-label
+  validated, no wildcards), not in `serveit.toml`; the `domains` key there still warns.
+- **Rate limiting:** `[app.rate_limit] requests_per_second`, `burst` (default 2x) in
+  `serveit.toml`; a per-client-IP token bucket per project, in memory, so it resets on restart.
+  The key is always the IP; header-keyed limits are not built.
+- **Shutdown:** SIGTERM/Ctrl-C stops accepting, gives open connections 5s (SSE streams and
+  WebSockets would otherwise block forever), then stops the apps.
+- **Systemd runner (`serveit-run/src/systemd.rs`):**
+  - One transient unit per release, `serveit-<deploy-id>.service`, created with `systemd-run
+    --collect`. Apps outlive serveit: shutdown leaves them running and startup *adopts* a unit that
+    is active and answering (same pid, same port), restarts one that is active but not answering,
+    and stops units no project points at (orphans from a crash). `Restart=on-failure` makes systemd
+    revive a crashed app on the same port.
+  - One system user per project, `sv-<project id>`, created on first deploy and removed when the
+    project is deleted. Builds and the app both run as it. Builds start from a cleared
+    environment (`PATH`, `HOME`, `TMPDIR`, project variables); supplementary groups are dropped
+    when the uid changes. Toolchains must be on the system `PATH` (per-user installs such as nvm are
+    not visible to the project user).
+  - Unit hardening: `NoNewPrivileges`, `ProtectSystem=strict` (writable only: the release and the
+    project home), `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible`, kernel and
+    cgroup protections, no capabilities, `RestrictNamespaces`, `RestrictAddressFamilies`,
+    `UMask=0077`, `TasksMax=4096`, a syscall filter that drops mounts, swap, reboot, modules, raw
+    I/O, debugging and `io_uring`, and `IPAddressDeny=169.254.169.254`. Not set:
+    `MemoryDenyWriteExecute` (breaks JIT runtimes). No memory limit yet (`app.memory` is not built).
+  - Secrets: variables go in `<data-dir>/env/<deploy-id>.env` (root, mode 0600, read by systemd
+    itself), never on a command line or in `systemctl show`.
+  - Static sites run `serveit static-server` (hidden subcommand) as a unit under the project user,
+    so a symlink in a repo cannot make root serve `/etc/shadow`.
+  - Untrusted repo content: `package.json`, `Cargo.toml` and `serveit.toml` are read through
+    `read_regular`, which refuses symlinks (a TOML error would otherwise echo the target file);
+    release trees are handed to the project user with a symlink-safe `lchown` walk.
+  - Filesystem: `umask 077` in non-dev mode; data root `0711`, `projects/<id>` `0711`, everything
+    else private to root, database files forced to `0600`.
+  - Known gaps: apps may bind `0.0.0.0` (the firewall that hides direct ports is part of
+    `serveit install`, milestone 6); the data directory must not contain whitespace and must not be
+    under `/tmp`, `/home` or `/run`; no per-app memory or CPU limits yet.
+- **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
+  resolve here.
+- **Verification:** `cargo test --workspace` (52 unit tests); `scripts/smoke.sh` (60 end-to-end
+  checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
+  script with 87 checks against the real systemd runner inside a throwaway privileged Debian
+  container (needs Docker on the machine running the test; serveit itself never uses it). The
+  dev-mode script covers login, static and Node deploys, a
+  redeploy under a continuous request loop (0 failures) with a 4s request in flight across the
+  swap, a failed deploy keeping the old release, rollback and roll-forward, upgrade tunnelling,
+  429/404/503/400, restart relaunch and delete. As a negative control, setting the drain timeout
+  to 0 makes the in-flight check fail with a 502. The UI was checked through HTTP, not yet
+  looked at in a browser.
+
+## Milestones
+
+1. **Skeleton:** workspace, SQLite migrations, config, `serveit init`, login/session, empty dashboard.
+2. **Deploy MVP:** project CRUD, clone, detect + build (Rust/Node/Go/static), dev-mode runner, deploy log in UI.
+3. **Serve (done):** proxy with host routing, health-gated swap, drain, rollback, domains, rate
+   limiting, and the systemd runner.
+4. **Triggers:** GitHub webhook + polling, branch auto-deploy, previews.
+5. **Observability:** log streaming, metrics, uptime, alerts, audit log.
+6. **TLS + hardening:** ACME, encrypted variables, rate limits, `serveit install` (unit + user + dirs).
+7. **Later:** workers/cron, Python stack, multi-server agent mode, services.
