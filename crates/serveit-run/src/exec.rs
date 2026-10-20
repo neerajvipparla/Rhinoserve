@@ -16,6 +16,11 @@ pub fn kill_group(pgid: i32, signal: i32) -> bool {
 
 pub fn append_log(log: &Path, msg: &str) {
     use std::io::Write;
+    // The first line of a project's very first deploy is written before anything else has made
+    // the logs directory.
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(f, "[serveit] {msg}");
     }

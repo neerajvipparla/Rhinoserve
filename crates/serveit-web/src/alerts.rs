@@ -162,7 +162,7 @@ pub fn curl_args(config: &Path) -> Vec<String> {
     .collect()
 }
 
-fn config_path(root: &Path) -> Result<PathBuf> {
+pub(crate) fn config_path(root: &Path) -> Result<PathBuf> {
     let dir = root.join("tmp");
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;

@@ -54,6 +54,14 @@ pub struct Project {
     /// Also give previews the production variables. Off by default: a preview runs whatever
     /// anyone pushed to a branch and must not see production secrets unless asked to.
     pub preview_inherit_env: bool,
+    /// Doppler service token: this project's variables are fetched from Doppler at deploy time.
+    /// Never serialized.
+    #[serde(skip)]
+    pub doppler_token: Option<String>,
+    /// A separate Doppler service token for this project's branch previews (a different Doppler
+    /// config), so previews never need the production token.
+    #[serde(skip)]
+    pub doppler_preview_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
