@@ -261,6 +261,7 @@ pub struct ProjectPage<'a> {
     pub route_hours: i64,
     /// A positive message to show above the page (for example after connecting Doppler).
     pub note: Option<&'a str>,
+    pub public_port: crate::ports::PortStatus,
 }
 
 pub fn project(v: &ProjectPage) -> Markup {
@@ -315,6 +316,9 @@ pub fn project(v: &ProjectPage) -> Markup {
                     }
                     @if let Some(proxy_port) = v.proxy_port {
                         @for d in v.domains { span { "Served at " (ext_link(&public_url(d, proxy_port))) } }
+                    }
+                    @if let crate::ports::PortStatus::Listening(addr) = &v.public_port {
+                        span { "Also at " (ext_link(&format!("http://{}:{}", v.host, addr.port()))) " " span.muted { "(public port)" } }
                     }
                 }
             }
@@ -379,6 +383,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                         div.field { button.btn type="submit" { "Save" } }
                     }
                 }))
+                (public_port_card(v))
                 (commands_card(v))
                 (doppler_card(v))
             }
@@ -392,6 +397,34 @@ pub fn project(v: &ProjectPage) -> Markup {
                     }
                 }
             }
+        }
+    })
+}
+
+/// A fixed port for this project, so a firewall or cloud security rule can name it. The app's own
+/// port changes on every deploy; this one does not, and always forwards to the live release.
+fn public_port_card(v: &ProjectPage) -> Markup {
+    use crate::ports::PortStatus;
+    let p = v.project;
+    let value = p.public_port.map(|n| n.to_string()).unwrap_or_default();
+    card(Some("Public port"), Some("Serve this project on a fixed port, whatever the hostname. Handy when you reach it by IP, or your cloud firewall only allows specific ports."), html! {
+        div.row.small {
+            @match &v.public_port {
+                PortStatus::Off => { span.badge.outline { "off" } }
+                PortStatus::Listening(addr) => { span.badge.success { "listening" } code { (addr.to_string()) } }
+                PortStatus::Failed(why) => { span.badge.destructive { "not listening" } span { (why) } }
+            }
+        }
+        form method="post" action=(format!("/projects/{}/public-port", p.id)) style="margin-top:12px" {
+            div.field { label for="pp" { "Port" }
+                input.input #pp type="number" name="port" min="1" max="65535" value=(value) placeholder="9090";
+                p.help { "Leave empty to turn it off." } }
+            div.field { button.btn type="submit" { "Save" } }
+        }
+        p.help {
+            "Open this port in your firewall or cloud security group to reach the project directly at " code { "http://<this-server>:<port>" } ". "
+            "Your app still gets its own internal port in " code { "$PORT" } "; this one forwards to whichever release is live, so redeploys do not change it. "
+            "Rate limiting and metrics apply as usual. It listens on the same address as " code { "--proxy-bind" } ", and the proxy must be on."
         }
     })
 }

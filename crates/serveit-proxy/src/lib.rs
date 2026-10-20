@@ -364,6 +364,28 @@ impl Proxy {
         Router::new().fallback(handle).with_state(self.clone())
     }
 
+    /// Make sure `project` has a route (and so counters) even before it has a domain or a release,
+    /// so a fixed public port can answer 503 for it and count what it serves.
+    pub fn ensure_route(&self, project: i64) {
+        self.table_mut().routes.entry(project).or_insert_with(Route::new);
+    }
+
+    /// Serve `listener` as the public port of one project: every request on it goes to that
+    /// project, whatever its Host header says (or whether it has one). Same rate limiting, metrics
+    /// and zero-downtime swaps as host routing. Runs until the task is aborted or `shutdown` resolves.
+    pub async fn serve_project(
+        self: Arc<Self>,
+        project: i64,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.ensure_route(project);
+        let router = Router::new().fallback(handle_fixed).with_state(Fixed { proxy: self, project });
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(shutdown)
+            .await
+    }
+
     /// Serve on `listener` until `shutdown` resolves.
     pub async fn serve(
         self: Arc<Self>,
@@ -405,20 +427,34 @@ impl Proxy {
         }
     }
 
-    async fn forward(&self, peer: SocketAddr, mut req: Request) -> Response {
+    /// `fixed` is the project a public-port listener belongs to; `None` routes by Host header.
+    async fn forward(&self, peer: SocketAddr, mut req: Request, fixed: Option<i64>) -> Response {
         let started = Instant::now();
         let micros = |since: Instant| since.elapsed().as_micros().min(u64::MAX as u128) as u64;
         // The host is matched out of a stack buffer: no allocation on the request path.
         let mut host_buf = [0u8; 256];
-        let Some(host) = raw_host(&req).and_then(|raw| normalize_into(raw, &mut host_buf)) else {
-            self.unrouted.fetch_add(1, Ordering::Relaxed);
-            return text(StatusCode::BAD_REQUEST, "missing or invalid Host header");
+        let host = match fixed {
+            // A public port needs no host: whatever arrives belongs to its project.
+            Some(_) => "",
+            None => {
+                let Some(host) = raw_host(&req).and_then(|raw| normalize_into(raw, &mut host_buf)) else {
+                    self.unrouted.fetch_add(1, Ordering::Relaxed);
+                    return text(StatusCode::BAD_REQUEST, "missing or invalid Host header");
+                };
+                host
+            }
         };
         let (project, upstream, limit, stats) = {
             let t = self.table();
-            let Some(&project) = t.hosts.get(host) else {
-                self.unrouted.fetch_add(1, Ordering::Relaxed);
-                return text(StatusCode::NOT_FOUND, "no project is served on this host");
+            let project = match fixed {
+                Some(project) => project,
+                None => {
+                    let Some(&project) = t.hosts.get(host) else {
+                        self.unrouted.fetch_add(1, Ordering::Relaxed);
+                        return text(StatusCode::NOT_FOUND, "no project is served on this host");
+                    };
+                    project
+                }
             };
             let Some(route) = t.routes.get(&project) else {
                 self.unrouted.fetch_add(1, Ordering::Relaxed);
@@ -468,6 +504,8 @@ impl Proxy {
             Some(h) => {
                 headers.insert(X_FORWARDED_HOST, h);
             }
+            // No Host (only possible on a public port): the HTTP client fills in the upstream's.
+            None if host.is_empty() => {}
             None => {
                 headers.insert(HOST, header_value(host));
                 headers.insert(X_FORWARDED_HOST, header_value(host));
@@ -529,7 +567,18 @@ async fn handle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
-    proxy.forward(peer, req).await
+    proxy.forward(peer, req, None).await
+}
+
+/// State of a listener that belongs to one project (a fixed public port).
+#[derive(Clone)]
+struct Fixed {
+    proxy: Arc<Proxy>,
+    project: i64,
+}
+
+async fn handle_fixed(State(f): State<Fixed>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
+    f.proxy.forward(peer, req, Some(f.project)).await
 }
 
 fn text(code: StatusCode, msg: &str) -> Response {

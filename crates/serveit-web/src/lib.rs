@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod logs;
 pub mod monitor;
 pub mod poller;
+pub mod ports;
 pub mod previews;
 pub mod routes;
 pub mod state;
@@ -51,6 +52,12 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         }
         None => None,
     };
+
+    // Projects with a fixed public port get their listeners now (failures are logged and shown on
+    // the project page; they never stop serveit from starting).
+    if state.opts.proxy_bind.is_some() {
+        ports::sync(&state).await;
+    }
 
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(async move {

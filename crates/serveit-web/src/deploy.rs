@@ -456,6 +456,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
         }
     }
     state.db.delete_project(project_id)?;
+    crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
     sync_hosts(state)?;
     let _ = std::fs::remove_file(state.paths.doppler_cache(project_id));
