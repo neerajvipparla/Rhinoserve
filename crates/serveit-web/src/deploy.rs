@@ -153,7 +153,12 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path) 
 
     // ---- plan + build ----
     db.set_deploy_status(deploy_id, status::BUILDING)?;
-    let cfg = read_config(&release, log)?;
+    let mut cfg = read_config(&release, log)?;
+    let overrides = command_overrides(state, &project)?;
+    if !overrides.is_empty() {
+        cfg.apply_overrides(&overrides);
+        append_log(log, &format!("using the project's own {} command(s) from its settings", overrides.set_fields().join(", ")));
+    }
     let plan = serveit_build::detect(&release, &cfg)?;
     db.set_deploy_plan(deploy_id, &serde_json::to_string(&plan)?)?;
     append_log(log, &format!("detected {} ({})", plan.stack, describe(&plan)));
@@ -301,6 +306,21 @@ async fn run_ok(cmd: Command, log: &Path, timeout: Duration, what: &str) -> Resu
         bail!("{what} exited with {status}");
     }
     Ok(())
+}
+
+/// The build/start overrides set on the project page. A branch preview runs the same code the
+/// same way, so it uses its parent's.
+pub fn command_overrides(state: &AppState, project: &Project) -> Result<config::CommandOverrides> {
+    let source = match project.parent_id {
+        Some(parent) => state.db.get_project(parent)?.unwrap_or_else(|| project.clone()),
+        None => project.clone(),
+    };
+    Ok(config::CommandOverrides {
+        install: source.install_command,
+        build: source.build_commands,
+        start: source.start_command,
+        health: source.health_path,
+    })
 }
 
 fn read_config(release: &Path, log: &Path) -> Result<ProjectConfig> {

@@ -62,6 +62,13 @@ pub struct Project {
     /// config), so previews never need the production token.
     #[serde(skip)]
     pub doppler_preview_token: Option<String>,
+    /// Overrides set on the project page for how it is built and run. `None` means "whatever
+    /// `serveit.toml` or stack detection says". A project's own beat the repository's.
+    pub install_command: Option<String>,
+    /// One command per line.
+    pub build_commands: Option<String>,
+    pub start_command: Option<String>,
+    pub health_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

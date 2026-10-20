@@ -48,6 +48,91 @@ pub struct BuildConfig {
     pub commands: Option<Vec<String>>,
 }
 
+/// Build and start overrides set on the project page. They win over `serveit.toml` and over what
+/// stack detection would pick; `None` leaves the other source in charge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandOverrides {
+    /// Runs once before the build commands (for example `npm ci`). `true` skips it.
+    pub install: Option<String>,
+    /// One command per line, run in order. Replaces the detected build steps.
+    pub build: Option<String>,
+    /// How the app is started. It must listen on `$PORT`.
+    pub start: Option<String>,
+    /// A path such as `/healthz` that answers 2xx/3xx/4xx when the app is up.
+    pub health: Option<String>,
+}
+
+const MAX_COMMAND: usize = 2000;
+const MAX_BUILD_LINES: usize = 20;
+
+impl CommandOverrides {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The names of the fields that are set, for logs and the audit trail (never their content,
+    /// which may contain a token).
+    pub fn set_fields(&self) -> Vec<&'static str> {
+        [("install", &self.install), ("build", &self.build), ("start", &self.start), ("health", &self.health)]
+            .into_iter()
+            .filter(|(_, v)| v.as_ref().is_some_and(|s| !s.trim().is_empty()))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// Check and normalise what a form submitted. Blank fields become `None`.
+    pub fn validate(install: &str, build: &str, start: &str, health: &str) -> Result<Self, String> {
+        let single = |label: &str, v: &str| -> Result<Option<String>, String> {
+            let v = v.trim();
+            if v.is_empty() {
+                return Ok(None);
+            }
+            if v.contains(['\n', '\r', '\0']) {
+                return Err(format!("{label} must be a single line"));
+            }
+            if v.len() > MAX_COMMAND {
+                return Err(format!("{label} is too long (the limit is {MAX_COMMAND} characters)"));
+            }
+            Ok(Some(v.to_string()))
+        };
+        let lines: Vec<&str> = build.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        if lines.len() > MAX_BUILD_LINES {
+            return Err(format!("at most {MAX_BUILD_LINES} build commands; put the rest in a script"));
+        }
+        if lines.iter().any(|l| l.len() > MAX_COMMAND || l.contains('\0')) {
+            return Err(format!("a build command is too long (the limit is {MAX_COMMAND} characters)"));
+        }
+        let health = single("the health check path", health)?;
+        if health.as_deref().is_some_and(|h| !h.starts_with('/') || h.contains(char::is_whitespace)) {
+            return Err("the health check path must start with / and contain no spaces".into());
+        }
+        Ok(Self {
+            install: single("the install command", install)?,
+            build: (!lines.is_empty()).then(|| lines.join("\n")),
+            start: single("the start command", start)?,
+            health,
+        })
+    }
+}
+
+impl ProjectConfig {
+    /// Apply the project page's overrides on top of what `serveit.toml` said.
+    pub fn apply_overrides(&mut self, o: &CommandOverrides) {
+        if let Some(install) = &o.install {
+            self.build.install = Some(install.clone());
+        }
+        if let Some(build) = &o.build {
+            self.build.commands = Some(build.lines().map(str::to_string).collect());
+        }
+        if let Some(start) = &o.start {
+            self.app.start = Some(start.clone());
+        }
+        if let Some(health) = &o.health {
+            self.app.health = Some(health.clone());
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct StaticConfig {
@@ -223,5 +308,30 @@ mod tests {
         );
         assert!(parse_env("nope").is_err());
         assert!(parse_env("1A=2").is_err());
+    }
+    #[test]
+    fn project_overrides_win_over_serveit_toml_and_blank_ones_do_not() {
+        let (mut cfg, _) = parse("[app]\nstart = \"node a.js\"\nhealth = \"/old\"\n[build]\ncommands = [\"make\"]\n").unwrap();
+        let o = CommandOverrides::validate("  ", "go build -o app .\n\n# comment\n chmod +x app ", "./app", "").unwrap();
+        assert_eq!(o.install, None);
+        assert_eq!(o.build.as_deref(), Some("go build -o app .\nchmod +x app"), "blank lines and comments are dropped");
+        cfg.apply_overrides(&o);
+        assert_eq!(cfg.build.commands, Some(vec!["go build -o app .".to_string(), "chmod +x app".to_string()]));
+        assert_eq!(cfg.app.start.as_deref(), Some("./app"));
+        assert_eq!(cfg.app.health.as_deref(), Some("/old"), "an unset override leaves serveit.toml in charge");
+        assert_eq!(o.set_fields(), vec!["build", "start"]);
+        assert!(CommandOverrides::default().is_empty() && !o.is_empty());
+    }
+
+    #[test]
+    fn bad_command_input_is_refused_with_a_reason() {
+        let v = CommandOverrides::validate;
+        assert!(v("", "", "node a.js\nrm -rf /", "").unwrap_err().contains("single line"));
+        assert!(v("", "", &"x".repeat(3000), "").unwrap_err().contains("too long"));
+        assert!(v("", &"make\n".repeat(25), "", "").unwrap_err().contains("at most 20"));
+        assert!(v("", "", "", "healthz").unwrap_err().contains("start with /"));
+        assert!(v("", "", "", "/a b").is_err());
+        assert!(v("", "", "ok\0bad", "").is_err(), "NUL bytes are refused");
+        assert_eq!(v("", "", "", "").unwrap(), CommandOverrides::default());
     }
 }

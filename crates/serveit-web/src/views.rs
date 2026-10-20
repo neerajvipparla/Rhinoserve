@@ -361,6 +361,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                         div.field { button.btn type="submit" { "Save" } }
                     }
                 }))
+                (commands_card(v))
                 (doppler_card(v))
             }
 
@@ -373,6 +374,32 @@ pub fn project(v: &ProjectPage) -> Markup {
                     }
                 }
             }
+        }
+    })
+}
+
+/// Custom install/build/start commands, for stacks serveit does not detect or detects wrongly, or
+/// toolchains installed somewhere off the default PATH. Blank fields mean "detect it".
+fn commands_card(v: &ProjectPage) -> Markup {
+    let p = v.project;
+    let val = |o: &Option<String>| o.clone().unwrap_or_default();
+    card(Some("Build and start commands"), Some("Run your own commands instead of the ones serveit detects. Leave a field empty to keep the detected one."), html! {
+        form method="post" action=(format!("/projects/{}/commands", p.id)) {
+            div.field { label for="ci" { "Install command" }
+                input.input #ci type="text" name="install" value=(val(&p.install_command)) placeholder="npm ci" spellcheck="false" autocomplete="off"; }
+            div.field { label for="cb" { "Build commands (one per line)" }
+                textarea #cb name="build" rows="3" spellcheck="false" placeholder="/usr/local/go/bin/go build -o app ." { (val(&p.build_commands)) } }
+            div.field { label for="cs" { "Start command" }
+                input.input #cs type="text" name="start" value=(val(&p.start_command)) placeholder="./app" spellcheck="false" autocomplete="off";
+                p.help { "Must listen on the port in " code { "$PORT" } ", for example " code { "./app --port $PORT" } "." } }
+            div.field { label for="ch" { "Health check path" }
+                input.input #ch type="text" name="health" value=(val(&p.health_path)) placeholder="/healthz" spellcheck="false" autocomplete="off"; }
+            div.field { button.btn type="submit" { "Save" } }
+        }
+        p.help {
+            "Commands run in the checked-out release, as this project's own user, with your environment variables. "
+            "They override " code { "serveit.toml" } " in the repository. Use " code { "true" } " to skip a step. "
+            "If a tool is not found (" code { "go: not found" } "), install it on the server, or give its full path here."
         }
     })
 }
