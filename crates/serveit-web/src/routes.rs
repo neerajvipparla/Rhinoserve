@@ -1,7 +1,9 @@
+use crate::logs::{self, read_chunk};
+use crate::alerts::{self, AlertSettings};
 use crate::{deploy, hooks, previews};
 use crate::state::AppState;
-use crate::views::{self, PreviewRow, ProjectPage, ProjectRow};
-use axum::extract::{FromRequestParts, Path, Request, State};
+use crate::views::{self, AlertsPage, PreviewRow, ProjectPage, ProjectRow, ResourceView, SystemPage, UptimeView};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -15,8 +17,9 @@ use maud::Markup;
 use serde::Deserialize;
 use serveit_core::models::{Project, User, status};
 use serveit_core::{auth, config, util};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path as FsPath;
@@ -57,6 +60,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/projects/{id}", get(api_project))
         .route("/api/v1/projects/{id}/deploy", post(api_trigger))
         .route("/api/v1/deploys/{id}", get(api_deploy))
+        .route("/projects/{id}/logs", get(app_log_page))
+        .route("/projects/{id}/logs/stream", get(app_log_stream))
+        .route("/system", get(system_page))
+        .route("/api/v1/system/metrics", get(api_system_metrics))
+        .route("/api/v1/projects/{id}/metrics", get(api_project_metrics))
+        .route("/alerts", get(alerts_page))
+        .route("/alerts/settings", post(save_alert_settings))
+        .route("/alerts/test", post(send_test_alert))
+        .route("/alerts/secret", post(regenerate_alert_secret))
+        .route("/alerts/webhook/remove", post(remove_alert_webhook))
+        .route("/api/v1/alerts", get(api_alerts))
+        .route("/api/v1/projects/{id}/uptime", get(api_uptime))
+        .route("/audit", get(audit_page))
+        .route("/api/v1/audit", get(api_audit))
         .layer(axum::middleware::from_fn(guard))
         .with_state(state)
 }
@@ -169,6 +186,46 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
+/// The address a request came from, for the audit log. `X-Forwarded-For` is believed only when
+/// the TCP peer is loopback: that is our own proxy forwarding the dashboard hostname, and
+/// anyone else could put anything in that header.
+pub struct ClientIp(pub String);
+
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &AppState) -> Result<Self, Infallible> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
+        let forwarded = parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok());
+        let ip = match (peer, forwarded) {
+            (Some(p), Some(f)) if p.is_loopback() => f,
+            (Some(p), _) => p.to_string(),
+            (None, _) => String::new(),
+        };
+        Ok(ClientIp(ip))
+    }
+}
+
+/// `+added -removed ~changed` variable *names*; values are never recorded.
+fn env_key_changes(old: &str, new: &str) -> String {
+    let parse = |t: &str| config::parse_env(t).unwrap_or_default().into_iter().collect::<BTreeMap<_, _>>();
+    let (a, b) = (parse(old), parse(new));
+    let list = |keys: Vec<&String>| keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(",");
+    let added: Vec<_> = b.keys().filter(|k| !a.contains_key(*k)).collect();
+    let removed: Vec<_> = a.keys().filter(|k| !b.contains_key(*k)).collect();
+    let changed: Vec<_> = b.iter().filter(|(k, v)| a.get(*k).is_some_and(|o| o != *v)).map(|(k, _)| k).collect();
+    if added.is_empty() && removed.is_empty() && changed.is_empty() {
+        return "variables unchanged".into();
+    }
+    format!("variables +[{}] -[{}] ~[{}]", list(added), list(removed), list(changed))
+}
+
 fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
     let secure = if state.opts.secure_cookies { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
@@ -192,7 +249,7 @@ struct LoginForm {
     password: String,
 }
 
-async fn login(State(state): State<AppState>, Form(f): Form<LoginForm>) -> Res {
+async fn login(State(state): State<AppState>, ClientIp(ip): ClientIp, Form(f): Form<LoginForm>) -> Res {
     let key = f.username.trim().to_lowercase();
     {
         let mut failures = state.login_failures.lock().unwrap();
@@ -200,6 +257,7 @@ async fn login(State(state): State<AppState>, Form(f): Form<LoginForm>) -> Res {
             if since.elapsed() > FAILURE_WINDOW {
                 failures.remove(&key);
             } else if n >= MAX_FAILURES {
+                state.audit_unauth("anonymous", &ip, "login.locked", &key, "too many failed attempts");
                 return Err(AppError::TooManyRequests);
             }
         }
@@ -223,9 +281,10 @@ async fn login(State(state): State<AppState>, Form(f): Form<LoginForm>) -> Res {
 
     let Some(user) = user.filter(|_| ok) else {
         let mut failures = state.login_failures.lock().unwrap();
-        let entry = failures.entry(key).or_insert((0, Instant::now()));
+        let entry = failures.entry(key.clone()).or_insert((0, Instant::now()));
         entry.0 += 1;
         drop(failures);
+        state.audit_unauth("anonymous", &ip, "login.failed", &key, "");
         return Ok(html_status(
             StatusCode::UNAUTHORIZED,
             views::login(Some("Wrong username or password."), false),
@@ -233,6 +292,7 @@ async fn login(State(state): State<AppState>, Form(f): Form<LoginForm>) -> Res {
     };
 
     state.login_failures.lock().unwrap().remove(&key);
+    state.audit(&user.username, &ip, "login", &user.username, "");
     let token = auth::new_token();
     state.db.create_session(&auth::sha256_hex(&token), user.id, SESSION_TTL)?;
     let mut res = Redirect::to("/").into_response();
@@ -240,9 +300,13 @@ async fn login(State(state): State<AppState>, Form(f): Form<LoginForm>) -> Res {
     Ok(res)
 }
 
-async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Res {
+async fn logout(State(state): State<AppState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Res {
     if let Some(token) = cookie_value(&headers, COOKIE_NAME) {
-        state.db.delete_session(&auth::sha256_hex(&token))?;
+        let hash = auth::sha256_hex(&token);
+        if let Some(user) = state.db.user_for_session(&hash)? {
+            state.audit(&user.username, &ip, "logout", &user.username, "");
+        }
+        state.db.delete_session(&hash)?;
     }
     let mut res = Redirect::to("/login").into_response();
     res.headers_mut().insert(SET_COOKIE, session_cookie(&state, "", 0));
@@ -270,7 +334,8 @@ async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, head
         let latest = state.db.list_deploys(project.id, 1)?.into_iter().next();
         let domains = state.db.project_domains(project.id)?;
         let previews = state.db.previews_of(project.id)?.len();
-        rows.push(ProjectRow { project, current, latest, domains, previews });
+        let last_check = state.db.recent_checks(project.id, 1)?.into_iter().next();
+        rows.push(ProjectRow { project, current, latest, domains, previews, last_check });
     }
     Ok(html(views::dashboard(
         &user.username,
@@ -291,7 +356,7 @@ struct NewProject {
     branch: String,
 }
 
-async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser, Form(f): Form<NewProject>) -> Res {
+async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<NewProject>) -> Res {
     let (name, repo, branch) = (f.name.trim(), f.repo_url.trim(), f.branch.trim());
     let invalid = util::validate_name(name)
         .and_then(|_| util::validate_repo_url(repo))
@@ -312,6 +377,7 @@ async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser,
                 .find(|p| p.name == name)
                 .map(|p| p.id)
                 .ok_or(AppError::NotFound)?;
+            state.audit(&user.username, &ip, "project.create", name, &format!("{} @ {branch}", util::redact_url(repo)));
             Ok(Redirect::to(&format!("/projects/{id}")).into_response())
         }
     }
@@ -350,6 +416,26 @@ fn render_project(
         let domains = state.db.project_domains(preview.id)?;
         preview_rows.push(PreviewRow { project: preview, latest, live_port, domains });
     }
+    let day_ago = util::now() - 24 * 3600;
+    let (total, ok) = state.db.uptime_counts(p.id, day_ago)?;
+    let mut recent = state.db.recent_checks(p.id, 60)?;
+    let last = recent.first().cloned();
+    recent.reverse();
+    let uptime = UptimeView {
+        total,
+        ok,
+        last,
+        strip: recent.iter().map(|c| c.ok).collect(),
+        down_alert: state.db.firing_alerts()?.iter().any(|a| a.kind == "down" && a.project_id == Some(p.id)),
+    };
+    let (start, end) = (util::now() - CHART_WINDOW_SECS, util::now());
+    let samples = state.db.metrics_since(&format!("p:{}", p.id), start)?;
+    let resources = ResourceView {
+        cpu: samples.iter().filter_map(|m| Some((m.ts, m.cpu?))).collect(),
+        mem_mb: samples.iter().filter_map(|m| Some((m.ts, m.mem_bytes? as f64 / 1_048_576.0))).collect(),
+        window: (start, end),
+        gap_secs: chart_gap(state),
+    };
     let scheme = if state.opts.secure_cookies { "https" } else { "http" };
     let raw_host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost");
     let hook_url = format!("{scheme}://{raw_host}/hooks/github/{}", p.id);
@@ -366,6 +452,8 @@ fn render_project(
         previews: &preview_rows,
         hook_url: &hook_url,
         poll_secs: state.opts.poll_interval.map(|d| d.as_secs()),
+        uptime: &uptime,
+        resources: &resources,
     }))
 }
 
@@ -379,8 +467,9 @@ async fn project_page(
     Ok(html(render_project(&state, &user, &p, &headers, None)?))
 }
 
-async fn trigger_deploy(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res {
+async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
     let did = deploy::trigger(&state, id, "manual").await.map_err(|_| AppError::NotFound)?;
+    state.audit(&user.username, &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, manual"));
     Ok(Redirect::to(&format!("/projects/{id}/deploys/{did}")).into_response())
 }
 
@@ -393,6 +482,7 @@ struct Settings {
 async fn save_settings(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
     Path(id): Path<i64>,
     headers: HeaderMap,
     Form(f): Form<Settings>,
@@ -412,6 +502,8 @@ async fn save_settings(
         ));
     }
     state.db.update_project_settings(id, branch, &env)?;
+    let branch_note = if branch == p.branch { String::new() } else { format!("branch {} -> {branch}; ", p.branch) };
+    state.audit(&user.username, &ip, "project.settings", &p.name, &format!("{branch_note}{}", env_key_changes(&p.env, &env)));
     Ok(Redirect::to(&format!("/projects/{id}")).into_response())
 }
 
@@ -423,6 +515,7 @@ struct DomainsForm {
 async fn save_domains(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
     Path(id): Path<i64>,
     headers: HeaderMap,
     Form(f): Form<DomainsForm>,
@@ -452,6 +545,8 @@ async fn save_domains(
         )),
         Ok(()) => {
             deploy::sync_hosts(&state)?;
+            let now_set = state.db.project_domains(id)?.join(", ");
+            state.audit(&user.username, &ip, "project.domains", &p.name, &now_set);
             Ok(Redirect::to(&format!("/projects/{id}")).into_response())
         }
     }
@@ -460,12 +555,16 @@ async fn save_domains(
 async fn rollback(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
     Path((id, did)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> Res {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     match deploy::rollback(&state, id, did).await {
-        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
+        Ok(()) => {
+            state.audit(&user.username, &ip, "deploy.rollback", &p.name, &format!("back to deploy {did}"));
+            Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+        }
         Err(e) => Ok(html_status(
             StatusCode::BAD_REQUEST,
             render_project(&state, &user, &p, &headers, Some(&format!("{e:#}")))?,
@@ -473,14 +572,278 @@ async fn rollback(
     }
 }
 
-async fn delete_project(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res {
-    let parent = state.db.get_project(id)?.and_then(|p| p.parent_id);
+async fn delete_project(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
+    let existing = state.db.get_project(id)?;
+    let parent = existing.as_ref().and_then(|p| p.parent_id);
     deploy::delete_project(&state, id).await?;
+    if let Some(p) = &existing {
+        let kind = if p.parent_id.is_some() { "preview.delete" } else { "project.delete" };
+        state.audit(&user.username, &ip, kind, &p.name, "");
+    }
     let back = match parent {
         Some(parent_id) => format!("/projects/{parent_id}"),
         None => "/".to_string(),
     };
     Ok(Redirect::to(&back).into_response())
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    deploy: Option<i64>,
+}
+
+/// The release whose output to show: the one asked for, else the live one, else the newest.
+fn log_deploy(state: &AppState, project: &Project, wanted: Option<i64>) -> Res<Option<serveit_core::models::Deploy>> {
+    let deploys = state.db.list_deploys(project.id, 30)?;
+    Ok(match wanted {
+        Some(id) => deploys.into_iter().find(|d| d.id == id),
+        None => {
+            let current = project.current_deploy_id;
+            let live = deploys.iter().find(|d| Some(d.id) == current).cloned();
+            live.or_else(|| deploys.into_iter().next())
+        }
+    })
+}
+
+async fn app_log_page(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<i64>, Query(q): Query<LogQuery>) -> Res {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let Some(deploy) = log_deploy(&state, &p, q.deploy)? else {
+        return Ok(html(views::error_page(Some(&user.username), 404, "This project has no deploys yet, so there is no output to show.")));
+    };
+    let choices = state.db.list_deploys(id, 30)?;
+    Ok(html(views::app_logs(&user.username, &p, &deploy, &choices)))
+}
+
+/// Follow an app's stdout/stderr. Starts with the last few KiB, then streams new lines until the
+/// client goes away; a rotated file is announced and followed from its start.
+async fn app_log_stream(
+    State(state): State<AppState>,
+    _u: AuthUser,
+    Path(id): Path<i64>,
+    Query(q): Query<LogQuery>,
+) -> Res<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let deploy = log_deploy(&state, &p, q.deploy)?.ok_or(AppError::NotFound)?;
+    let path = state.paths.app_log(id, deploy.id);
+    let stream = async_stream::stream! {
+        let mut offset = logs::tail_start(&path, 16 * 1024);
+        loop {
+            let chunk = read_chunk(&path, &mut offset);
+            if !chunk.is_empty() {
+                yield Ok(Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()));
+                // More may be waiting; do not sleep between full chunks.
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+const CHART_WINDOW_SECS: i64 = 24 * 3600;
+
+/// A hole longer than this between samples breaks a chart line: three sampling intervals, but
+/// never less than the 15-minute spacing of rolled-up history.
+fn chart_gap(state: &AppState) -> i64 {
+    (3 * state.opts.monitor_interval.as_secs() as i64).max(1000)
+}
+
+async fn system_page(State(state): State<AppState>, AuthUser(user): AuthUser) -> Res {
+    let (start, end) = (util::now() - CHART_WINDOW_SECS, util::now());
+    let host = state.db.metrics_since("host", start)?;
+    let firing = with_names(&state, state.db.firing_alerts()?.into_iter().filter(|a| a.scope == "host").collect());
+    Ok(html(views::system(&SystemPage {
+        user: &user.username,
+        load: host.iter().filter_map(|m| Some((m.ts, m.load_pct?))).collect(),
+        mem: host.iter().filter_map(|m| Some((m.ts, m.mem_pct?))).collect(),
+        disk: host.iter().filter_map(|m| Some((m.ts, m.disk_pct?))).collect(),
+        window: (start, end),
+        gap_secs: chart_gap(&state),
+        firing: &firing,
+    })))
+}
+
+#[derive(Deserialize)]
+struct MetricsQuery {
+    hours: Option<i64>,
+}
+
+async fn api_project_metrics(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
+    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let hours = q.hours.unwrap_or(24).clamp(1, 720);
+    Ok(Json(serde_json::json!({
+        "hours": hours,
+        "points": state.db.metrics_since(&format!("p:{id}"), util::now() - hours * 3600)?,
+    })))
+}
+
+async fn api_system_metrics(State(state): State<AppState>, _u: AuthUser, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
+    let hours = q.hours.unwrap_or(24).clamp(1, 720);
+    Ok(Json(serde_json::json!({
+        "hours": hours,
+        "points": state.db.metrics_since("host", util::now() - hours * 3600)?,
+    })))
+}
+
+/// Pair each alert with the project it concerns, for display.
+fn with_names(state: &AppState, alerts: Vec<serveit_core::models::Alert>) -> Vec<(serveit_core::models::Alert, String)> {
+    alerts
+        .into_iter()
+        .map(|a| {
+            let who = match a.project_id {
+                Some(id) => project_name(state, id),
+                None => "this server".to_string(),
+            };
+            (a, who)
+        })
+        .collect()
+}
+
+fn render_alerts(state: &AppState, user: &User, notice: Option<(bool, String)>) -> Res<Markup> {
+    let settings = AlertSettings::load(&state.db)?;
+    let firing = with_names(state, state.db.firing_alerts()?);
+    let recent = with_names(state, state.db.recent_alerts(50)?);
+    Ok(views::alerts(&AlertsPage { user: &user.username, settings: &settings, firing: &firing, recent: &recent, notice }))
+}
+
+async fn alerts_page(State(state): State<AppState>, AuthUser(user): AuthUser) -> Res {
+    Ok(html(render_alerts(&state, &user, None)?))
+}
+
+#[derive(Deserialize)]
+struct AlertSettingsForm {
+    webhook_url: String,
+    cpu_pct: String,
+    mem_pct: String,
+    disk_pct: String,
+    down_checks: String,
+    notify_live: Option<String>,
+}
+
+fn percent(label: &str, raw: &str) -> Result<f64, String> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (1.0..=100.0).contains(v))
+        .ok_or_else(|| format!("{label} must be a number from 1 to 100"))
+}
+
+async fn save_alert_settings(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
+    Form(f): Form<AlertSettingsForm>,
+) -> Res {
+    let parsed = (|| -> Result<_, String> {
+        let url = match f.webhook_url.trim() {
+            "" => None,
+            u => Some(alerts::validate_url(u)?),
+        };
+        let down = f
+            .down_checks
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=20).contains(n))
+            .ok_or("\"Down after\" must be a whole number from 1 to 20")?;
+        Ok((url, percent("CPU", &f.cpu_pct)?, percent("Memory", &f.mem_pct)?, percent("Disk", &f.disk_pct)?, down))
+    })();
+    let (url, cpu, mem, disk, down) = match parsed {
+        Ok(ok) => ok,
+        Err(msg) => {
+            return Ok(html_status(StatusCode::BAD_REQUEST, render_alerts(&state, &user, Some((false, msg)))?));
+        }
+    };
+    let before = AlertSettings::load(&state.db)?;
+    let mut webhook_note = "webhook unchanged";
+    if let Some(url) = url {
+        webhook_note = if before.url.is_some() { "webhook replaced" } else { "webhook set" };
+        state.db.set_setting(alerts::K_URL, &url)?;
+        if before.secret.is_empty() {
+            state.db.set_setting(alerts::K_SECRET, &auth::new_token())?;
+        }
+    }
+    state.db.set_setting(alerts::K_CPU, &cpu.to_string())?;
+    state.db.set_setting(alerts::K_MEM, &mem.to_string())?;
+    state.db.set_setting(alerts::K_DISK, &disk.to_string())?;
+    state.db.set_setting(alerts::K_DOWN_CHECKS, &down.to_string())?;
+    state.db.set_setting(alerts::K_NOTIFY_LIVE, if f.notify_live.is_some() { "1" } else { "0" })?;
+    state.audit(
+        &user.username,
+        &ip,
+        "alerts.settings",
+        "alerts",
+        &format!("{webhook_note}; cpu {cpu}% mem {mem}% disk {disk}%; down after {down}; notify on live {}", f.notify_live.is_some()),
+    );
+    Ok(Redirect::to("/alerts").into_response())
+}
+
+async fn send_test_alert(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
+    let result = alerts::send_test(&state).await;
+    state.audit(&user.username, &ip, "alerts.test", "alerts", if result.is_ok() { "delivered" } else { "failed" });
+    Ok(match result {
+        Ok(()) => html(render_alerts(&state, &user, Some((true, "Test notification delivered.".into())))?),
+        Err(e) => html_status(
+            StatusCode::BAD_GATEWAY,
+            render_alerts(&state, &user, Some((false, format!("Delivery failed: {e:#}"))))?,
+        ),
+    })
+}
+
+async fn regenerate_alert_secret(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
+    state.db.set_setting(alerts::K_SECRET, &auth::new_token())?;
+    state.audit(&user.username, &ip, "alerts.secret", "alerts", "regenerated");
+    Ok(Redirect::to("/alerts").into_response())
+}
+
+async fn remove_alert_webhook(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
+    state.db.delete_setting(alerts::K_URL)?;
+    state.audit(&user.username, &ip, "alerts.settings", "alerts", "webhook removed");
+    Ok(Redirect::to("/alerts").into_response())
+}
+
+/// Alerts as JSON. The webhook URL and signing secret are never included.
+async fn api_alerts(State(state): State<AppState>, _u: AuthUser) -> Res<Json<serde_json::Value>> {
+    Ok(Json(serde_json::json!({
+        "webhook_configured": AlertSettings::load(&state.db)?.url.is_some(),
+        "firing": state.db.firing_alerts()?,
+        "recent": state.db.recent_alerts(50)?,
+    })))
+}
+
+async fn api_uptime(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
+    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let (total, ok) = state.db.uptime_counts(id, util::now() - 24 * 3600)?;
+    let recent = state.db.recent_checks(id, 60)?;
+    Ok(Json(serde_json::json!({
+        "window_hours": 24,
+        "checks": total,
+        "ok": ok,
+        "up_pct": (total > 0).then(|| 100.0 * ok as f64 / total as f64),
+        "last": recent.first(),
+        "down_alert": state.db.firing_alerts()?.iter().any(|a| a.kind == "down" && a.project_id == Some(id)),
+    })))
+}
+
+fn project_name(state: &AppState, id: i64) -> String {
+    state.db.get_project(id).ok().flatten().map(|p| p.name).unwrap_or_else(|| format!("#{id}"))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    limit: Option<i64>,
+    before: Option<i64>,
+}
+
+async fn audit_page(State(state): State<AppState>, AuthUser(user): AuthUser, Query(q): Query<AuditQuery>) -> Res {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let entries = state.db.recent_audit(limit, q.before)?;
+    let next = (entries.len() as i64 == limit).then(|| entries.last().map(|e| e.id)).flatten();
+    Ok(html(views::audit(&user.username, &entries, next)))
+}
+
+async fn api_audit(State(state): State<AppState>, _u: AuthUser, Query(q): Query<AuditQuery>) -> Res<Json<Vec<serveit_core::models::AuditEntry>>> {
+    Ok(Json(state.db.recent_audit(q.limit.unwrap_or(100), q.before)?))
 }
 
 /// Auto-deploy and previews belong to production projects, not to previews.
@@ -498,19 +861,21 @@ struct AutoDeployForm {
     auto_deploy: Option<String>,
 }
 
-async fn save_auto_deploy(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>, Form(f): Form<AutoDeployForm>) -> Res {
+async fn save_auto_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>, Form(f): Form<AutoDeployForm>) -> Res {
     let p = parent_project(&state, id)?;
     let enabled = f.auto_deploy.is_some();
     state.db.set_auto_deploy(id, enabled)?;
+    state.audit(&user.username, &ip, "project.auto_deploy", &p.name, if enabled { "on" } else { "off" });
     if enabled && p.webhook_secret.is_none() {
         state.db.set_webhook_secret(id, &auth::new_token())?;
     }
     Ok(Redirect::to(&format!("/projects/{id}")).into_response())
 }
 
-async fn regenerate_webhook(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res {
-    parent_project(&state, id)?;
+async fn regenerate_webhook(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
+    let p = parent_project(&state, id)?;
     state.db.set_webhook_secret(id, &auth::new_token())?;
+    state.audit(&user.username, &ip, "project.webhook_secret", &p.name, "regenerated");
     Ok(Redirect::to(&format!("/projects/{id}")).into_response())
 }
 
@@ -526,6 +891,7 @@ struct PreviewSettingsForm {
 async fn save_preview_settings(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
     Path(id): Path<i64>,
     headers: HeaderMap,
     Form(f): Form<PreviewSettingsForm>,
@@ -560,6 +926,19 @@ async fn save_preview_settings(
                 &env,
                 f.preview_inherit_env.is_some(),
             )?;
+            state.audit(
+                &user.username,
+                &ip,
+                "project.previews",
+                &p.name,
+                &format!(
+                    "{}; base domain {}; max {max}; inherit production variables {}; {}",
+                    if f.previews_enabled.is_some() { "on" } else { "off" },
+                    domain.as_deref().unwrap_or("-"),
+                    if f.preview_inherit_env.is_some() { "ON" } else { "off" },
+                    env_key_changes(&p.preview_env, &env)
+                ),
+            );
             Ok(Redirect::to(&format!("/projects/{id}")).into_response())
         }
     }
@@ -574,6 +953,7 @@ struct BranchForm {
 async fn create_preview(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
     Path(id): Path<i64>,
     headers: HeaderMap,
     Form(f): Form<BranchForm>,
@@ -591,7 +971,8 @@ async fn create_preview(
         }
     };
     let deploy_id = deploy::trigger(&state, preview.id, "manual").await?;
-    previews::spawn_delete(&state, evict);
+    state.audit(&user.username, &ip, "preview.create", &preview.name, &format!("branch {branch}, deploy {deploy_id}"));
+    previews::spawn_evict(&state, evict, p.max_previews);
     Ok(Redirect::to(&format!("/projects/{}/deploys/{deploy_id}", preview.id)).into_response())
 }
 
@@ -606,27 +987,6 @@ async fn deploy_page(
 }
 
 // ---------- logs ----------
-
-/// Read up to 64 KiB from `offset`, advancing it only past complete UTF-8 so a multi-byte
-/// character split across two reads is not mangled.
-fn read_chunk(path: &FsPath, offset: &mut u64) -> String {
-    let Ok(mut f) = File::open(path) else {
-        return String::new();
-    };
-    if f.seek(SeekFrom::Start(*offset)).is_err() {
-        return String::new();
-    }
-    let mut buf = vec![0u8; 64 * 1024];
-    let n = f.read(&mut buf).unwrap_or(0);
-    buf.truncate(n);
-    let keep = match std::str::from_utf8(&buf) {
-        Ok(_) => n,
-        Err(e) if e.error_len().is_some() => n,
-        Err(e) => e.valid_up_to(),
-    };
-    *offset += keep as u64;
-    String::from_utf8_lossy(&buf[..keep]).into_owned()
-}
 
 async fn deploy_stream(
     State(state): State<AppState>,
@@ -700,8 +1060,9 @@ async fn api_project(State(state): State<AppState>, _u: AuthUser, Path(id): Path
     Ok(Json(serde_json::json!({ "project": project, "deploys": deploys })))
 }
 
-async fn api_trigger(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
+async fn api_trigger(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
     let did = deploy::trigger(&state, id, "api").await.map_err(|_| AppError::NotFound)?;
+    state.audit(&user.username, &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, api"));
     Ok(Json(serde_json::json!({ "deploy_id": did })))
 }
 
@@ -722,6 +1083,37 @@ mod tests {
     }
 
     #[test]
+    fn env_changes_name_keys_but_never_values() {
+        let old = "A=1\nB=secret-old\nC=3";
+        let new = "A=1\nB=secret-new\nD=4";
+        let note = env_key_changes(old, new);
+        assert_eq!(note, "variables +[D] -[C] ~[B]");
+        assert!(!note.contains("secret"));
+        assert_eq!(env_key_changes(old, old), "variables unchanged");
+    }
+
+    #[tokio::test]
+    async fn client_ip_trusts_forwarding_only_from_loopback() {
+        use axum::http::Request as HttpRequest;
+        let state = crate::state::test_state();
+        let ip = |peer: &str, xff: Option<&str>| {
+            let mut b = HttpRequest::builder().uri("/");
+            if let Some(x) = xff {
+                b = b.header("x-forwarded-for", x);
+            }
+            let mut req = b.body(()).unwrap();
+            req.extensions_mut().insert(ConnectInfo::<SocketAddr>(format!("{peer}:1234").parse().unwrap()));
+            let (mut parts, _) = req.into_parts();
+            let state = state.clone();
+            async move { ClientIp::from_request_parts(&mut parts, &state).await.unwrap().0 }
+        };
+        assert_eq!(ip("127.0.0.1", Some("203.0.113.9")).await, "203.0.113.9", "our own proxy is believed");
+        assert_eq!(ip("198.51.100.4", Some("1.2.3.4")).await, "198.51.100.4", "a stranger's header is not");
+        assert_eq!(ip("127.0.0.1", Some("not-an-ip")).await, "127.0.0.1");
+        assert_eq!(ip("198.51.100.4", None).await, "198.51.100.4");
+    }
+
+    #[test]
     fn strips_port_from_host() {
         let mut h = HeaderMap::new();
         h.insert(HOST, HeaderValue::from_static("example.com:8080"));
@@ -732,15 +1124,4 @@ mod tests {
         assert_eq!(host_of(&h), "localhost");
     }
 
-    #[test]
-    fn chunks_respect_utf8_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("l");
-        let bytes = "héllo".as_bytes();
-        std::fs::write(&path, &bytes[..2]).unwrap(); // 'h' + first byte of 'é'
-        let mut off = 0;
-        assert_eq!(read_chunk(&path, &mut off), "h");
-        std::fs::write(&path, bytes).unwrap();
-        assert_eq!(read_chunk(&path, &mut off), "éllo");
-    }
 }

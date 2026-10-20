@@ -1,7 +1,7 @@
 //! Queries. All of them are plain functions on [`Db`] so callers never see SQL.
 
 use crate::db::Db;
-use crate::models::{Deploy, Project, User, status};
+use crate::models::{Alert, AuditEntry, Check, Deploy, MetricPoint, Project, User, status};
 use crate::util::now;
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, Row, params};
@@ -30,6 +30,27 @@ fn project_row(r: &Row) -> rusqlite::Result<Project> {
         preview_env: r.get(13)?,
         preview_inherit_env: r.get::<_, i64>(14)? != 0,
     })
+}
+
+const ALERT_COLS: &str =
+    "id,kind,scope,project_id,message,state,started_at,resolved_at,last_delivery_error";
+
+fn alert_row(r: &Row) -> rusqlite::Result<Alert> {
+    Ok(Alert {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        scope: r.get(2)?,
+        project_id: r.get(3)?,
+        message: r.get(4)?,
+        state: r.get(5)?,
+        started_at: r.get(6)?,
+        resolved_at: r.get(7)?,
+        last_delivery_error: r.get(8)?,
+    })
+}
+
+fn alert_by_id(c: &rusqlite::Connection, id: i64) -> Result<Alert> {
+    Ok(c.query_row(&format!("SELECT {ALERT_COLS} FROM alerts WHERE id = ?1"), [id], alert_row)?)
 }
 
 /// What an automatic trigger (webhook or poll) did.
@@ -354,6 +375,280 @@ impl Db {
         self.with(|c| {
             c.execute("DELETE FROM projects WHERE id = ?1", [id])?;
             Ok(())
+        })
+    }
+
+    // ---- metrics ----
+
+    pub fn record_metric(&self, scope: &str, point: &MetricPoint) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO metrics_1m (scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![scope, point.ts, point.cpu, point.mem_bytes, point.load_pct, point.mem_pct, point.disk_pct],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Oldest first: 15-minute averages for the older stretch, then raw samples.
+    pub fn metrics_since(&self, scope: &str, since_ts: i64) -> Result<Vec<MetricPoint>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct FROM metrics_15m
+                   WHERE scope = ?1 AND ts >= ?2
+                 UNION ALL
+                 SELECT ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct FROM metrics_1m
+                   WHERE scope = ?1 AND ts >= ?2
+                 ORDER BY ts",
+            )?;
+            Ok(stmt
+                .query_map(params![scope, since_ts], |r| {
+                    Ok(MetricPoint {
+                        ts: r.get(0)?,
+                        cpu: r.get(1)?,
+                        mem_bytes: r.get(2)?,
+                        load_pct: r.get(3)?,
+                        mem_pct: r.get(4)?,
+                        disk_pct: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The newest `limit` raw samples, newest first (for alert evaluation).
+    pub fn recent_metrics(&self, scope: &str, limit: i64) -> Result<Vec<MetricPoint>> {
+        let mut points = self.metrics_since(scope, 0)?;
+        points.reverse();
+        points.truncate(limit.max(0) as usize);
+        Ok(points)
+    }
+
+    /// Fold raw samples older than `keep_raw_secs` into 15-minute averages and delete them.
+    /// The cutoff is aligned down to a 15-minute boundary so a bucket is only ever averaged
+    /// once it is complete; running it again does nothing. One transaction, so a crash
+    /// half-way loses nothing.
+    pub fn rollup_metrics(&self, now_ts: i64, keep_raw_secs: i64) -> Result<usize> {
+        const BUCKET: i64 = 900;
+        let cutoff = (now_ts - keep_raw_secs).div_euclid(BUCKET) * BUCKET;
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO metrics_15m (scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct)
+                 SELECT scope, (ts / ?1) * ?1, AVG(cpu), CAST(AVG(mem_bytes) AS INTEGER),
+                        AVG(load_pct), AVG(mem_pct), AVG(disk_pct)
+                 FROM metrics_1m WHERE ts < ?2 GROUP BY scope, (ts / ?1) * ?1",
+                params![BUCKET, cutoff],
+            )?;
+            let removed = tx.execute("DELETE FROM metrics_1m WHERE ts < ?1", [cutoff])?;
+            tx.commit()?;
+            Ok(removed)
+        })
+    }
+
+    /// Drop 15-minute averages older than `before_ts`.
+    pub fn prune_metrics(&self, before_ts: i64) -> Result<usize> {
+        self.with(|c| Ok(c.execute("DELETE FROM metrics_15m WHERE ts < ?1", [before_ts])?))
+    }
+
+    /// Forget a deleted project's history.
+    pub fn delete_metrics(&self, scope: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM metrics_1m WHERE scope = ?1", [scope])?;
+            c.execute("DELETE FROM metrics_15m WHERE scope = ?1", [scope])?;
+            Ok(())
+        })
+    }
+
+    // ---- uptime checks ----
+
+    pub fn record_check(&self, project_id: i64, ok: bool, status: Option<u16>, latency_ms: Option<u32>) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO checks (project_id, ts, ok, status, latency_ms) VALUES (?1,?2,?3,?4,?5)",
+                params![project_id, now(), ok, status, latency_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Newest first.
+    pub fn recent_checks(&self, project_id: i64, limit: i64) -> Result<Vec<Check>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT ts, ok, status, latency_ms FROM checks WHERE project_id = ?1
+                 ORDER BY ts DESC, rowid DESC LIMIT ?2",
+            )?;
+            Ok(stmt
+                .query_map(params![project_id, limit], |r| {
+                    Ok(Check {
+                        ts: r.get(0)?,
+                        ok: r.get::<_, i64>(1)? != 0,
+                        status: r.get(2)?,
+                        latency_ms: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// (checks, successful checks) since `since_ts`.
+    pub fn uptime_counts(&self, project_id: i64, since_ts: i64) -> Result<(i64, i64)> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM checks WHERE project_id = ?1 AND ts >= ?2",
+                params![project_id, since_ts],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+    }
+
+    pub fn prune_checks(&self, before_ts: i64) -> Result<usize> {
+        self.with(|c| Ok(c.execute("DELETE FROM checks WHERE ts < ?1", [before_ts])?))
+    }
+
+    // ---- alerts ----
+
+    /// Open an alert unless one of this kind and scope is already firing. `Some(alert)` means it
+    /// is new and should be announced; `None` means it was already open.
+    pub fn open_alert(&self, kind: &str, scope: &str, project_id: Option<i64>, message: &str) -> Result<Option<Alert>> {
+        self.with(|c| {
+            let changed = c.execute(
+                "INSERT OR IGNORE INTO alerts (kind, scope, project_id, message, state, started_at)
+                 VALUES (?1, ?2, ?3, ?4, 'firing', ?5)",
+                params![kind, scope, project_id, message, now()],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Ok(Some(alert_by_id(c, c.last_insert_rowid())?))
+        })
+    }
+
+    /// Close the firing alert of this kind and scope, if there is one.
+    pub fn resolve_alert(&self, kind: &str, scope: &str) -> Result<Option<Alert>> {
+        self.with(|c| {
+            let id: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM alerts WHERE kind = ?1 AND scope = ?2 AND state = 'firing'",
+                    params![kind, scope],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(id) = id else { return Ok(None) };
+            c.execute(
+                "UPDATE alerts SET state = 'resolved', resolved_at = ?2 WHERE id = ?1",
+                params![id, now()],
+            )?;
+            Ok(Some(alert_by_id(c, id)?))
+        })
+    }
+
+    pub fn firing_alerts(&self) -> Result<Vec<Alert>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {ALERT_COLS} FROM alerts WHERE state = 'firing' ORDER BY started_at DESC"
+            ))?;
+            Ok(stmt.query_map([], alert_row)?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn recent_alerts(&self, limit: i64) -> Result<Vec<Alert>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {ALERT_COLS} FROM alerts ORDER BY id DESC LIMIT ?1"
+            ))?;
+            Ok(stmt.query_map([limit], alert_row)?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn set_alert_delivery_error(&self, id: i64, error: Option<&str>) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE alerts SET last_delivery_error = ?2 WHERE id = ?1", params![id, error])?;
+            Ok(())
+        })
+    }
+
+    pub fn prune_alerts(&self, before_ts: i64) -> Result<usize> {
+        self.with(|c| {
+            Ok(c.execute("DELETE FROM alerts WHERE state = 'resolved' AND resolved_at < ?1", [before_ts])?)
+        })
+    }
+
+    // ---- settings ----
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.with(|c| {
+            Ok(c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+            Ok(())
+        })
+    }
+
+    // ---- audit log ----
+
+    pub fn audit(&self, actor: &str, ip: &str, action: &str, target: &str, detail: &str) -> Result<()> {
+        // Keep one line from growing without bound (a branch name or domain list is user input).
+        let cap = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO audit (ts, actor, ip, action, target, detail) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![now(), cap(actor, 64), cap(ip, 64), cap(action, 64), cap(target, 200), cap(detail, 500)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Newest first. `before` is an entry id, for paging back through older entries.
+    pub fn recent_audit(&self, limit: i64, before: Option<i64>) -> Result<Vec<AuditEntry>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, ts, actor, ip, action, target, detail FROM audit
+                 WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
+            )?;
+            Ok(stmt
+                .query_map(params![before, limit.clamp(1, 500)], |r| {
+                    Ok(AuditEntry {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        actor: r.get(2)?,
+                        ip: r.get(3)?,
+                        action: r.get(4)?,
+                        target: r.get(5)?,
+                        detail: r.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Drop entries older than `before_ts`, and anything beyond the newest `keep_rows` so the
+    /// table cannot be grown without limit.
+    pub fn prune_audit(&self, before_ts: i64, keep_rows: i64) -> Result<usize> {
+        self.with(|c| {
+            let by_age = c.execute("DELETE FROM audit WHERE ts < ?1", [before_ts])?;
+            let by_count = c.execute(
+                "DELETE FROM audit WHERE id <= (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+                [keep_rows],
+            )?;
+            Ok(by_age + by_count)
         })
     }
 
@@ -685,6 +980,148 @@ mod tests {
         let json = serde_json::to_string(&project).unwrap();
         assert!(!json.contains("super-secret-value") && !json.contains("preview-only-secret"), "{json}");
         assert!(json.contains("previews_enabled"));
+    }
+
+    #[test]
+    fn at_most_one_alert_fires_per_kind_and_scope() {
+        let db = Db::open_in_memory().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        let scope = format!("p:{p}");
+        let first = db.open_alert("down", &scope, Some(p), "api is down").unwrap().expect("new");
+        assert_eq!(first.state, "firing");
+        for _ in 0..3 {
+            assert!(db.open_alert("down", &scope, Some(p), "still down").unwrap().is_none(), "already open");
+        }
+        assert!(db.open_alert("down", "p:999", None, "another project").unwrap().is_some(), "other scopes are independent");
+        assert!(db.open_alert("disk_high", "host", None, "disk").unwrap().is_some(), "other kinds too");
+        assert_eq!(db.firing_alerts().unwrap().len(), 3);
+
+        let resolved = db.resolve_alert("down", &scope).unwrap().expect("was firing");
+        assert_eq!((resolved.id, resolved.state.as_str()), (first.id, "resolved"));
+        assert!(resolved.resolved_at.is_some());
+        assert!(db.resolve_alert("down", &scope).unwrap().is_none(), "resolving twice does nothing");
+        // After it resolved, the same problem can fire again as a new alert.
+        let again = db.open_alert("down", &scope, Some(p), "down again").unwrap().expect("new again");
+        assert_ne!(again.id, first.id);
+        assert_eq!(db.recent_alerts(10).unwrap().len(), 4);
+
+        db.set_alert_delivery_error(again.id, Some("connection refused")).unwrap();
+        assert_eq!(db.recent_alerts(1).unwrap()[0].last_delivery_error.as_deref(), Some("connection refused"));
+    }
+
+    fn sample(ts: i64, cpu: Option<f64>, mem: Option<i64>) -> MetricPoint {
+        MetricPoint { ts, cpu, mem_bytes: mem, ..Default::default() }
+    }
+
+    #[test]
+    fn metrics_roll_up_into_15_minute_averages_idempotently() {
+        let db = Db::open_in_memory().unwrap();
+        let day = 86_400;
+        let t0 = 1_000_000_i64 / 900 * 900; // a bucket boundary
+        // Bucket A (t0..t0+900): four raw samples, one with no CPU reading.
+        for (i, cpu) in [Some(10.0), Some(20.0), None, Some(30.0)].iter().enumerate() {
+            db.record_metric("p:1", &sample(t0 + i as i64 * 60, *cpu, Some(100 + i as i64 * 100))).unwrap();
+        }
+        // Bucket B: one sample for another scope. Bucket C: recent, must stay raw.
+        db.record_metric("host", &MetricPoint { ts: t0 + 900 + 5, load_pct: Some(40.0), disk_pct: Some(61.0), ..Default::default() }).unwrap();
+        let recent = t0 + 3 * day;
+        db.record_metric("p:1", &sample(recent, Some(99.0), Some(1))).unwrap();
+
+        let now = t0 + 2 * day + 7 * 3600; // 24h+ after the first buckets, before `recent`
+        assert_eq!(db.rollup_metrics(now, day).unwrap(), 5, "five raw rows were folded");
+        let all = db.metrics_since("p:1", 0).unwrap();
+        assert_eq!(all.len(), 2, "one 15-minute row plus the untouched recent sample");
+        assert_eq!(all[0].ts, t0, "keyed by the bucket start");
+        assert_eq!(all[0].cpu, Some(20.0), "AVG ignores the missing reading: (10+20+30)/3");
+        assert_eq!(all[0].mem_bytes, Some(250), "memory averaged as an integer");
+        assert_eq!(all[1], sample(recent, Some(99.0), Some(1)));
+        let host = db.metrics_since("host", 0).unwrap();
+        assert_eq!((host.len(), host[0].load_pct, host[0].disk_pct, host[0].cpu), (1, Some(40.0), Some(61.0), None));
+
+        // Running it again changes nothing: no double counting, nothing lost.
+        assert_eq!(db.rollup_metrics(now, day).unwrap(), 0);
+        assert_eq!(db.metrics_since("p:1", 0).unwrap(), all);
+
+        // A bucket still inside the raw window is not touched, even though part of it is older
+        // than the cutoff: the cutoff is aligned down to a bucket boundary.
+        let db2 = Db::open_in_memory().unwrap();
+        db2.record_metric("p:1", &sample(t0 + 10, Some(1.0), None)).unwrap();
+        db2.record_metric("p:1", &sample(t0 + 600, Some(3.0), None)).unwrap();
+        assert_eq!(db2.rollup_metrics(t0 + 400 + day, day).unwrap(), 0, "the bucket is not complete yet");
+        assert_eq!(db2.metrics_since("p:1", 0).unwrap().len(), 2);
+
+        assert_eq!(db.prune_metrics(t0).unwrap(), 0, "nothing is older than the oldest bucket");
+        assert_eq!(db.prune_metrics(t0 + 901).unwrap(), 2, "old 15-minute rows can be pruned");
+        db.delete_metrics("p:1").unwrap();
+        assert!(db.metrics_since("p:1", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_metrics_are_newest_first_and_ranges_respect_since() {
+        let db = Db::open_in_memory().unwrap();
+        for i in 0..5 {
+            db.record_metric("host", &MetricPoint { ts: 1000 + i * 60, load_pct: Some(i as f64), ..Default::default() }).unwrap();
+        }
+        let r = db.recent_metrics("host", 3).unwrap();
+        assert_eq!(r.iter().map(|p| p.load_pct.unwrap() as i64).collect::<Vec<_>>(), vec![4, 3, 2]);
+        assert_eq!(db.metrics_since("host", 1000 + 120).unwrap().len(), 3);
+        // Same timestamp twice replaces rather than duplicating.
+        db.record_metric("host", &MetricPoint { ts: 1000, load_pct: Some(99.0), ..Default::default() }).unwrap();
+        assert_eq!(db.metrics_since("host", 0).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn checks_and_uptime_counts() {
+        let db = Db::open_in_memory().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        for ok in [true, true, false, true] {
+            db.record_check(p, ok, ok.then_some(200), Some(12)).unwrap();
+        }
+        assert_eq!(db.uptime_counts(p, 0).unwrap(), (4, 3));
+        assert_eq!(db.uptime_counts(p, i64::MAX).unwrap(), (0, 0));
+        let recent = db.recent_checks(p, 2).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert!(recent[0].ok && !recent[1].ok, "newest first: the failure was third");
+        assert_eq!(db.prune_checks(i64::MAX).unwrap(), 4);
+        // Checks go with their project.
+        db.record_check(p, true, Some(200), None).unwrap();
+        db.delete_project(p).unwrap();
+        assert!(db.recent_checks(p, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_upsert() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.get_setting("k").unwrap(), None);
+        db.set_setting("k", "1").unwrap();
+        db.set_setting("k", "2").unwrap();
+        assert_eq!(db.get_setting("k").unwrap().as_deref(), Some("2"));
+        db.delete_setting("k").unwrap();
+        assert_eq!(db.get_setting("k").unwrap(), None);
+    }
+
+    #[test]
+    fn audit_log_records_pages_and_prunes() {
+        let db = Db::open_in_memory().unwrap();
+        for i in 0..5 {
+            db.audit("admin", "10.0.0.1", "deploy.trigger", &format!("app-{i}"), "manual").unwrap();
+        }
+        db.audit(&"x".repeat(500), "", "a", &"t".repeat(900), &"d".repeat(2000)).unwrap();
+        let all = db.recent_audit(100, None).unwrap();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[0].actor.len(), 64, "fields are capped");
+        assert_eq!(all[0].target.len(), 200);
+        assert_eq!(all[0].detail.len(), 500);
+        assert_eq!(all[1].target, "app-4", "newest first");
+        // Paging back with `before`.
+        let page = db.recent_audit(2, Some(all[1].id)).unwrap();
+        assert_eq!(page.iter().map(|e| e.target.as_str()).collect::<Vec<_>>(), vec!["app-3", "app-2"]);
+        // Count cap: keep only the newest 3.
+        assert_eq!(db.prune_audit(0, 3).unwrap(), 3);
+        assert_eq!(db.recent_audit(100, None).unwrap().len(), 3);
+        // Age cap.
+        assert_eq!(db.prune_audit(i64::MAX, 1000).unwrap(), 3);
+        assert!(db.recent_audit(100, None).unwrap().is_empty());
     }
 
     #[test]

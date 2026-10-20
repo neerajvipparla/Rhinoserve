@@ -63,11 +63,15 @@ async fn run(state: AppState, project_id: i64, deploy_id: i64) {
     let lock = state.project_lock(project_id);
     let _guard = lock.lock().await;
     let log = state.paths.build_log(project_id, deploy_id);
-    if let Err(e) = execute(&state, project_id, deploy_id, &log).await {
-        let msg = format!("{e:#}");
-        append_log(&log, &format!("deploy failed: {msg}"));
-        if let Err(db_err) = state.db.fail_deploy(deploy_id, &msg) {
-            tracing::error!("recording failed deploy {deploy_id}: {db_err:#}");
+    match execute(&state, project_id, deploy_id, &log).await {
+        Ok(()) => crate::alerts::notify_deploy(&state, project_id, deploy_id, None),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            append_log(&log, &format!("deploy failed: {msg}"));
+            if let Err(db_err) = state.db.fail_deploy(deploy_id, &msg) {
+                tracing::error!("recording failed deploy {deploy_id}: {db_err:#}");
+            }
+            crate::alerts::notify_deploy(&state, project_id, deploy_id, Some(&msg));
         }
     }
 }
@@ -328,6 +332,13 @@ fn prune(state: &AppState, project_id: i64) {
                 tracing::warn!("pruning {}: {e}", dir.display());
             }
         }
+        // The release's output goes with it (build logs stay: they are small and are the
+        // history shown on the deploy page).
+        let app_log = state.paths.app_log(project_id, old.id);
+        let mut rotated = app_log.clone().into_os_string();
+        rotated.push(".1");
+        let _ = std::fs::remove_file(&app_log);
+        let _ = std::fs::remove_file(rotated);
     }
 }
 
@@ -348,6 +359,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
         }
     }
     state.db.delete_project(project_id)?;
+    let _ = state.db.delete_metrics(&format!("p:{project_id}"));
     sync_hosts(state)?;
     let dir = state.paths.project_dir(project_id);
     if dir.exists() {

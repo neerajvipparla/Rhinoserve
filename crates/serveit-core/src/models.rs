@@ -57,6 +57,55 @@ pub struct Project {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct Check {
+    pub ts: i64,
+    pub ok: bool,
+    pub status: Option<u16>,
+    pub latency_ms: Option<u32>,
+}
+
+/// One metrics sample (or a 15-minute average of several). Fields a scope does not measure,
+/// and values that could not be measured, are `None`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct MetricPoint {
+    pub ts: i64,
+    pub cpu: Option<f64>,
+    pub mem_bytes: Option<i64>,
+    pub load_pct: Option<f64>,
+    pub mem_pct: Option<f64>,
+    pub disk_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Alert {
+    pub id: i64,
+    /// `down`, `cpu_high`, `memory_high`, `disk_high`.
+    pub kind: String,
+    /// `p:<project id>` or `host`.
+    pub scope: String,
+    pub project_id: Option<i64>,
+    pub message: String,
+    /// `firing` or `resolved`.
+    pub state: String,
+    pub started_at: i64,
+    pub resolved_at: Option<i64>,
+    pub last_delivery_error: Option<String>,
+}
+
+/// One line of the audit log. `detail` never holds variable values, secrets or webhook URLs.
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub ts: i64,
+    /// A username, or `webhook`, `poller` or `system` for automatic actions.
+    pub actor: String,
+    pub ip: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Deploy {
     pub id: i64,
     pub project_id: i64,

@@ -29,9 +29,20 @@ SERVER_PID=""
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; echo "--- server log ---"; tail -40 "$WORK/server.log" 2>/dev/null || true; exit 1; }
-cleanup() { touch "$WORK/stop-loop" 2>/dev/null || true; [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true; }
+RECV_PID=""
+cleanup() {
+  touch "$WORK/stop-loop" 2>/dev/null || true
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+  [ -n "$RECV_PID" ] && kill "$RECV_PID" 2>/dev/null || true
+}
 trap cleanup EXIT
 
+# `grep -q` exits at the first match, which kills the producer with SIGPIPE; under `set -o
+# pipefail` a match then looks like a failure, and a "must not appear" check would pass when it
+# should fail. These read all of their input instead. Use them for every `producer | check`.
+has()  { grep -c -- "$1" >/dev/null; }
+hasE() { grep -c -E -- "$1" >/dev/null; }
+hasI() { grep -c -i -- "$1" >/dev/null; }
 json() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)"; }
 api() { curl -sS -b "$JAR" "$BASE$1"; }
 via() { curl -s -H "Host: $1" "$PROXY$2"; }            # via host path: request through the proxy
@@ -39,7 +50,7 @@ via_code() { curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" "$PROXY$2"; }
 
 start_server() {
   SERVEIT_SECRET_TEST=hunter2 "$BIN" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" serve --bind "127.0.0.1:$PORT" \
-    --proxy-bind "127.0.0.1:$PPORT" --dashboard-host dash.localhost --poll-interval 2 >>"$WORK/server.log" 2>&1 &
+    --proxy-bind "127.0.0.1:$PPORT" --dashboard-host dash.localhost --poll-interval 2 --monitor-interval 2 --log-max-mb 1 --check-interval 2 >>"$WORK/server.log" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 50); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && return; sleep 0.1; done
   fail "server did not start"
@@ -89,6 +100,16 @@ const server = http.createServer((req, res) => {
     try { fs.readFileSync(q(req)); res.end('READ-OK\n'); } catch (e) { res.end('ERR ' + e.code + '\n'); }
   } else if (req.url.startsWith('/poke?')) {
     try { fs.writeFileSync(q(req), 'x'); res.end('WRITE-OK\n'); } catch (e) { res.end('ERR ' + e.code + '\n'); }
+  } else if (req.url.startsWith('/say?')) {
+    console.log('SAY ' + q(req)); res.end('said\n');
+  } else if (req.url.startsWith('/spam?')) {
+    const line = 'S'.repeat(1023);
+    for (let i = 0; i < Number(q(req)) * 1024; i++) console.log(line);
+    res.end('spammed\n');
+  } else if (req.url.startsWith('/burn?')) {
+    const end = Date.now() + Number(q(req)) * 1000;
+    while (Date.now() < end) {}
+    res.end('burned\n');
   } else if (req.url === '/whoami') {
     res.end(JSON.stringify([process.getuid(), process.getgid(), process.getgroups()]) + '\n');
   } else if (req.url === '/env') {
@@ -142,9 +163,9 @@ SID=$(create static-app "$WORK/static-app")
 D=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$SID/deploy" | json "d['deploy_id']")
 [ "$(wait_deploy "$D")" = live ] && pass "static deploy went live" || { api "/projects/$SID/deploys/$D/log"; fail "static deploy did not go live"; }
 SP=$(deploy_port "$D")
-curl -sf "http://127.0.0.1:$SP/" | grep -q "static v1" && pass "static site served on port $SP" || fail "static content wrong"
-via static.localhost / | grep -q "static v1" && pass "static site served through the proxy by hostname" || fail "proxy did not serve static site"
-api "/projects/$SID/deploys/$D/log" | grep -q "healthy: new release is live" && pass "build log captured" || fail "build log missing"
+curl -sf "http://127.0.0.1:$SP/" | has "static v1" && pass "static site served on port $SP" || fail "static content wrong"
+via static.localhost / | has "static v1" && pass "static site served through the proxy by hostname" || fail "proxy did not serve static site"
+api "/projects/$SID/deploys/$D/log" | has "healthy: new release is live" && pass "build log captured" || fail "build log missing"
 
 # ---- node project: redeploy swaps releases with zero downtime ----
 echo "node project"
@@ -154,8 +175,8 @@ curl -s -b "$JAR" -o /dev/null -d "branch=main&env=GREETING%3Dhello+world" "$BAS
 D1=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$NID/deploy" | json "d['deploy_id']")
 [ "$(wait_deploy "$D1")" = live ] && pass "node deploy #1 live" || { api "/projects/$NID/deploys/$D1/log"; fail "node deploy #1 failed"; }
 P1=$(deploy_port "$D1")
-curl -sf "http://127.0.0.1:$P1/" | grep -q "node v1 hello world" && pass "app answers with its env var applied" || fail "node content wrong"
-via node.localhost / | grep -q "node v1 hello world" && pass "node app served through the proxy" || fail "proxy did not serve node app"
+curl -sf "http://127.0.0.1:$P1/" | has "node v1 hello world" && pass "app answers with its env var applied" || fail "node content wrong"
+via node.localhost / | has "node v1 hello world" && pass "node app served through the proxy" || fail "proxy did not serve node app"
 
 echo "zero-downtime redeploy"
 sed -i.bak 's/v1/v2/g' "$WORK/node-app/server.js" && rm "$WORK/node-app/server.js.bak"
@@ -169,7 +190,7 @@ LOOP=$!
 D2=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$NID/deploy" | json "d['deploy_id']")
 # Once the new release is up (but not yet swapped in), start a 4s request on the *old* release.
 for _ in $(seq 1 600); do
-  api "/projects/$NID/deploys/$D2/log" | grep -q "started on port" && break; sleep 0.05
+  api "/projects/$NID/deploys/$D2/log" | has "started on port" && break; sleep 0.05
 done
 curl -s -w ' [%{http_code}]' -H 'Host: node.localhost' "$PROXY/slow" >"$WORK/slow.txt" &
 SLOW=$!
@@ -182,10 +203,10 @@ bad=$(grep -vc '^200$' "$WORK/codes.txt" || true)
 { grep -q '^slow node v1$' "$WORK/slow.txt" && grep -q '\[200\]' "$WORK/slow.txt"; } && pass "request in flight during the swap finished on the old release" || fail "in-flight request lost: $(cat "$WORK/slow.txt")"
 P2=$(deploy_port "$D2")
 [ "$P1" != "$P2" ] && pass "new release used a different port ($P1 -> $P2)" || fail "port reused"
-via node.localhost / | grep -q "node v2" && pass "proxy now serves v2" || fail "v2 not served"
+via node.localhost / | has "node v2" && pass "proxy now serves v2" || fail "v2 not served"
 port_open "$P1" && fail "old release still listening on $P1" || pass "old release stopped, port $P1 free"
 [ "$(deploy_status "$D1")" = superseded ] && pass "old deploy marked superseded" || fail "old deploy status wrong"
-api "/projects/$NID/deploys/$D2/log" | grep -q "draining" && pass "log records the drain" || fail "drain not logged"
+api "/projects/$NID/deploys/$D2/log" | has "draining" && pass "log records the drain" || fail "drain not logged"
 
 # ---- failed deploy keeps the live release ----
 echo "failed deploy"
@@ -193,7 +214,7 @@ echo "process.exit(1)" >"$WORK/node-app/server.js"
 commit "$WORK/node-app" broken
 D3=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$NID/deploy" | json "d['deploy_id']")
 [ "$(wait_deploy "$D3")" = failed ] && pass "broken release failed its health gate" || fail "broken release was not rejected"
-via node.localhost / | grep -q "node v2" && pass "proxy still serves the previous release" || fail "previous release was lost"
+via node.localhost / | has "node v2" && pass "proxy still serves the previous release" || fail "previous release was lost"
 [ "$(api /api/v1/projects/$NID | json "d['project']['current_deploy_id']")" = "$D2" ] && pass "current deploy unchanged" || fail "current deploy changed"
 
 # ---- an untrusted repo cannot make serveit read files outside it ----
@@ -204,19 +225,19 @@ commit "$WORK/evil-app" evil
 EVID=$(create evil-app "$WORK/evil-app")
 ED=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$EVID/deploy" | json "d['deploy_id']")
 [ "$(wait_deploy "$ED")" = failed ] && pass "a symlinked Cargo.toml fails the deploy" || fail "symlinked manifest was accepted"
-api "/api/v1/deploys/$ED" | json "d['error']" | grep -q "regular file" && pass "the error says why" || fail "error does not mention symlink"
-if api "/projects/$EVID/deploys/$ED/log" | grep -q 'root:'; then fail "target file content leaked into the log"; else pass "the target's content is not leaked into the log"; fi
+api "/api/v1/deploys/$ED" | json "d['error']" | has "regular file" && pass "the error says why" || fail "error does not mention symlink"
+if api "/projects/$EVID/deploys/$ED/log" | has 'root:'; then fail "target file content leaked into the log"; else pass "the target's content is not leaked into the log"; fi
 
 # ---- rollback and roll-forward ----
 echo "rollback"
 [ "$(post "$BASE/projects/$NID/rollback/$D2")" = 400 ] && pass "rolling back to the live release is refused" || fail "rollback to live accepted"
 [ "$(post "$BASE/projects/$NID/rollback/$D3")" = 400 ] && pass "rolling back to a failed release is refused" || fail "rollback to failed accepted"
 [ "$(post "$BASE/projects/$NID/rollback/$D1")" = 303 ] && pass "rollback to release #$D1 accepted" || fail "rollback failed"
-via node.localhost / | grep -q "node v1 hello world" && pass "proxy serves v1 again" || fail "v1 not served after rollback"
+via node.localhost / | has "node v1 hello world" && pass "proxy serves v1 again" || fail "v1 not served after rollback"
 port_open "$P2" && fail "v2 still listening on $P2" || pass "v2 stopped after rollback"
 [ "$(deploy_status "$D1")" = live ] && [ "$(deploy_status "$D2")" = superseded ] && pass "statuses flipped" || fail "statuses wrong after rollback"
 [ "$(post "$BASE/projects/$NID/rollback/$D2")" = 303 ] && pass "roll forward to release #$D2" || fail "roll forward failed"
-via node.localhost / | grep -q "node v2" && pass "proxy serves v2 after rolling forward" || fail "v2 not served after roll-forward"
+via node.localhost / | has "node v2" && pass "proxy serves v2 after rolling forward" || fail "v2 not served after roll-forward"
 P2=$(deploy_port "$D2")
 
 # ---- proxy behaviour: routing errors, upgrades, rate limit, dashboard host ----
@@ -226,7 +247,7 @@ EID=$(create empty-app "$WORK/static-app"); set_domains "$EID" empty.localhost >
 [ "$(via_code empty.localhost /)" = 503 ] && pass "project with no live release is a 503" || fail "no-release project did not 503"
 [ "$(set_domains "$SID" "static.localhost%0Anode.localhost")" = 400 ] && pass "a domain owned by another project is refused" || fail "domain conflict accepted"
 [ "$(set_domains "$SID" "Not_A_Domain")" = 400 ] && pass "an invalid domain is refused" || fail "invalid domain accepted"
-via dash.localhost /healthz | grep -q '^ok$' && pass "dashboard reachable on its own hostname" || fail "dashboard host not routed"
+via dash.localhost /healthz | has '^ok$' && pass "dashboard reachable on its own hostname" || fail "dashboard host not routed"
 python3 - "$PPORT" <<'EOF' && pass "upgrade (WebSocket-style) connection tunnels through the proxy" || fail "upgrade passthrough failed"
 import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
@@ -244,7 +265,7 @@ EOF
 sleep 4  # let the static project's bucket (1 req/s, burst 3) refill after the earlier request
 codes=$(for _ in 1 2 3 4 5 6; do via_code static.localhost /; echo -n " "; done)
 case "$codes" in "200 200 200 429"*) pass "rate limit: burst of 3 allowed, then 429 ($codes)";; *) fail "rate limit pattern wrong: $codes";; esac
-curl -si -H 'Host: static.localhost' "$PROXY/" | grep -qi '^retry-after: ' && pass "429 carries Retry-After" || fail "no Retry-After header"
+curl -si -H 'Host: static.localhost' "$PROXY/" | hasI '^retry-after: ' && pass "429 carries Retry-After" || fail "no Retry-After header"
 [ "$(via_code node.localhost /)" = 200 ] && pass "other projects are not rate limited" || fail "node project affected by static's limit"
 
 # ---- real systemd: users, sandbox, secrets, self-healing ----
@@ -260,27 +281,27 @@ if [ "$MODE" = system ]; then
   [ "$(peek /etc/shadow)" = "ERR EACCES" ] && pass "app cannot read /etc/shadow" || fail "/etc/shadow readable"
   [ "$(peek "$DATA/projects/$SID/repo.git/HEAD")" = "ERR EACCES" ] && pass "app cannot read another project's git mirror" || fail "other project's mirror readable"
   [ "$(peek "$DATA/projects/$SID/releases/$D/index.html")" = "ERR EACCES" ] && pass "app cannot read another project's release" || fail "other project's release readable"
-  if poke /etc/serveit-pwned | grep -q '^ERR' && [ ! -e /etc/serveit-pwned ]; then pass "app cannot write outside its directories"; else fail "app wrote to /etc"; fi
+  if poke /etc/serveit-pwned | has '^ERR' && [ ! -e /etc/serveit-pwned ]; then pass "app cannot write outside its directories"; else fail "app wrote to /etc"; fi
   [ "$(poke "$DATA/projects/$NID/releases/$D2/scratch")" = "WRITE-OK" ] && pass "app can write inside its own release" || fail "own release not writable"
   curl -s "http://127.0.0.1:$P2/whoami" | python3 -c "import sys,json; u,g,gs=json.load(sys.stdin); assert u!=0 and gs==[g], (u,g,gs)" \
     && pass "app has no supplementary groups and is not uid 0" || fail "whoami: $(curl -s "http://127.0.0.1:$P2/whoami")"
   built=$(curl -s "http://127.0.0.1:$P2/built")
   [ "$(echo "$built" | sed -n 1p)" != 0 ] && [ "$(echo "$built" | sed -n 2p | tr -d ' ')" = "$(echo "$built" | sed -n 1p)" ] \
     && pass "the build ran as the project user with supplementary groups dropped" || fail "build identity: $built"
-  if curl -s "http://127.0.0.1:$P2/buildenv" | grep -qE 'hunter2|SERVEIT'; then fail "serveit's environment leaked into the build"; else pass "the build did not inherit serveit's environment"; fi
-  if curl -s "http://127.0.0.1:$P2/env" | grep -q 'hunter2'; then fail "serveit's environment leaked into the app"; else pass "the app did not inherit serveit's environment"; fi
+  if curl -s "http://127.0.0.1:$P2/buildenv" | hasE 'hunter2|SERVEIT'; then fail "serveit's environment leaked into the build"; else pass "the build did not inherit serveit's environment"; fi
+  if curl -s "http://127.0.0.1:$P2/env" | has 'hunter2'; then fail "serveit's environment leaked into the app"; else pass "the app did not inherit serveit's environment"; fi
   curl -s "http://127.0.0.1:$P2/env" | python3 -c "import sys,json; e=json.load(sys.stdin); assert e['GREETING']=='hello world' and int(e['PORT'])==$P2" \
     && pass "project variables and PORT reach the app via the env file" || fail "app env wrong"
   [ "$(stat -c %a "$DATA/env/$D2.env")" = 600 ] && pass "env file is mode 600" || fail "env file mode $(stat -c %a "$DATA/env/$D2.env")"
   # `hello worl[d]` so the grep process does not match its own command line.
-  if ps -eo args | grep -q 'hello worl[d]'; then fail "a variable value appears in a process command line"; else pass "variable values are not in any command line"; fi
-  if systemctl show "$UNIT" -p Environment --value | grep -q 'hello world'; then fail "value visible in systemctl show"; else pass "variable values are not visible in systemctl show"; fi
+  if [ "$(ps -eo args | grep -c 'hello worl[d]' || true)" != 0 ]; then fail "a variable value appears in a process command line"; else pass "variable values are not in any command line"; fi
+  if systemctl show "$UNIT" -p Environment --value | has 'hello world'; then fail "value visible in systemctl show"; else pass "variable values are not visible in systemctl show"; fi
   [ "$(stat -c %a "$DATA/serveit.db")" = 600 ] && pass "database file is mode 600" || fail "database mode $(stat -c %a "$DATA/serveit.db")"
   [ "$(stat -c %a "$DATA")" = 711 ] && pass "data directory is traverse-only (711)" || fail "data dir mode $(stat -c %a "$DATA")"
   SU=$(lsof -nP -iTCP:"$SP" -sTCP:LISTEN -Fu | sed -n 's/^u//p' | head -1)
   [ -n "$SU" ] && [ "$SU" != 0 ] && pass "static site is served by a non-root process (uid $SU)" || fail "static site served by uid '$SU'"
   [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$SP/shadow-link")" != 200 ] && pass "a symlink to /etc/shadow in a repo is not served" || fail "static server served /etc/shadow"
-  if curl -s "http://127.0.0.1:$SP/shadow-link" | grep -q 'root:'; then fail "shadow content served"; fi
+  if curl -s "http://127.0.0.1:$SP/shadow-link" | has 'root:'; then fail "shadow content served"; fi
 
   echo "self-healing"
   OLDPID=$NPID
@@ -348,12 +369,12 @@ AID=$(create auto-app "$WORK/auto-app")
 set_domains "$AID" auto.localhost >/dev/null
 curl -s -b "$JAR" -o /dev/null --data-urlencode "env=PROD_SECRET=prod-only-value" -d "branch=main" "$BASE/projects/$AID/settings"
 AD1=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$AID/deploy" | json "d['deploy_id']")
-[ "$(wait_deploy "$AD1")" = live ] && via auto.localhost / | grep -q 'auto v1 -' && pass "first deploy by hand is live" || fail "auto-app first deploy failed"
+[ "$(wait_deploy "$AD1")" = live ] && via auto.localhost / | has 'auto v1 -' && pass "first deploy by hand is live" || fail "auto-app first deploy failed"
 
 [ "$(post -d 'auto_deploy=on' "$BASE/projects/$AID/auto-deploy")" = 303 ] && pass "auto-deploy switched on" || fail "could not enable auto-deploy"
 SECRET=$(api "/projects/$AID" | python3 -c "import sys,re; print(re.search(r'id=\"webhook-secret\">([0-9a-f]+)<', sys.stdin.read()).group(1))")
 [ "${#SECRET}" = 64 ] && pass "a 64-character webhook secret was generated and shown on the project page" || fail "no webhook secret on the page"
-if { api /api/v1/projects; proj_json "$AID"; } | grep -qE "$SECRET|webhook_secret|prod-only-value"; then fail "a secret leaked through the JSON API"; else pass "neither the webhook secret nor the variables appear in the JSON API"; fi
+if { api /api/v1/projects; proj_json "$AID"; } | hasE "$SECRET|webhook_secret|prod-only-value"; then fail "a secret leaked through the JSON API"; else pass "neither the webhook secret nor the variables appear in the JSON API"; fi
 
 echo "webhook authentication"
 body=$(push_body main "$(head_of main)")
@@ -375,8 +396,8 @@ V2=$(head_of main)
 out=$(hook "$AID" push "$(push_body main "$V2")")
 expect "a signed push to the deployed branch is accepted (202)" "$out" '*"deploying"*\[202\]'
 wait_latest "$AID" webhook live && pass "the webhook deploy went live" || fail "webhook deploy did not go live: $(latest "$AID")"
-via auto.localhost / | grep -q 'auto v2 -' && pass "the new commit is being served" || fail "v2 not served"
-proj_json "$AID" | json "d['deploys'][0]['commit_sha']" | grep -q "$V2" && pass "the deploy records the pushed commit" || fail "commit not recorded"
+via auto.localhost / | has 'auto v2 -' && pass "the new commit is being served" || fail "v2 not served"
+proj_json "$AID" | json "d['deploys'][0]['commit_sha']" | has "$V2" && pass "the deploy records the pushed commit" || fail "commit not recorded"
 n1=$(deploy_count "$AID")
 expect "redelivering the same push creates nothing" "$(hook "$AID" push "$(push_body main "$V2")")" '*already has a deploy*\[200\]'
 sleep 2; [ "$(deploy_count "$AID")" = "$n1" ] && pass "still $n1 deploys after the replay" || fail "replay created a deploy"
@@ -386,21 +407,21 @@ post -d '' "$BASE/projects/$AID/auto-deploy" >/dev/null
 write_app v3; commit "$WORK/auto-app" v3
 expect "a push is ignored while auto-deploy is off" "$(hook "$AID" push "$(push_body main "$(head_of main)")")" '*auto-deploy is off*\[200\]'
 sleep 6
-[ "$(deploy_count "$AID")" = "$n1" ] && via auto.localhost / | grep -q 'auto v2 -' && pass "neither the webhook nor the poller deployed it (still v2)" || fail "deployed while off"
+[ "$(deploy_count "$AID")" = "$n1" ] && via auto.localhost / | has 'auto v2 -' && pass "neither the webhook nor the poller deployed it (still v2)" || fail "deployed while off"
 
 echo "polling"
 post -d 'auto_deploy=on' "$BASE/projects/$AID/auto-deploy" >/dev/null
 wait_latest "$AID" poll live && pass "the poller deployed a commit no webhook ever announced" || fail "poller did not deploy: $(latest "$AID")"
-via auto.localhost / | grep -q 'auto v3 -' && pass "and it is being served" || fail "v3 not served"
+via auto.localhost / | has 'auto v3 -' && pass "and it is being served" || fail "v3 not served"
 
 echo "a failing commit is not retried forever"
 echo "process.exit(1)" >"$WORK/auto-app/server.js"; commit "$WORK/auto-app" broken
 wait_latest "$AID" poll failed && pass "the poller tried the broken commit once and it failed its health gate" || fail "broken commit not attempted: $(latest "$AID")"
 nb=$(deploy_count "$AID"); sleep 9
 [ "$(deploy_count "$AID")" = "$nb" ] && pass "no further deploys over 4+ poll intervals ($nb in total)" || fail "the failing commit was redeployed: $nb -> $(deploy_count "$AID")"
-via auto.localhost / | grep -q 'auto v3 -' && pass "production kept serving the last good release" || fail "production lost its release"
+via auto.localhost / | has 'auto v3 -' && pass "production kept serving the last good release" || fail "production lost its release"
 write_app v4; commit "$WORK/auto-app" v4
-wait_latest "$AID" poll live && via auto.localhost / | grep -q 'auto v4 -' && pass "pushing a fix deploys it" || fail "fix not deployed"
+wait_latest "$AID" poll live && via auto.localhost / | has 'auto v4 -' && pass "pushing a fix deploys it" || fail "fix not deployed"
 
 echo "branch previews"
 for b in feature/x feature/y feature/z; do
@@ -418,21 +439,30 @@ expect "a push to a new branch creates a preview" "$out" '*auto-app-feature-x*"d
 XID=$(wait_project auto-app-feature-x) && pass "preview auto-app-feature-x is live" || fail "preview did not go live: $XID"
 expect "a preview has no webhook endpoint of its own (404)" "$(hook "$XID" push "$(push_body feature/x "$(head_of feature/x)")")" '*\[404\]'
 PX=feature-x-auto-app.pv.localhost
-via "$PX" / | grep -q 'auto PREVIEW-x from-preview-env' && pass "the preview serves its own branch at $PX, with the preview variables" || fail "preview content wrong: $(via "$PX" /)"
-via auto.localhost / | grep -q 'auto v4 -' && pass "production is unaffected by the preview" || fail "production changed"
+via "$PX" / | has 'auto PREVIEW-x from-preview-env' && pass "the preview serves its own branch at $PX, with the preview variables" || fail "preview content wrong: $(via "$PX" /)"
+via auto.localhost / | has 'auto v4 -' && pass "production is unaffected by the preview" || fail "production changed"
 via "$PX" /env | python3 -c "import sys,json; e=json.load(sys.stdin); assert 'PROD_SECRET' not in e and e['PREVIEW_ONLY']=='from-preview-env'" \
   && pass "the preview does NOT see production's variables" || fail "preview can see PROD_SECRET"
 via auto.localhost /env | python3 -c "import sys,json; e=json.load(sys.stdin); assert e['PROD_SECRET']=='prod-only-value' and 'PREVIEW_ONLY' not in e" \
   && pass "(control) production still has its own variable and not the preview's" || fail "production env wrong"
-out=$(page /); echo "$out" | grep -q 'auto-app' && ! echo "$out" | grep -q 'auto-app-feature-x' && echo "$out" | grep -q '+1 preview' \
+out=$(page /); echo "$out" | has 'auto-app' && ! echo "$out" | has 'auto-app-feature-x' && echo "$out" | has '+1 preview' \
   && pass "the dashboard lists the project with '+1 preview', not the preview itself" || fail "dashboard shows previews wrongly"
 
 echo "opt in to production variables"
+nx=$(deploy_count "$XID")
 git -C "$WORK/auto-app" checkout -q feature/x; echo "// touch" >>"$WORK/auto-app/server.js"; commit "$WORK/auto-app" "x again"; git -C "$WORK/auto-app" checkout -q main
 curl -s -b "$JAR" -o /dev/null --data-urlencode 'preview_env=PREVIEW_ONLY=from-preview-env' \
   -d 'previews_enabled=on&preview_domain=pv.localhost&max_previews=2&preview_inherit_env=on' "$BASE/projects/$AID/previews/settings"
-expect "pushing to an existing preview redeploys that preview" "$(hook "$AID" push "$(push_body feature/x "$(head_of feature/x)")")" '*auto-app-feature-x*"deploying"*\[202\]'
-wait_latest "$XID" webhook live || fail "preview redeploy: $(latest "$XID")"
+# The 2s poller may get to the new commit before our webhook call does; either is correct.
+out=$(hook "$AID" push "$(push_body feature/x "$(head_of feature/x)")")
+case "$out" in
+  *auto-app-feature-x*deploying*|*"already has a deploy"*|*"already queued"*) pass "a push to an existing preview is accepted (by the webhook, or already taken by the poller)";;
+  *) fail "push to an existing preview: $out";;
+esac
+for _ in $(seq 1 240); do
+  [ "$(deploy_count "$XID")" -gt "$nx" ] && [ "$(latest "$XID" | cut -d' ' -f2)" = live ] && break; sleep 0.5
+done
+[ "$(deploy_count "$XID")" -gt "$nx" ] && [ "$(latest "$XID" | cut -d' ' -f2)" = live ] && pass "and the preview redeployed that commit" || fail "preview did not redeploy: $(latest "$XID")"
 via "$PX" /env | python3 -c "import sys,json; e=json.load(sys.stdin); assert e['PROD_SECRET']=='prod-only-value' and e['PREVIEW_ONLY']=='from-preview-env'" \
   && pass "with the opt-in on, the preview gets production's variables too (its own values still win)" || fail "inherit opt-in did not apply"
 
@@ -461,19 +491,257 @@ if [ "$MODE" = system ]; then
   if id "sv-$ZID" >/dev/null 2>&1 || id "sv-$AID" >/dev/null 2>&1; then fail "project users left behind"; else pass "their system users were removed"; fi
 fi
 
+# ---- audit log ----
+echo "audit log"
+audit_json() { api "/api/v1/audit?limit=500"; }
+audit_has() { # python expression over one entry `e`; true if any entry matches
+  audit_json | python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(0 if any($1 for e in d) else 1)"
+}
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/audit")" = 401 ] && pass "the audit API requires login" || fail "audit API is open"
+audit_has "e['action']=='login' and e['actor']=='admin' and e['ip']=='127.0.0.1'" && pass "a successful login is recorded with who and from where" || fail "login not audited"
+audit_has "e['action']=='login.failed' and e['target']=='admin'" && pass "a failed login is recorded (without the password)" || fail "failed login not audited"
+audit_has "e['action']=='project.create' and e['target']=='node-app' and '$WORK/node-app' in e['detail']" && pass "project creation is recorded" || fail "project.create not audited"
+audit_has "e['action']=='project.settings' and e['target']=='node-app' and 'GREETING' in e['detail']" && pass "a variable change is recorded by name" || fail "settings change not audited"
+audit_has "e['action']=='deploy.trigger' and e['actor']=='webhook'" && audit_has "e['action']=='deploy.trigger' and e['actor']=='poller'" \
+  && pass "deploys started by the webhook and the poller are attributed to them" || fail "automatic deploys not attributed"
+audit_has "e['action']=='deploy.rollback' and e['target']=='node-app'" && pass "a rollback is recorded" || fail "rollback not audited"
+audit_has "e['action']=='preview.evict' and e['actor']=='system'" && audit_has "e['action']=='preview.delete' and e['actor']=='webhook'" \
+  && pass "preview eviction (system) and branch-deletion cleanup (webhook) are recorded" || fail "preview lifecycle not audited"
+audit_has "e['action']=='project.delete' and e['target']=='auto-app'" && pass "project deletion is recorded" || fail "project.delete not audited"
+if audit_json | hasE "hello world|prod-only-value|$SECRET|demo-password|password123"; then fail "a secret or variable value leaked into the audit log"; else pass "no variable value, webhook secret or password appears anywhere in the audit log"; fi
+# Before the flood below, which would (correctly) hit the throttle.
+curl -s -o /dev/null -H 'X-Forwarded-For: 203.0.113.9' -d 'username=spoof&password=x' "$BASE/login"
+audit_has "e['target']=='spoof' and e['ip']=='203.0.113.9'" && pass "X-Forwarded-For is honored when the peer is loopback (our own proxy)" || fail "forwarded address not recorded"
+before=$(audit_json | python3 -c "import sys,json; print(sum(1 for e in json.load(sys.stdin) if e['action']=='login.failed'))")
+for i in $(seq 1 45); do curl -s -o /dev/null -d "username=nobody$i&password=wrong" "$BASE/login"; done
+after=$(audit_json | python3 -c "import sys,json; print(sum(1 for e in json.load(sys.stdin) if e['action']=='login.failed'))")
+[ $((after - before)) -ge 1 ] && [ $((after - before)) -le 30 ] && pass "45 failed logins from strangers added only $((after - before)) audit rows (capped at 30/minute)" || fail "audit flood protection: +$((after - before))"
+out=$(page /audit); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'Audit log' && echo "$out" | has 'project.create' && pass "the audit page renders" || fail "audit page wrong"
+
+# ---- app logs ----
+echo "app logs"
+LOGF="$DATA/projects/$NID/logs/app-$D2.log"
+curl -s -N --max-time 14 -b "$JAR" "$BASE/projects/$NID/logs/stream" >"$WORK/sse-live.txt" &
+SSE=$!
+sleep 1
+via node.localhost "/say?x=hello-from-test" >/dev/null
+sleep 2; wait "$SSE" 2>/dev/null || true
+grep -q 'starting on port' "$WORK/sse-live.txt" && pass "a viewer first sees the app's recent output" || fail "no initial tail: $(head -c 300 "$WORK/sse-live.txt")"
+grep -q 'SAY x=hello-from-test' "$WORK/sse-live.txt" && pass "a line logged after the viewer connected arrives live" || fail "live line missing"
+api "/projects/$NID/deploys/$D2/app-log" | has 'SAY x=hello-from-test' && pass "the raw log has it too" || fail "raw log missing the line"
+out=$(page "/projects/$NID/logs"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'EventSource' && echo "$out" | has 'deploy #' && pass "the logs page renders" || fail "logs page wrong"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/projects/$NID/logs/stream")" = 303 ] && pass "log streams require login" || fail "log stream is open"
+
+echo "log rotation (limit 1 MB, checked every 2s)"
+curl -s -N --max-time 40 -b "$JAR" "$BASE/projects/$NID/logs/stream" >"$WORK/sse-rot.txt" &
+SSE2=$!
+sleep 1
+via node.localhost "/spam?3" >/dev/null
+for _ in $(seq 1 40); do [ -f "$LOGF.1" ] && break; sleep 0.5; done
+[ -f "$LOGF.1" ] && pass "a 3 MB log was rotated aside" || fail "log was not rotated"
+sz=$(wc -c <"$LOGF" | tr -d ' ')
+[ "$sz" -lt 1048576 ] && pass "the live log is back under the limit ($sz bytes); the last quarter was kept in .1 ($(wc -c <"$LOGF.1" | tr -d ' ') bytes)" || fail "live log still $sz bytes"
+via node.localhost "/say?x=after-rotation" >/dev/null
+sleep 2
+grep -q 'after-rotation' "$LOGF" && pass "the app keeps logging into the same file after rotation (append mode)" || fail "app output lost after rotation"
+grep -q 'log rotated' "$WORK/sse-rot.txt" && grep -q 'after-rotation' "$WORK/sse-rot.txt" && pass "a viewer following the log is told about the rotation and keeps following" || fail "stream did not survive rotation: $(tail -c 300 "$WORK/sse-rot.txt")"
+kill "$SSE2" 2>/dev/null; wait "$SSE2" 2>/dev/null || true
+
+# ---- alerts: a signed webhook, deploy events, and an outage ----
+echo "alert delivery"
+RPORT=$((PORT + 2000))
+cat >"$WORK/receiver.py" <<'EOF'
+import hashlib, hmac, http.server, json, sys, time
+OUT, SECRET_FILE, PORT = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        if self.path.startswith('/slow'):
+            time.sleep(4)
+        try:
+            secret = open(SECRET_FILE).read().strip().encode()
+        except OSError:
+            secret = b''
+        want = 'sha256=' + hmac.new(secret, body, hashlib.sha256).hexdigest()
+        got = self.headers.get('X-Serveit-Signature-256', '')
+        record = {'path': self.path, 'event': self.headers.get('X-Serveit-Event'),
+                  'sig_ok': hmac.compare_digest(want, got), 'ctype': self.headers.get('Content-Type'),
+                  'body': json.loads(body or b'{}')}
+        with open(OUT, 'a') as f:
+            f.write(json.dumps(record) + '\n')
+        self.send_response(500 if self.path.startswith('/fail') else 200)
+        self.end_headers()
+        self.wfile.write(b'ok')
+
+    def log_message(self, *args):
+        pass
+
+http.server.ThreadingHTTPServer(('127.0.0.1', PORT), Handler).serve_forever()
+EOF
+: >"$WORK/received.jsonl"; : >"$WORK/receiver.secret"
+python3 -I "$WORK/receiver.py" "$WORK/received.jsonl" "$WORK/receiver.secret" "$RPORT" &
+RECV_PID=$!
+sleep 1
+
+events() { # event [substring of the body] -> how many deliveries match
+  python3 - "$WORK/received.jsonl" "$@" <<'EOF'
+import sys, json
+path, event = sys.argv[1], sys.argv[2]
+needle = sys.argv[3] if len(sys.argv) > 3 else None
+print(sum(1 for line in open(path) if (r := json.loads(line))['event'] == event and (needle is None or needle in json.dumps(r['body']))))
+EOF
+}
+wait_event() { # event [substring] [seconds=40]
+  for _ in $(seq 1 $(( ${3:-40} * 2 ))); do [ "$(events "$1" "${2:-}")" -ge 1 ] 2>/dev/null && return 0; sleep 0.5; done
+  return 1
+}
+set_alerts() { # webhook url, extra form fields
+  curl -s -b "$JAR" -o /dev/null -w '%{http_code}' --data-urlencode "webhook_url=$1" \
+    -d "cpu_pct=90&mem_pct=90&disk_pct=90&down_checks=3${2:-}" "$BASE/alerts/settings"
+}
+[ "$(set_alerts "ftp://nope/x")" = 400 ] && pass "a non-http webhook URL is rejected" || fail "bad URL accepted"
+[ "$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' --data-urlencode "webhook_url=http://127.0.0.1:$RPORT/hook" -d 'cpu_pct=90&mem_pct=90&disk_pct=90&down_checks=0' "$BASE/alerts/settings")" = 400 ] && pass "an out-of-range 'down after' is rejected" || fail "bad threshold accepted"
+[ "$(set_alerts "http://127.0.0.1:$RPORT/hook")" = 303 ] && pass "the webhook is configured" || fail "could not configure the webhook"
+page /alerts | sed -n 's/.*id="alert-secret">\([0-9a-f]*\)<.*/\1/p' | head -1 >"$WORK/receiver.secret"
+[ "$(wc -c <"$WORK/receiver.secret" | tr -d ' ')" -ge 64 ] && pass "a signing secret was generated" || fail "no signing secret on the alerts page"
+out=$(page /alerts); echo "$out" | has "127.0.0.1:$RPORT/…" && ! echo "$out" | has "/hook" && pass "the page shows only the webhook's host, never its full URL" || fail "full webhook URL is visible"
+if api /api/v1/alerts | has "$RPORT"; then fail "the alerts API exposes the webhook URL"; else pass "the alerts API does not expose the webhook URL"; fi
+
+out=$(curl -s -b "$JAR" -w ' [%{http_code}]' -X POST "$BASE/alerts/test")
+expect "a test notification is delivered" "$out" '*Test notification delivered*\[200\]'
+[ "$(events alert.test)" = 1 ] && pass "the receiver got the test event" || fail "receiver did not get the test event"
+python3 - "$WORK/received.jsonl" <<'EOF' && pass "its HMAC-SHA256 signature verifies against the shared secret, and the body carries Slack and Discord keys" || fail "signature or payload wrong"
+import sys, json
+r = json.loads(open(sys.argv[1]).readline())
+assert r['sig_ok'] and r['ctype'] == 'application/json'
+assert r['body']['text'] == r['body']['content'] and r['body']['event'] == 'alert.test'
+EOF
+
+set_alerts "http://127.0.0.1:$RPORT/fail" >/dev/null
+out=$(curl -s -b "$JAR" -w ' [%{http_code}]' -X POST "$BASE/alerts/test")
+expect "a receiver that answers 500 is reported as a failed delivery" "$out" '*Delivery failed*\[502\]'
+echo "$out" | has '/fail' && fail "the failure message leaks the webhook URL" || pass "and the message does not leak the URL"
+
+echo "the webhook URL stays out of the process list"
+set_alerts "http://127.0.0.1:$RPORT/slow-TOKEN123" >/dev/null
+curl -s -b "$JAR" -o /dev/null -X POST "$BASE/alerts/test" &
+TESTPID=$!
+sleep 1.5
+# `grep -c` reads all of ps's output. `grep -q` would exit at the first match and kill ps with
+# SIGPIPE, which under pipefail makes a *match* look like "no match": a leak would pass.
+[ "$(ps -eo args | grep -c '[c]url .*--max-redirs' || true)" -ge 1 ] && pass "(precondition) curl is running mid-delivery" || fail "curl was not running, so the check below would prove nothing"
+# `TOKEN12[3]` is the usual trick: the grep process's own command line must not match its pattern.
+leak=$(ps -eo pid,args | grep 'TOKEN12[3]' || true)
+if [ -n "$leak" ]; then fail "the webhook URL appears in a process command line: $leak"; else pass "while curl delivers, the URL appears in no process's command line"; fi
+leak=$(ps -eo pid,args | grep 'X-Serveit-Signatur[e]' || true)
+if [ -n "$leak" ]; then fail "the signature header appears in a command line: $leak"; else pass "nor does the signature header"; fi
+wait "$TESTPID" 2>/dev/null || true
+set_alerts "http://127.0.0.1:$RPORT/hook" >/dev/null
+[ -z "$(ls "$DATA/tmp" 2>/dev/null)" ] && pass "the temporary curl config files were deleted" || fail "curl config files left behind: $(ls "$DATA/tmp")"
+
+echo "deploy notifications"
+ED2=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$EVID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$ED2")" = failed ] && pass "a deploy that fails" || fail "evil deploy did not fail"
+wait_event deploy.failed evil-app 20 && pass "is announced as deploy.failed, naming the project" || fail "no deploy.failed notification"
+python3 - "$WORK/received.jsonl" <<'EOF' && pass "with the reason" || fail "failure reason missing"
+import sys, json
+rows = [json.loads(l) for l in open(sys.argv[1])]
+r = [x for x in rows if x['event'] == 'deploy.failed' and x['body']['deploy']['project'] == 'evil-app'][-1]
+assert r['sig_ok'] and 'regular file' in r['body']['deploy']['error']
+EOF
+LD=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$SID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$LD")" = live ] && sleep 2
+[ "$(events deploy.live)" = 0 ] && pass "a successful deploy is silent by default" || fail "deploy.live sent although it is off"
+set_alerts "http://127.0.0.1:$RPORT/hook" "&notify_live=on" >/dev/null
+LD=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$SID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$LD")" = live ] && wait_event deploy.live static-app 20 && pass "and announced once 'notify when live' is on" || fail "no deploy.live notification"
+set_alerts "http://127.0.0.1:$RPORT/hook" >/dev/null
+
+echo "an outage"
+FIRING0=$(events alert.firing)
+freeze() {
+  if [ "$MODE" = system ]; then systemctl kill --signal=SIGSTOP "serveit-$D2.service"
+  else kill -STOP -- "-$(api "/api/v1/deploys/$D2" | json "d['pid']")"; fi
+}
+thaw() {
+  if [ "$MODE" = system ]; then systemctl kill --signal=SIGCONT "serveit-$D2.service"
+  else kill -CONT -- "-$(api "/api/v1/deploys/$D2" | json "d['pid']")"; fi
+}
+[ "$(api /api/v1/projects/$NID/uptime | json "d['last']['ok']")" = True ] && pass "the app is being checked and is up" || fail "no passing check for node-app"
+sleep 5
+[ "$(events alert.firing)" = "$FIRING0" ] && pass "no alert while it is healthy" || fail "an alert fired for a healthy app"
+freeze
+wait_event alert.firing node-app 45 && pass "freezing the app's whole process group raises exactly the down alert" || { thaw; fail "no down alert after the app froze"; }
+[ "$(api /api/v1/alerts | json "len([a for a in d['firing'] if a['kind']=='down' and a['project_id']==$NID])")" = 1 ] && pass "it is listed as firing through the API" || { thaw; fail "firing alert missing from the API"; }
+out=$(page "/projects/$NID"); echo "$out" | has 'badge b-failed">down' && pass "the project page shows it as down" || { thaw; fail "project page does not show down"; }
+out=$(page /); echo "$out" | has 'dot down' && pass "and so does the dashboard" || { thaw; fail "dashboard does not show down"; }
+sleep 8
+[ "$(events alert.firing node-app)" = 1 ] && pass "several more failed checks do not fire it again" || { thaw; fail "the down alert fired more than once"; }
+thaw
+wait_event alert.resolved node-app 45 && pass "thawing it resolves the alert" || fail "no alert.resolved after recovery"
+sleep 8
+[ "$(events alert.firing node-app)" = 1 ] && [ "$(events alert.resolved node-app)" = 1 ] && pass "across the whole outage: exactly one firing and one resolved notification" || fail "firing=$(events alert.firing node-app) resolved=$(events alert.resolved node-app)"
+[ "$(api /api/v1/alerts | json "len(d['firing'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing"
+api /api/v1/projects/$NID/uptime | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['up_pct']<100 and d['last']['ok'] and not d['down_alert'], d" && pass "24-hour uptime recorded the outage (below 100%) and the app is up again" || fail "uptime numbers wrong"
+python3 - "$WORK/received.jsonl" <<'EOF' && pass "every delivery so far carried a valid signature (except the deliberate failure test)" || fail "a delivery had a bad signature"
+import sys, json
+bad = [r for r in map(json.loads, open(sys.argv[1])) if not r['sig_ok']]
+assert not bad, bad
+EOF
+via node.localhost / | has 'node v2' && pass "and the app serves normally" || fail "app not serving after thaw"
+echo "metrics"
+mjson() { api "/api/v1/projects/$NID/metrics"; }
+n=$(mjson | json "len(d['points'])")
+[ "$n" -ge 3 ] && pass "the sampler recorded $n points for node-app" || fail "only $n metric samples"
+mjson | python3 -c "import sys,json; d=json.load(sys.stdin)['points']; assert any((p['mem_bytes'] or 0) > 1_000_000 for p in d), d" \
+  && pass "memory is measured (more than 1 MB resident)" || fail "no memory figure"
+mjson | python3 -c "import sys,json; d=json.load(sys.stdin)['points']; assert any(p['cpu'] is None for p in d) and any(p['cpu'] is not None for p in d), d" \
+  && pass "the first sample of an instance has no CPU figure and later ones do (never a fake 0)" || fail "CPU samples wrong: $(mjson | head -c 400)"
+via node.localhost "/burn?3" >/dev/null
+sleep 3
+mjson | python3 -c "import sys,json,time; d=json.load(sys.stdin)['points']; r=[p['cpu'] for p in d if p['ts']>=time.time()-15 and p['cpu'] is not None]; assert r and max(r)>30, r" \
+  && pass "a 3-second CPU burn shows up as high CPU" || fail "burn not visible: $(mjson | head -c 600)"
+api /api/v1/system/metrics | python3 -c "import sys,json; d=json.load(sys.stdin)['points']; assert len(d)>=3 and all(p['disk_pct']>0 and p['load_pct']>=0 for p in d), d[:2]" \
+  && pass "the host is sampled too (load and disk)" || fail "host metrics missing"
+out=$(page "/projects/$NID"); echo "$out" | has '<svg' && echo "$out" | has 'Resources' && pass "the project page charts CPU and memory" || fail "no charts on the project page"
+out=$(page /system); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'Disk used' && echo "$out" | has '<svg' && pass "the system page renders" || fail "system page wrong"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/system/metrics")" = 401 ] && pass "metrics require login" || fail "metrics are open"
+
+echo "resource alerts"
+set_thresholds() { curl -s -b "$JAR" -o /dev/null -w '%{http_code}' --data-urlencode "webhook_url=" -d "cpu_pct=$1&mem_pct=$2&disk_pct=$3&down_checks=3" "$BASE/alerts/settings"; }
+set_thresholds 90 90 1 >/dev/null
+wait_event alert.firing disk_high 40 && pass "disk usage over a 1% threshold, sustained for 3 samples, fires disk_high" || fail "no disk alert"
+[ "$(events alert.firing disk_high)" = 1 ] && sleep 6 && [ "$(events alert.firing disk_high)" = 1 ] && pass "and it does not fire again while it stays over" || fail "disk alert repeated"
+out=$(page /system); echo "$out" | has 'disk_high' && pass "the system page lists it" || fail "system page does not show the disk alert"
+set_thresholds 90 90 90 >/dev/null
+wait_event alert.resolved disk_high 40 && pass "restoring the threshold resolves it" || fail "disk alert did not resolve"
+mem0=$(events alert.firing memory_high)
+set_thresholds 90 1 90 >/dev/null
+sleep 12
+if [ "$MODE" = system ]; then
+  [ "$(events alert.firing memory_high)" -gt "$mem0" ] && pass "memory over a 1% threshold fires memory_high (measurable on Linux)" || fail "no memory alert on Linux"
+else
+  [ "$(events alert.firing memory_high)" = "$mem0" ] && pass "memory cannot be measured on this platform, so it never raises a memory alert" || fail "memory alert fired from an unknown value"
+fi
+set_thresholds 90 90 90 >/dev/null
+sleep 8
+[ "$(api /api/v1/alerts | json "len(d['firing'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing: $(api /api/v1/alerts | head -c 300)"
+FIRING_BEFORE_RESTART=$(events alert.firing)
+
 # ---- the server-rendered UI and the live log stream ----
 echo "ui"
 page() { curl -s -b "$JAR" -w '\n%{http_code}' "$BASE$1"; }
-out=$(page /); [ "${out##*$'\n'}" = 200 ] && echo "$out" | grep -q 'node-app' && echo "$out" | grep -q 'static-app' \
-  && echo "$out" | grep -q "http://node.localhost:$PPORT" && echo "$out" | grep -q 'rel="icon"' \
+out=$(page /); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'node-app' && echo "$out" | has 'static-app' \
+  && echo "$out" | has "http://node.localhost:$PPORT" && echo "$out" | has 'rel="icon"' \
   && pass "dashboard lists the projects, links their domains, and declares a favicon" || fail "dashboard page wrong"
-out=$(page "/projects/$NID"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | grep -q 'Deploy main' && echo "$out" | grep -q 'GREETING=hello world' \
-  && echo "$out" | grep -q 'node.localhost' && echo "$out" | grep -q "Served at" && echo "$out" | grep -q "Roll back" \
+out=$(page "/projects/$NID"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'Deploy main' && echo "$out" | has 'GREETING=hello world' \
+  && echo "$out" | has 'node.localhost' && echo "$out" | has "Served at" && echo "$out" | has "Roll back" \
   && pass "project page shows deploys, variables, domains and a rollback button" || fail "project page wrong"
-out=$(page "/projects/$NID/deploys/$D3"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | grep -q 'EventSource' \
+out=$(page "/projects/$NID/deploys/$D3"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'EventSource' \
   && pass "deploy page renders" || fail "deploy page wrong"
 stream=$(curl -s -N --max-time 8 -b "$JAR" "$BASE/projects/$NID/deploys/$D3/stream" || true)
-echo "$stream" | grep -q 'event: done' && echo "$stream" | grep -q 'health check' && echo "$stream" | grep -q 'event: status' \
+echo "$stream" | has 'event: done' && echo "$stream" | has 'health check' && echo "$stream" | has 'event: status' \
   && pass "SSE streams the log, status, and a done event" || fail "SSE stream wrong: $stream"
 code=$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -d 'branch=main&env=NOT+VALID' "$BASE/projects/$NID/settings")
 [ "$code" = 400 ] && pass "invalid variables rejected" || fail "invalid variables gave $code"
@@ -488,16 +756,18 @@ echo "restart"
 if [ "$MODE" = system ]; then KEEP_PID=$(systemctl show "serveit-$D2.service" -p MainPID --value); fi
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""
 if [ "$MODE" = system ]; then
-  curl -sf "http://127.0.0.1:$P2/" | grep -q "node v2" && pass "apps keep serving while serveit is down" || fail "app died with serveit"
+  curl -sf "http://127.0.0.1:$P2/" | has "node v2" && pass "apps keep serving while serveit is down" || fail "app died with serveit"
 else
   port_open "$P2" && fail "app outlived serveit" || pass "apps stopped with serveit"
 fi
 start_server
 curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/login"
 for _ in $(seq 1 60); do [ "$(via_code node.localhost /)" = 200 ] && break; sleep 0.5; done
-via node.localhost / | grep -q "node v2" && pass "live release is routed again through the proxy" || fail "release not relaunched"
-via static.localhost / | grep -q "static v1" && pass "static site is routed again" || fail "static site not relaunched"
+via node.localhost / | has "node v2" && pass "live release is routed again through the proxy" || fail "release not relaunched"
+via static.localhost / | has "static v1" && pass "static site is routed again" || fail "static site not relaunched"
 [ "$(via_code empty.localhost /)" = 503 ] && pass "domains reloaded from the database" || fail "domains not reloaded"
+sleep 10
+[ "$(events alert.firing)" = "$FIRING_BEFORE_RESTART" ] && pass "restarting serveit raised no false 'down' alert while apps were being brought back" || fail "a false alert fired across the restart"
 if [ "$MODE" = system ]; then
   [ "$(systemctl show "serveit-$D2.service" -p MainPID --value)" = "$KEEP_PID" ] && [ "$(deploy_port "$D2")" = "$P2" ] \
     && pass "the running app was adopted: same pid ($KEEP_PID) and port ($P2), not restarted" || fail "app was restarted instead of adopted"

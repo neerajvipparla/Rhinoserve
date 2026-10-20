@@ -68,6 +68,8 @@ const HARDENING: &[&str] = &[
 pub struct SystemdRunner {
     root: PathBuf,
     exe: PathBuf,
+    /// Previous (time, cumulative `usage_usec`) per instance, to turn readings into rates.
+    last_cpu: std::sync::Mutex<std::collections::HashMap<i64, (std::time::Instant, u64)>>,
 }
 
 pub fn unit_name(instance: i64) -> String {
@@ -111,7 +113,7 @@ impl SystemdRunner {
         }
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711))
             .with_context(|| format!("setting permissions on {}", root.display()))?;
-        Ok(Self { root, exe: std::env::current_exe()? })
+        Ok(Self { root, exe: std::env::current_exe()?, last_cpu: Default::default() })
     }
 
     fn project_dir(&self, project: i64) -> PathBuf {
@@ -286,7 +288,27 @@ impl Runner for SystemdRunner {
         Ok(Started { pid })
     }
 
+    async fn stats(&self, instance: i64) -> Option<crate::InstanceStats> {
+        // The unit's cgroup covers every process it started, children included.
+        let unit = format!("{}.service", unit_name(instance));
+        let out = ctl("systemctl", &["show", "-p", "ControlGroup", "--value", &unit]).await.ok()?;
+        let cgroup = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if cgroup.is_empty() {
+            return None;
+        }
+        let dir = PathBuf::from("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+        let mem_bytes: u64 = std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse().ok()?;
+        let usec = crate::stats::parse_cpu_stat(&std::fs::read_to_string(dir.join("cpu.stat")).ok()?)?;
+        let now = std::time::Instant::now();
+        let previous = self.last_cpu.lock().unwrap().insert(instance, (now, usec));
+        let cpu_percent = previous.and_then(|(then, prev)| {
+            crate::stats::cpu_percent(prev as f64 / 1e6, usec as f64 / 1e6, now.duration_since(then).as_secs_f64())
+        });
+        Some(crate::InstanceStats { cpu_percent, mem_bytes })
+    }
+
     async fn stop(&self, instance: i64, _grace: Duration) {
+        self.last_cpu.lock().unwrap().remove(&instance);
         // `TimeoutStopSec` set at start bounds how long systemd waits before SIGKILL.
         let unit = format!("{}.service", unit_name(instance));
         let _ = ctl("systemctl", &["stop", &unit]).await;

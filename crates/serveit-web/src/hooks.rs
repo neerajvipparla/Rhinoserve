@@ -6,6 +6,7 @@
 //! gives up on a delivery after about ten seconds, and the reason we return is shown in its
 //! delivery log.
 
+use crate::routes::ClientIp;
 use crate::state::AppState;
 use crate::{deploy, previews};
 use axum::Json;
@@ -33,6 +34,7 @@ fn ignored(reason: &str) -> Response {
 
 pub async fn github(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(id): Path<i64>,
     headers: HeaderMap,
     body: Bytes,
@@ -66,7 +68,7 @@ pub async fn github(
     match headers.get("x-github-event").and_then(|v| v.to_str().ok()).unwrap_or("") {
         "ping" => reply(StatusCode::OK, json!({ "status": "pong" })),
         "push" => match serde_json::from_slice::<Value>(&body) {
-            Ok(payload) => push(&state, &project, &payload),
+            Ok(payload) => push(&state, &project, &payload, &ip),
             Err(_) => reply(StatusCode::BAD_REQUEST, json!({ "error": "body is not valid JSON" })),
         },
         other => ignored(&format!("event `{other}` is not used; send only push events")),
@@ -77,7 +79,7 @@ fn is_commit_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn push(state: &AppState, project: &Project, payload: &Value) -> Response {
+fn push(state: &AppState, project: &Project, payload: &Value, ip: &str) -> Response {
     let Some(branch) = payload["ref"].as_str().and_then(|r| r.strip_prefix("refs/heads/")) else {
         return ignored("not a branch push (a tag, perhaps)");
     };
@@ -89,11 +91,11 @@ fn push(state: &AppState, project: &Project, payload: &Value) -> Response {
         || (!after.is_empty() && after.bytes().all(|b| b == b'0'));
 
     let result = if deleted {
-        branch_deleted(state, project, branch)
+        branch_deleted(state, project, branch, ip)
     } else if !is_commit_id(after) {
         Ok(ignored("the push has no valid commit id"))
     } else {
-        branch_pushed(state, project, branch, after)
+        branch_pushed(state, project, branch, after, ip)
     };
     result.unwrap_or_else(|e| {
         tracing::error!("{}: webhook for {branch}: {e:#}", project.name);
@@ -101,9 +103,10 @@ fn push(state: &AppState, project: &Project, payload: &Value) -> Response {
     })
 }
 
-fn branch_deleted(state: &AppState, project: &Project, branch: &str) -> anyhow::Result<Response> {
+fn branch_deleted(state: &AppState, project: &Project, branch: &str, ip: &str) -> anyhow::Result<Response> {
     match state.db.preview_for_branch(project.id, branch)? {
         Some(preview) => {
+            state.audit("webhook", ip, "preview.delete", &preview.name, &format!("branch {branch} was deleted"));
             previews::spawn_delete(state, vec![preview.id]);
             Ok(reply(StatusCode::ACCEPTED, json!({ "status": "removing-preview", "project": preview.name })))
         }
@@ -111,7 +114,7 @@ fn branch_deleted(state: &AppState, project: &Project, branch: &str) -> anyhow::
     }
 }
 
-fn branch_pushed(state: &AppState, project: &Project, branch: &str, sha: &str) -> anyhow::Result<Response> {
+fn branch_pushed(state: &AppState, project: &Project, branch: &str, sha: &str, ip: &str) -> anyhow::Result<Response> {
     // Which project does this branch belong to: production, an existing preview, or a new one?
     let (target, evict) = if branch == project.branch {
         if !project.auto_deploy {
@@ -130,9 +133,10 @@ fn branch_pushed(state: &AppState, project: &Project, branch: &str, sha: &str) -
     };
 
     let outcome = state.db.create_auto_deploy(target.id, branch, sha, "webhook", true)?;
-    previews::spawn_delete(state, evict);
+    previews::spawn_evict(state, evict, project.max_previews);
     Ok(match outcome {
         AutoTrigger::Created(deploy_id) => {
+            state.audit("webhook", ip, "deploy.trigger", &target.name, &format!("deploy {deploy_id}, {branch} @ {}", &sha[..8]));
             deploy::spawn_deploy(state, target.id, deploy_id);
             reply(
                 StatusCode::ACCEPTED,

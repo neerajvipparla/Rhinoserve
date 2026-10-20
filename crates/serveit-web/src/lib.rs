@@ -1,7 +1,11 @@
 //! The dashboard, JSON API and deploy pipeline.
 
+pub mod alerts;
+pub mod charts;
 pub mod deploy;
 pub mod hooks;
+pub mod logs;
+pub mod monitor;
 pub mod poller;
 pub mod previews;
 pub mod routes;
@@ -54,9 +58,16 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
     if let Some(interval) = state.opts.poll_interval {
         tokio::spawn(poller::run(state.clone(), interval, stop_rx.clone()));
     }
+    tokio::spawn(monitor::run(state.clone(), stop_rx.clone()));
+    if let Some(interval) = state.opts.check_interval {
+        tokio::spawn(monitor::run_checks(state.clone(), interval, stop_rx.clone()));
+    }
 
     let dashboard_server = with_deadline(
-        axum::serve(dashboard, routes::router(state.clone()))
+        axum::serve(
+            dashboard,
+            routes::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
+        )
             .with_graceful_shutdown(stopped(stop_rx.clone()))
             .into_future(),
         stop_rx.clone(),

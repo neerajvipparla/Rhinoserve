@@ -61,6 +61,70 @@ ALTER TABLE projects ADD COLUMN max_previews INTEGER NOT NULL DEFAULT 3;
 ALTER TABLE projects ADD COLUMN preview_env TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN preview_inherit_env INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX projects_parent ON projects(parent_id);
+"#,
+r#"
+CREATE TABLE audit (
+    id     INTEGER PRIMARY KEY,
+    ts     INTEGER NOT NULL,
+    actor  TEXT NOT NULL,
+    ip     TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX audit_ts ON audit(ts);
+"#,
+r#"
+CREATE TABLE checks (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    ts         INTEGER NOT NULL,
+    ok         INTEGER NOT NULL,
+    status     INTEGER,
+    latency_ms INTEGER
+);
+CREATE INDEX checks_project_ts ON checks(project_id, ts);
+CREATE TABLE alerts (
+    id                  INTEGER PRIMARY KEY,
+    kind                TEXT NOT NULL,
+    scope               TEXT NOT NULL,
+    project_id          INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+    message             TEXT NOT NULL,
+    state               TEXT NOT NULL,
+    started_at          INTEGER NOT NULL,
+    resolved_at         INTEGER,
+    last_delivery_error TEXT
+);
+-- At most one open alert per (kind, scope): restarts and races cannot fire it twice.
+CREATE UNIQUE INDEX alerts_one_firing ON alerts(kind, scope) WHERE state = 'firing';
+CREATE INDEX alerts_started ON alerts(started_at);
+CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#,
+r#"
+-- scope is `host` or `p:<project id>`. Projects fill cpu and mem_bytes; the host fills
+-- load_pct, mem_pct and disk_pct. Keyed by project (not deploy) so charts survive redeploys.
+CREATE TABLE metrics_1m (
+    scope     TEXT NOT NULL,
+    ts        INTEGER NOT NULL,
+    cpu       REAL,
+    mem_bytes INTEGER,
+    load_pct  REAL,
+    mem_pct   REAL,
+    disk_pct  REAL,
+    PRIMARY KEY (scope, ts)
+);
+CREATE TABLE metrics_15m (
+    scope     TEXT NOT NULL,
+    ts        INTEGER NOT NULL,
+    cpu       REAL,
+    mem_bytes INTEGER,
+    load_pct  REAL,
+    mem_pct   REAL,
+    disk_pct  REAL,
+    PRIMARY KEY (scope, ts)
+);
 "#];
 
 /// A single SQLite connection behind a mutex. Queries are tiny local lookups, so holding the

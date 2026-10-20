@@ -24,6 +24,8 @@ enum Instance {
 #[derive(Default)]
 pub struct DevRunner {
     instances: Mutex<HashMap<i64, Instance>>,
+    /// Previous (time, cumulative CPU seconds) per instance, to turn readings into rates.
+    last_cpu: Mutex<HashMap<i64, (Instant, f64)>>,
 }
 
 impl DevRunner {
@@ -32,6 +34,7 @@ impl DevRunner {
     }
 
     fn take(&self, instance: i64) -> Option<Instance> {
+        self.last_cpu.lock().unwrap().remove(&instance);
         self.instances.lock().unwrap().remove(&instance)
     }
 }
@@ -122,6 +125,26 @@ impl Runner for DevRunner {
         }
     }
 
+    async fn stats(&self, instance: i64) -> Option<crate::InstanceStats> {
+        let pgid = match self.instances.lock().unwrap().get(&instance)? {
+            Instance::Process { pgid, .. } => *pgid,
+            // Static sites run inside serveit itself; there is nothing separate to measure.
+            Instance::Static(_) => return None,
+        };
+        let out = Command::new("ps")
+            .args(["-axo", "pgid=,rss=,time="])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .ok()?;
+        let (cpu_secs, mem_bytes) = crate::stats::sum_group(&String::from_utf8_lossy(&out.stdout), pgid)?;
+        let now = Instant::now();
+        let previous = self.last_cpu.lock().unwrap().insert(instance, (now, cpu_secs));
+        let cpu_percent = previous
+            .and_then(|(then, prev_cpu)| crate::stats::cpu_percent(prev_cpu, cpu_secs, now.duration_since(then).as_secs_f64()));
+        Some(crate::InstanceStats { cpu_percent, mem_bytes })
+    }
+
     async fn is_running(&self, instance: i64) -> bool {
         let mut map = self.instances.lock().unwrap();
         match map.get_mut(&instance) {
@@ -185,6 +208,29 @@ mod tests {
         assert!(kill_group(pgid, 0), "group is alive");
         runner.stop(2, Duration::from_secs(2)).await;
         assert!(!kill_group(pgid, 0), "whole group is gone");
+    }
+
+    #[tokio::test]
+    async fn stats_report_memory_first_and_cpu_from_the_second_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = DevRunner::new();
+        // A shell spinning for a while, plus a child: both belong to the instance's group.
+        let s = spec(dir.path(), 4, RunKind::Command { cmd: "while :; do :; done".into() });
+        runner.start(s).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let first = runner.stats(4).await.expect("a running process group can be measured");
+        assert!(first.mem_bytes > 0);
+        assert_eq!(first.cpu_percent, None, "no previous sample: no CPU figure, not a fake 0");
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let second = runner.stats(4).await.unwrap();
+        let cpu = second.cpu_percent.expect("the second sample has a rate");
+        assert!(cpu > 30.0, "a busy loop should use a good share of a core, got {cpu}");
+
+        runner.stop(4, Duration::from_secs(2)).await;
+        assert!(runner.stats(4).await.is_none(), "a stopped instance has no stats");
+        assert!(runner.stats(999).await.is_none(), "neither does an unknown one");
     }
 
     #[tokio::test]

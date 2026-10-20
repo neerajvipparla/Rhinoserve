@@ -230,7 +230,7 @@ crates/serveit-web         # axum API, SSE, templates, assets
 crates/serveit             # binary: server + CLI (clap)
 ```
 
-## As built: milestones 1 to 4
+## As built: milestones 1 to 5
 
 Where the code differs from, or narrows, the design above:
 
@@ -264,7 +264,8 @@ Where the code differs from, or narrows, the design above:
   non-GET. Five failed logins per username lock it for five minutes (in memory).
   TOTP and API tokens are not built; the JSON API uses the session cookie.
 - **Not built yet:** TLS, `serveit install` (unit file, firewall, directories), private-repo
-  credentials (deploy keys, tokens), pull-request previews, TOTP, API tokens, webhooks and auto-deploy,
+  credentials (deploy keys, tokens), pull-request previews, email alerts (needs TLS, so it
+  arrives with ACME), per-app memory and CPU limits, TOTP, API tokens, webhooks and auto-deploy,
   encrypted variables (project variables are plaintext `KEY=VALUE` text until milestone 6),
   stop/start buttons, `max_body` / `max_connections` limits.
 - **Known limits:** each release builds from scratch (no build cache), `git submodules` are not
@@ -355,23 +356,70 @@ Where the code differs from, or narrows, the design above:
   - Limit (default 3, max 20): creating one over the limit evicts the least recently active
     preview. Deleting a project first deletes its previews through the normal path, so their
     processes, units, users and files go too (the database cascade alone would orphan them).
+- **Observability (milestone 5).** The crate layout differs from the design: housekeeping,
+  checks, sampling and alert evaluation live in `serveit-web` (`monitor.rs`, `alerts.rs`,
+  `logs.rs`, `charts.rs`) rather than a separate `monitor` crate.
+  - **Audit log:** who did what, from where (`/audit`, `/api/v1/audit`). Recorded: logins (and
+    failures, lockouts), logout, project create/delete, deploys with their trigger, rollbacks,
+    settings changes (variable *names* added/removed/changed, never values), domains,
+    auto-deploy, preview settings, webhook-secret regeneration, alert settings, automatic
+    actions attributed to `webhook`, `poller` or `system` (including preview eviction). Never
+    recorded: variable values, secrets, passwords, webhook URLs; repository URLs have their
+    credentials stripped. The client address is the TCP peer; `X-Forwarded-For` is believed only
+    when the peer is loopback (our own proxy). Entries anyone can cause without logging in
+    (failed logins) are capped at 30 a minute. Kept a year, at most 100,000 rows.
+  - **App logs:** apps' stdout/stderr go to `app-<deploy>.log` (both runners open it with
+    `O_APPEND`). `/projects/{id}/logs` follows it live over SSE, starting from the last 16 KiB on a
+    line boundary. Rotation (`--log-max-mb`, default 10) is copy-truncate: the last quarter is kept in
+    `app-<id>.log.1` and the file truncated in place, which is safe only because writers append;
+    a viewer whose file shrank is told ("log rotated") and re-reads from the top. Logs of pruned
+    releases are deleted with them (this path is untested).
+  - **Uptime checks:** every `--check-interval` (default 60s; 0 = off) each project with a live
+    upstream is probed the way the proxy reaches it (the proxy's upstream, not the stored port),
+    with the deploy's health rule and a 2s timeout, concurrently (16 at a time). A project with
+    no upstream (mid-swap, or still being relaunched after a restart) is skipped, not counted as
+    down. Checks are kept 30 days; the project page shows 24-hour uptime and a strip of recent checks.
+  - **Alerts:** one open alert per (kind, scope), enforced by a partial unique index, so restarts
+    and races cannot double-fire. `down`: 3 consecutive failed checks (configurable), resolved by one
+    success; previews are checked but never page. Host `cpu_high` (load average as a percent of
+    CPUs), `memory_high` (Linux only) and `disk_high`: fire after 3 samples in a row over the
+    threshold, resolve 5 points below it, and an unmeasurable value never fires or resolves.
+    Deploy failures are always announced; successes only if enabled.
+  - **Delivery:** one HMAC-SHA256-signed JSON POST (`X-Serveit-Signature-256`, `X-Serveit-Event`) to a
+    webhook URL; the body carries both `text` (Slack) and `content` (Discord). Sent by spawning
+    `curl` (needs it installed). The URL is a secret and build scripts can read other processes'
+    command lines, so it is never in argv: curl reads it and the signature header from a
+    0600 config file that is deleted afterwards, the body arrives on stdin, redirects are off,
+    protocols are limited to http(s), and each delivery has a timeout and runs in its own task. The
+    last delivery error is shown on the alert, with the URL redacted. Email is not built.
+  - **Metrics:** every `--monitor-interval` (default 60s) each live app and the host are
+    sampled. Under systemd an app's memory and CPU come from its cgroup (`memory.current`, and
+    `cpu.stat` deltas); in dev mode from `ps` over the process group. CPU is always a delta of
+    cumulative CPU time over wall time, so an instance's first sample has memory but no CPU
+    (never a fake 0). Raw samples are kept 24h, then folded into 15-minute averages (idempotent,
+    aligned to bucket boundaries, one transaction), kept 30 days. Keyed by project, so charts
+    continue across redeploys. Charts are server-rendered SVG (`/projects/{id}`, `/system`); gaps
+    in the data break the line. JSON: `/api/v1/projects/{id}/metrics`, `/api/v1/system/metrics`.
+  - **Dev-mode caveat:** on Linux, `ps` reports CPU time to whole seconds, so dev-mode CPU there is
+    coarse; systemd mode is exact.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
-- **Verification:** `cargo test --workspace` (61 unit tests); `scripts/smoke.sh` (113 end-to-end
+- **Verification:** `cargo test --workspace` (94 unit tests); `scripts/smoke.sh` (184 end-to-end
   checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
-  script (141 checks) against the real systemd runner inside a throwaway privileged Debian
-  container (needs Docker on the machine running the test; serveit itself never uses it). The
-  script covers login, static and Node deploys, a redeploy under a continuous request loop (0
-  failures) with a 4s request in flight across the swap, a failed deploy keeping the old release,
-  rollback and roll-forward, upgrade tunnelling, 429/404/503/400, untrusted-repo symlinks, signed
-  webhooks (wrong secret, missing header, tampered body, wrong content type, replay), polling, a
-  failing commit not redeploying across several poll intervals, previews (isolation of production
-  variables, the opt-in, the limit and eviction, branch deletion, deleting a parent), restart
-  relaunch or adoption, and delete. Under systemd it also checks users, sandbox denials, secrets
-  and crash recovery. As a negative control, setting the drain timeout to 0 makes the in-flight
-  check fail with a 502. The UI was checked in a headless browser (login, dashboard, project, log
-  and failed-deploy pages render; console clean); dark mode and phone width were captured but not
-  yet reviewed.
+  script against the real systemd runner inside a throwaway privileged Debian container (needs
+  Docker on the machine running the test; serveit itself never uses it). That run last passed with
+  141 checks at milestone 4; the milestone 5 additions (cgroup stats, the Linux-only memory alert)
+  had not yet run under real systemd when this was written. The script covers login, static and Node
+  deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
+  the swap, a failed deploy keeping the old release, rollback, upgrade tunnelling, 429/404/503/400,
+  untrusted-repo symlinks, signed webhooks (wrong secret, missing header, tampered body, wrong
+  content type, replay), polling, a failing commit not redeploying, previews (production variable
+  isolation, limit and eviction, cleanup), the audit log (no secret ever recorded), live log tailing
+  and rotation, signed alert delivery with the webhook URL absent from the process list, an outage
+  (freeze/thaw: exactly one firing and one resolved alert), metrics (a CPU burn is visible, the
+  first CPU sample is empty not zero), resource alerts, restart relaunch or adoption (with no false
+  alert), and delete. As a negative control, a drain timeout of 0 makes the in-flight check fail
+  with a 502. The UI was checked in a headless browser earlier (console clean).
 
 ## Milestones
 
@@ -380,6 +428,6 @@ Where the code differs from, or narrows, the design above:
 3. **Serve (done):** proxy with host routing, health-gated swap, drain, rollback, domains, rate
    limiting, and the systemd runner.
 4. **Triggers (done):** GitHub webhook + polling, branch auto-deploy, previews.
-5. **Observability:** log streaming, metrics, uptime, alerts, audit log.
+5. **Observability (done):** log streaming, metrics, uptime, alerts, audit log.
 6. **TLS + hardening:** ACME, encrypted variables, rate limits, `serveit install` (unit + user + dirs).
 7. **Later:** workers/cron, Python stack, multi-server agent mode, services.

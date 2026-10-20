@@ -1,0 +1,369 @@
+//! Background housekeeping and observation: log rotation and pruning now, metrics sampling,
+//! uptime checks and alerts in the sections below as they are added.
+
+use crate::alerts::{self, AlertSettings, Event};
+use crate::logs;
+use crate::state::AppState;
+use serveit_core::models::{Alert, MetricPoint, Plan, Project};
+use serveit_core::util::now;
+use serveit_run::health;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+
+const CHECK_CONCURRENCY: usize = 16;
+const CHECKS_KEEP_SECS: i64 = 30 * 24 * 3600;
+const ALERTS_KEEP_SECS: i64 = 90 * 24 * 3600;
+
+const RAW_METRICS_KEEP_SECS: i64 = 24 * 3600;
+const METRICS_KEEP_SECS: i64 = 30 * 24 * 3600;
+/// Host samples over the threshold, in a row, before a resource alert fires.
+const SUSTAINED: usize = 3;
+/// A resource alert resolves only once the value is this far below its threshold, so a value
+/// hovering at the line does not flap.
+const HYSTERESIS: f64 = 5.0;
+
+const AUDIT_KEEP_SECS: i64 = 365 * 24 * 3600;
+const AUDIT_KEEP_ROWS: i64 = 100_000;
+const AUDIT_PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// One tick every `monitor_interval`: everything that must run on a timer but need not be
+/// prompt. Each tick runs to completion before the next sleep starts.
+pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
+    let interval = state.opts.monitor_interval;
+    tracing::info!("housekeeping every {}s", interval.as_secs_f64());
+    let mut last_audit_prune: Option<Instant> = None;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = stop.wait_for(|s| *s) => return,
+        }
+        housekeeping(&state, &mut last_audit_prune).await;
+        sample_metrics(&state).await;
+    }
+}
+
+/// Record what each live app and the host are using right now.
+async fn sample_metrics(state: &AppState) {
+    let ts = now();
+    match state.db.list_projects() {
+        Ok(projects) => {
+            for project in projects {
+                let Some(deploy) = project.current_deploy_id else { continue };
+                // Same rule as the uptime checks: only what the proxy is serving.
+                if state.proxy.upstream_of(project.id).is_none() {
+                    continue;
+                }
+                if let Some(stats) = state.runner.stats(deploy).await {
+                    let point = MetricPoint {
+                        ts,
+                        cpu: stats.cpu_percent,
+                        mem_bytes: i64::try_from(stats.mem_bytes).ok(),
+                        ..Default::default()
+                    };
+                    if let Err(e) = state.db.record_metric(&format!("p:{}", project.id), &point) {
+                        tracing::error!("recording metrics for {}: {e:#}", project.name);
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::error!("listing projects for metrics: {e:#}"),
+    }
+
+    let root = state.paths.root().to_path_buf();
+    let host = tokio::task::spawn_blocking(move || serveit_run::stats::host_sample(&root)).await.ok().flatten();
+    if let Some(h) = host {
+        let point = MetricPoint {
+            ts,
+            load_pct: Some(h.load_pct),
+            mem_pct: h.mem_used_pct,
+            disk_pct: Some(h.disk_used_pct),
+            ..Default::default()
+        };
+        match state.db.record_metric("host", &point) {
+            Ok(()) => {
+                if let Err(e) = evaluate_host(state) {
+                    tracing::error!("evaluating host alerts: {e:#}");
+                }
+            }
+            Err(e) => tracing::error!("recording host metrics: {e:#}"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Fire,
+    Resolve,
+    Hold,
+}
+
+/// `values` are the newest `needed` samples of one measure, newest first. Fires after `needed`
+/// in a row over `threshold`; resolves once the latest is `HYSTERESIS` below it; otherwise
+/// holds. A value that could not be measured (`None`) never fires and never resolves.
+pub fn decide(values: &[Option<f64>], threshold: f64, needed: usize) -> Decision {
+    let Some(Some(latest)) = values.first().copied() else {
+        return Decision::Hold;
+    };
+    let sustained = values.len() >= needed && values.iter().take(needed).all(|v| v.is_some_and(|v| v > threshold));
+    if sustained {
+        Decision::Fire
+    } else if latest < threshold - HYSTERESIS {
+        Decision::Resolve
+    } else {
+        Decision::Hold
+    }
+}
+
+fn evaluate_host(state: &AppState) -> anyhow::Result<()> {
+    let settings = AlertSettings::load(&state.db)?;
+    let recent = state.db.recent_metrics("host", SUSTAINED as i64)?;
+    type Pick = fn(&MetricPoint) -> Option<f64>;
+    let rules: [(&str, &str, f64, Pick); 3] = [
+        ("cpu_high", "CPU load", settings.cpu_pct, |p| p.load_pct),
+        ("memory_high", "Memory use", settings.mem_pct, |p| p.mem_pct),
+        ("disk_high", "Disk use", settings.disk_pct, |p| p.disk_pct),
+    ];
+    for (kind, label, threshold, pick) in rules {
+        let values: Vec<Option<f64>> = recent.iter().map(pick).collect();
+        match decide(&values, threshold, SUSTAINED) {
+            Decision::Fire => {
+                let now_value = values.first().copied().flatten().unwrap_or_default();
+                let message = format!("{label} is at {now_value:.0}% (alert threshold {threshold:.0}%)");
+                if let Some(alert) = state.db.open_alert(kind, "host", None, &message)? {
+                    tracing::warn!("{message}");
+                    state.audit("system", "", "alert.firing", "server", kind);
+                    alerts::notify(state, Event::Firing(&alert));
+                }
+            }
+            Decision::Resolve => {
+                if let Some(alert) = state.db.resolve_alert(kind, "host")? {
+                    let message = format!("{label} is back to normal");
+                    tracing::info!("{message}");
+                    state.audit("system", "", "alert.resolved", "server", kind);
+                    alerts::notify(state, Event::Resolved(&Alert { message, ..alert }));
+                }
+            }
+            Decision::Hold => {}
+        }
+    }
+    Ok(())
+}
+
+/// Every `interval`, probe each live app the way the proxy would reach it.
+pub async fn run_checks(state: AppState, interval: Duration, mut stop: watch::Receiver<bool>) {
+    tracing::info!("uptime checks every {}s", interval.as_secs_f64());
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = stop.wait_for(|s| *s) => return,
+        }
+        check_all(&state).await;
+    }
+}
+
+/// The health path the app declared, if any (same rule as the deploy's health gate).
+fn custom_health_path(state: &AppState, project: &Project) -> Option<String> {
+    let deploy = state.db.get_deploy(project.current_deploy_id?).ok()??;
+    serde_json::from_str::<Plan>(deploy.plan.as_deref()?).ok()?.health
+}
+
+async fn check_all(state: &AppState) {
+    let projects = match state.db.list_projects() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("listing projects for uptime checks: {e:#}");
+            return;
+        }
+    };
+    let permits = Arc::new(Semaphore::new(CHECK_CONCURRENCY));
+    let mut checks = JoinSet::new();
+    for project in projects {
+        // Check what the proxy is actually serving. No upstream (mid-swap, or still being
+        // relaunched after a restart) means there is nothing to check yet, not that it is down.
+        let Some(upstream) = state.proxy.upstream_of(project.id) else { continue };
+        let custom = custom_health_path(state, &project);
+        let permits = permits.clone();
+        checks.spawn(async move {
+            let _permit = permits.acquire_owned().await.ok();
+            let started = Instant::now();
+            let code = health::probe(upstream.port, custom.as_deref().unwrap_or("/")).await;
+            (project, custom.is_some(), code, started.elapsed())
+        });
+    }
+    while let Some(joined) = checks.join_next().await {
+        let Ok((project, custom, code, took)) = joined else { continue };
+        let ok = code.is_some_and(|c| health::is_healthy(c, custom));
+        let latency = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
+        if let Err(e) = state.db.record_check(project.id, ok, code, Some(latency)) {
+            tracing::error!("recording a check for {}: {e:#}", project.name);
+            continue;
+        }
+        if let Err(e) = evaluate_down(state, &project) {
+            tracing::error!("evaluating uptime of {}: {e:#}", project.name);
+        }
+    }
+}
+
+/// Down after N consecutive failed checks, back up after one success. Previews are checked and
+/// charted but never page anyone.
+fn evaluate_down(state: &AppState, project: &Project) -> anyhow::Result<()> {
+    if project.parent_id.is_some() {
+        return Ok(());
+    }
+    let needed = i64::from(AlertSettings::load(&state.db)?.down_checks.max(1));
+    let recent = state.db.recent_checks(project.id, needed)?;
+    let scope = format!("p:{}", project.id);
+    if recent.len() as i64 == needed && recent.iter().all(|c| !c.ok) {
+        let message = format!("{} is not responding ({needed} failed checks in a row)", project.name);
+        if let Some(alert) = state.db.open_alert("down", &scope, Some(project.id), &message)? {
+            tracing::warn!("{message}");
+            state.audit("system", "", "alert.firing", &project.name, "down");
+            alerts::notify(state, Event::Firing(&alert));
+        }
+    } else if recent.first().is_some_and(|c| c.ok) {
+        if let Some(alert) = state.db.resolve_alert("down", &scope)? {
+            let message = format!("{} is responding again", project.name);
+            tracing::info!("{message}");
+            state.audit("system", "", "alert.resolved", &project.name, "down");
+            alerts::notify(state, Event::Resolved(&Alert { message, ..alert }));
+        }
+    }
+    Ok(())
+}
+
+async fn housekeeping(state: &AppState, last_audit_prune: &mut Option<Instant>) {
+    let (root, max) = (state.paths.root().to_path_buf(), state.opts.log_max_bytes);
+    match tokio::task::spawn_blocking(move || logs::rotate_all(&root, max)).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("rotated {n} app log(s) over {} bytes", max),
+        Err(e) => tracing::error!("log rotation task: {e}"),
+    }
+
+    if last_audit_prune.is_none_or(|t| t.elapsed() > AUDIT_PRUNE_EVERY) {
+        *last_audit_prune = Some(Instant::now());
+        match state.db.prune_audit(now() - AUDIT_KEEP_SECS, AUDIT_KEEP_ROWS) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("pruned {n} old audit entries"),
+            Err(e) => tracing::error!("pruning audit log: {e:#}"),
+        }
+        if let Err(e) = state.db.prune_checks(now() - CHECKS_KEEP_SECS) {
+            tracing::error!("pruning uptime checks: {e:#}");
+        }
+        if let Err(e) = state.db.prune_alerts(now() - ALERTS_KEEP_SECS) {
+            tracing::error!("pruning resolved alerts: {e:#}");
+        }
+        match state.db.rollup_metrics(now(), RAW_METRICS_KEEP_SECS) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("rolled {n} raw metric samples up into 15-minute averages"),
+            Err(e) => tracing::error!("rolling up metrics: {e:#}"),
+        }
+        if let Err(e) = state.db.prune_metrics(now() - METRICS_KEEP_SECS) {
+            tracing::error!("pruning old metrics: {e:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::test_state;
+
+    fn checks(state: &AppState, project: i64, results: &[bool]) {
+        for ok in results {
+            state.db.record_check(project, *ok, ok.then_some(200), Some(5)).unwrap();
+            evaluate_down(state, &state.db.get_project(project).unwrap().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn down_after_n_failures_up_after_one_success_and_never_twice() {
+        let state = test_state();
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        let firing = || state.db.firing_alerts().unwrap().len();
+
+        checks(&state, p, &[true, false, false]);
+        assert_eq!(firing(), 0, "two failures are not yet an outage (needs 3)");
+        checks(&state, p, &[false]);
+        assert_eq!(firing(), 1, "the third consecutive failure fires");
+        checks(&state, p, &[false, false, false, false]);
+        assert_eq!(firing(), 1, "continued failures do not fire it again");
+        assert_eq!(state.db.recent_alerts(10).unwrap().len(), 1);
+
+        checks(&state, p, &[true]);
+        assert_eq!(firing(), 0, "one success resolves it");
+        let history = state.db.recent_alerts(10).unwrap();
+        assert_eq!((history.len(), history[0].state.as_str()), (1, "resolved"));
+
+        checks(&state, p, &[false, true, false, false]);
+        assert_eq!(firing(), 0, "a success in between resets the streak");
+        checks(&state, p, &[false]);
+        assert_eq!(firing(), 1, "a second, separate outage is a new alert");
+        assert_eq!(state.db.recent_alerts(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn resource_alerts_need_sustained_samples_and_never_act_on_unknowns() {
+        let s = |v: f64| Some(v);
+        // Newest first. Threshold 90, 3 samples in a row.
+        assert_eq!(decide(&[s(95.0), s(96.0), s(97.0)], 90.0, 3), Decision::Fire);
+        assert_eq!(decide(&[s(95.0), s(96.0)], 90.0, 3), Decision::Hold, "too few samples yet");
+        assert_eq!(decide(&[s(95.0), s(80.0), s(97.0)], 90.0, 3), Decision::Hold, "one dip breaks the streak");
+        assert_eq!(decide(&[s(90.0), s(96.0), s(97.0)], 90.0, 3), Decision::Hold, "exactly at the line is not over it");
+        // Unknown values (host memory on macOS) never fire and never resolve.
+        assert_eq!(decide(&[None, None, None], 90.0, 3), Decision::Hold);
+        assert_eq!(decide(&[None, s(99.0), s(99.0)], 90.0, 3), Decision::Hold, "an unknown latest value holds");
+        assert_eq!(decide(&[s(99.0), None, s(99.0)], 90.0, 3), Decision::Hold, "a hole in the streak holds");
+        assert_eq!(decide(&[], 90.0, 3), Decision::Hold);
+        // Hysteresis: resolve only once clearly below, so hovering at the line does not flap.
+        assert_eq!(decide(&[s(88.0), s(95.0), s(95.0)], 90.0, 3), Decision::Hold, "just under: still held");
+        assert_eq!(decide(&[s(84.9), s(95.0), s(95.0)], 90.0, 3), Decision::Resolve);
+        assert_eq!(decide(&[s(10.0)], 90.0, 3), Decision::Resolve, "resolving needs one sample, not three");
+    }
+
+    #[test]
+    fn a_disk_alert_fires_once_and_resolves_through_the_database() {
+        let state = test_state();
+        state.db.set_setting(alerts::K_DISK, "50").unwrap();
+        let put = |ts: i64, disk: f64| {
+            state.db.record_metric("host", &MetricPoint { ts, disk_pct: Some(disk), ..Default::default() }).unwrap();
+            evaluate_host(&state).unwrap();
+        };
+        put(1, 60.0);
+        put(2, 61.0);
+        assert!(state.db.firing_alerts().unwrap().is_empty(), "two samples are not enough");
+        put(3, 62.0);
+        let firing = state.db.firing_alerts().unwrap();
+        assert_eq!((firing.len(), firing[0].kind.as_str(), firing[0].scope.as_str()), (1, "disk_high", "host"));
+        put(4, 63.0);
+        put(5, 64.0);
+        assert_eq!(state.db.recent_alerts(10).unwrap().len(), 1, "still one alert while it stays high");
+        put(6, 48.0);
+        assert_eq!(state.db.firing_alerts().unwrap().len(), 1, "48% is under 50% but not 5 points under: held");
+        put(7, 40.0);
+        assert!(state.db.firing_alerts().unwrap().is_empty(), "clearly below: resolved");
+        assert_eq!(state.db.recent_alerts(10).unwrap()[0].state, "resolved");
+        // No memory figure on this "machine": nothing about memory ever fires.
+        assert!(state.db.recent_alerts(10).unwrap().iter().all(|a| a.kind == "disk_high"));
+    }
+
+    #[test]
+    fn previews_are_checked_but_never_alert() {
+        let state = test_state();
+        let parent = state.db.create_project("shop", "/r", "main").unwrap();
+        let preview = state.db.create_preview(parent, "shop-x", "/r", "x").unwrap();
+        checks(&state, preview, &[false, false, false, false]);
+        assert!(state.db.firing_alerts().unwrap().is_empty());
+        assert_eq!(state.db.recent_checks(preview, 10).unwrap().len(), 4, "but its checks are recorded");
+    }
+
+    #[test]
+    fn the_threshold_is_configurable() {
+        let state = test_state();
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        state.db.set_setting(alerts::K_DOWN_CHECKS, "1").unwrap();
+        checks(&state, p, &[false]);
+        assert_eq!(state.db.firing_alerts().unwrap().len(), 1, "with a threshold of 1 a single failure fires");
+    }
+}

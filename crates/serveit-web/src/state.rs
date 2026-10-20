@@ -18,6 +18,12 @@ pub struct Opts {
     pub dashboard_host: Option<String>,
     /// How often to check auto-deploy projects' remotes for new commits. `None` disables polling.
     pub poll_interval: Option<std::time::Duration>,
+    /// Seconds between housekeeping passes (log rotation, pruning) and, later, metrics samples.
+    pub monitor_interval: std::time::Duration,
+    /// An app log is rotated once it grows past this many bytes.
+    pub log_max_bytes: u64,
+    /// How often to check that each live app answers. `None` turns uptime checks off.
+    pub check_interval: Option<std::time::Duration>,
 }
 
 pub struct Inner {
@@ -30,6 +36,8 @@ pub struct Inner {
     project_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes preview creation so two webhooks for one new branch make one preview.
     pub(crate) preview_lock: Mutex<()>,
+    /// (window start, events) for audit entries anyone can cause without logging in.
+    unauth_audit: Mutex<(Instant, u32)>,
     /// username -> (failed attempts, window start)
     pub(crate) login_failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
@@ -47,8 +55,32 @@ impl AppState {
             opts,
             project_locks: Mutex::default(),
             preview_lock: Mutex::default(),
+            unauth_audit: Mutex::new((Instant::now(), 0)),
             login_failures: Mutex::default(),
         }))
+    }
+
+    /// Record who did what. Never pass variable values, secrets or webhook URLs as `detail`.
+    pub fn audit(&self, actor: &str, ip: &str, action: &str, target: &str, detail: &str) {
+        if let Err(e) = self.db.audit(actor, ip, action, target, detail) {
+            tracing::error!("writing audit entry `{action}`: {e:#}");
+        }
+    }
+
+    /// For events a stranger can trigger (failed logins): at most 30 a minute are recorded, so
+    /// they cannot be used to fill the table.
+    pub fn audit_unauth(&self, actor: &str, ip: &str, action: &str, target: &str, detail: &str) {
+        {
+            let mut window = self.unauth_audit.lock().unwrap_or_else(|e| e.into_inner());
+            if window.0.elapsed() > std::time::Duration::from_secs(60) {
+                *window = (Instant::now(), 0);
+            }
+            if window.1 >= 30 {
+                return;
+            }
+            window.1 += 1;
+        }
+        self.audit(actor, ip, action, target, detail);
     }
 
     pub fn project_lock(&self, project: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -59,6 +91,26 @@ impl AppState {
             .or_default()
             .clone()
     }
+}
+
+/// A state backed by an in-memory database, for unit tests.
+#[cfg(test)]
+pub fn test_state() -> AppState {
+    AppState::new(
+        Db::open_in_memory().unwrap(),
+        Paths::new("/nonexistent"),
+        Arc::new(serveit_run::DevRunner::new()),
+        Proxy::new("http"),
+        Opts {
+            secure_cookies: false,
+            proxy_bind: None,
+            dashboard_host: None,
+            poll_interval: None,
+            monitor_interval: std::time::Duration::from_secs(60),
+            log_max_bytes: 10 * 1024 * 1024,
+            check_interval: None,
+        },
+    )
 }
 
 impl Deref for AppState {

@@ -78,6 +78,19 @@ pub fn read_regular(path: &std::path::Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
+/// Strip `user:password@` from a URL so credentials never reach a log line.
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+    match authority.rsplit_once('@') {
+        Some((_, host)) if path.is_empty() => format!("{scheme}://***@{host}"),
+        Some((_, host)) => format!("{scheme}://***@{host}/{path}"),
+        None => url.to_string(),
+    }
+}
+
 /// Lowercase a hostname and validate it as DNS labels (no wildcards, ports or trailing dot).
 pub fn normalize_domain(input: &str) -> Result<String, String> {
     let d = input.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -139,6 +152,16 @@ mod tests {
         assert!(err.contains("regular file"), "{err}");
         assert!(read_regular(dir.path()).is_err());
         assert_eq!(read_regular(&dir.path().join("missing")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn redacts_url_credentials() {
+        assert_eq!(redact_url("https://bob:s3cret@github.com/a/b.git"), "https://***@github.com/a/b.git");
+        assert_eq!(redact_url("https://token@github.com"), "https://***@github.com");
+        assert_eq!(redact_url("https://github.com/a/b.git"), "https://github.com/a/b.git");
+        assert_eq!(redact_url("git@github.com:a/b.git"), "git@github.com:a/b.git");
+        assert_eq!(redact_url("/srv/repo"), "/srv/repo");
+        assert!(!redact_url("ssh://u:p@h/x").contains(":p@"));
     }
 
     #[test]

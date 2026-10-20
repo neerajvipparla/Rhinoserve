@@ -119,6 +119,15 @@ pub fn create(state: &AppState, parent: &Project, branch: &str) -> Result<(Proje
     Ok((project, evict))
 }
 
+/// Remove previews that fell over the limit, recording each as a `system` action.
+pub fn spawn_evict(state: &AppState, ids: Vec<i64>, limit: u32) {
+    for id in &ids {
+        let name = state.db.get_project(*id).ok().flatten().map_or_else(|| format!("#{id}"), |p| p.name);
+        state.audit("system", "", "preview.evict", &name, &format!("over the limit of {limit} previews"));
+    }
+    spawn_delete(state, ids);
+}
+
 /// Delete previews in the background; each waits for any in-flight deploy of its own.
 pub fn spawn_delete(state: &AppState, ids: Vec<i64>) {
     for id in ids {

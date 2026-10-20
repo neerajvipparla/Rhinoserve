@@ -64,6 +64,15 @@ enum Command {
         /// A fallback for repositories that cannot send webhooks.
         #[arg(long, default_value_t = 60, env = "SERVEIT_POLL_INTERVAL")]
         poll_interval: u64,
+        /// Seconds between housekeeping passes (log rotation, pruning, metrics samples).
+        #[arg(long, default_value_t = 60, env = "SERVEIT_MONITOR_INTERVAL", value_parser = clap::value_parser!(u64).range(1..))]
+        monitor_interval: u64,
+        /// Rotate an app's log once it exceeds this many megabytes (the last quarter is kept).
+        #[arg(long, default_value_t = 10, env = "SERVEIT_LOG_MAX_MB", value_parser = clap::value_parser!(u64).range(1..))]
+        log_max_mb: u64,
+        /// Seconds between uptime checks of each live app (0 = never).
+        #[arg(long, default_value_t = 60, env = "SERVEIT_CHECK_INTERVAL")]
+        check_interval: u64,
     },
 }
 
@@ -101,7 +110,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::StaticServer { .. } => unreachable!("handled above"),
-        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval } => {
+        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval } => {
             let dashboard_host = dashboard_host
                 .map(|h| serveit_core::util::normalize_domain(&h))
                 .transpose()
@@ -122,6 +131,9 @@ async fn main() -> Result<()> {
                     proxy_bind,
                     dashboard_host,
                     poll_interval: (poll_interval > 0).then(|| std::time::Duration::from_secs(poll_interval)),
+                    monitor_interval: std::time::Duration::from_secs(monitor_interval),
+                    log_max_bytes: log_max_mb * 1024 * 1024,
+                    check_interval: (check_interval > 0).then(|| std::time::Duration::from_secs(check_interval)),
                 },
             );
             serveit_web::serve(state, bind).await

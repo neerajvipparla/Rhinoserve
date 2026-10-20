@@ -33,12 +33,14 @@ pub async fn poll_once(state: &AppState) -> Result<()> {
                 let outcome = state.db.create_auto_deploy(project.id, &project.branch, &sha, "poll", false)?;
                 if let AutoTrigger::Created(id) = outcome {
                     tracing::info!("{}: new commit {} on {}, deploy {id}", project.name, &sha[..8], project.branch);
+                    state.audit("poller", "", "deploy.trigger", &project.name, &format!("deploy {id}, {} @ {}", project.branch, &sha[..8]));
                     deploy::spawn_deploy(state, project.id, id);
                 }
             }
             Ok(None) if project.parent_id.is_some() => {
                 // The remote answered and the branch is gone: its preview has nothing to follow.
                 tracing::info!("{}: branch {} was deleted; removing the preview", project.name, project.branch);
+                state.audit("poller", "", "preview.delete", &project.name, &format!("branch {} no longer exists", project.branch));
                 crate::previews::spawn_delete(state, vec![project.id]);
             }
             Ok(None) => tracing::warn!("{}: branch {} not found on the remote", project.name, project.branch),

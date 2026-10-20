@@ -7,6 +7,7 @@
 pub mod dev;
 pub mod exec;
 pub mod health;
+pub mod stats;
 pub mod staticsite;
 pub mod systemd;
 
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use dev::DevRunner;
+pub use stats::{HostSample, InstanceStats};
 pub use systemd::SystemdRunner;
 
 /// Everything needed to start one instance of a release.
@@ -77,6 +79,13 @@ pub trait Runner: Send + Sync {
     /// builds run as serveit's own user (dev mode).
     async fn prepare_project(&self, _project: i64) -> Result<Option<Sandbox>> {
         Ok(None)
+    }
+
+    /// What a running instance is using right now. CPU needs two samples to compute, so the
+    /// first call for an instance reports memory only. `None` if it is not running or cannot
+    /// be measured.
+    async fn stats(&self, _instance: i64) -> Option<InstanceStats> {
+        None
     }
 
     /// The project was deleted: release whatever `prepare_project` created for it.
