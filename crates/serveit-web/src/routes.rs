@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .route("/system", get(system_page))
         .route("/api/v1/system/metrics", get(api_system_metrics))
         .route("/api/v1/projects/{id}/metrics", get(api_project_metrics))
+        .route("/api/v1/projects/{id}/routes", get(api_project_routes))
         .route("/alerts", get(alerts_page))
         .route("/alerts/settings", post(save_alert_settings))
         .route("/alerts/test", post(send_test_alert))
@@ -429,6 +430,18 @@ fn render_project(
     headers: &HeaderMap,
     error: Option<&str>,
 ) -> Res<Markup> {
+    render_project_in(state, user, p, headers, error, 24)
+}
+
+/// Like [`render_project`], with the window (in hours) the routes table covers.
+fn render_project_in(
+    state: &AppState,
+    user: &User,
+    p: &Project,
+    headers: &HeaderMap,
+    error: Option<&str>,
+    route_hours: i64,
+) -> Res<Markup> {
     let deploys = state.db.list_deploys(p.id, 30)?;
     let domains = state.db.project_domains(p.id)?;
     let rollbackable: HashSet<i64> = deploys
@@ -497,6 +510,7 @@ fn render_project(
         gap_secs: chart_gap(state),
     };
     let totals = state.db.request_totals_of(&format!("p:{}", p.id), start)?;
+    let routes = state.db.route_totals(p.id, util::now() - route_hours * 3600, ROUTES_SHOWN)?;
     let rate_limit = p
         .current_deploy_id
         .and_then(|id| state.db.get_deploy(id).ok().flatten())
@@ -523,17 +537,31 @@ fn render_project(
         resources: &resources,
         totals: totals.as_ref(),
         rate_limit,
+        routes: &routes,
+        route_hours,
     }))
+}
+
+/// How many routes the project page lists (the API can return more).
+const ROUTES_SHOWN: i64 = 25;
+/// Windows the routes table can show, in hours.
+const ROUTE_WINDOWS: [i64; 3] = [1, 6, 24];
+
+#[derive(Deserialize)]
+struct RoutesQuery {
+    routes: Option<i64>,
 }
 
 async fn project_page(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<i64>,
+    Query(q): Query<RoutesQuery>,
     headers: HeaderMap,
 ) -> Res {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
-    Ok(html(render_project(&state, &user, &p, &headers, None)?))
+    let hours = q.routes.filter(|h| ROUTE_WINDOWS.contains(h)).unwrap_or(24);
+    Ok(html(render_project_in(&state, &user, &p, &headers, None, hours)?))
 }
 
 async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
@@ -781,6 +809,14 @@ async fn api_project_metrics(State(state): State<AppState>, _u: AuthUser, Path(i
         "hours": hours,
         "points": state.db.metrics_since(&format!("p:{id}"), util::now() - hours * 3600)?,
     })))
+}
+
+/// Per-route request totals: how many requests each endpoint served and how many it did not.
+async fn api_project_routes(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
+    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let hours = q.hours.unwrap_or(24).clamp(1, 24); // samples are kept for 24 hours
+    let routes = state.db.route_totals(id, util::now() - hours * 3600, 200)?;
+    Ok(Json(serde_json::json!({ "hours": hours, "routes": routes })))
 }
 
 async fn api_system_metrics(State(state): State<AppState>, _u: AuthUser, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
@@ -1217,6 +1253,41 @@ mod tests {
         assert_eq!(ip("198.51.100.4", Some("1.2.3.4")).await, "198.51.100.4", "a stranger's header is not");
         assert_eq!(ip("127.0.0.1", Some("not-an-ip")).await, "127.0.0.1");
         assert_eq!(ip("198.51.100.4", None).await, "198.51.100.4");
+    }
+
+    #[tokio::test]
+    async fn the_project_page_and_api_show_requests_per_route() {
+        let state = crate::state::test_state();
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        let user = state.db.user_for_session("tok").unwrap().unwrap();
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        let sample = |route: &str, req, served, client, limited, s5xx| serveit_core::models::RouteSample {
+            route: route.into(), ts: util::now() - 30, span_s: 60.0, req, s2xx: served, s3xx: 0,
+            s4xx: client + limited, s5xx, limited, upstream_errors: 0, bytes_out: 0, p50_ms: Some(3.0), p95_ms: Some(40.0),
+        };
+        state.db.record_route_metrics(&[
+            (p, sample("GET /orders/:id", 100, 80, 10, 6, 4)),
+            (p, sample("POST /login", 20, 20, 0, 0, 0)),
+        ]).unwrap();
+
+        let page = |hours| render_project_in(&state, &user, &state.db.get_project(p).unwrap().unwrap(), &HeaderMap::new(), None, hours).ok().unwrap().into_string();
+        let html = page(24);
+        for needle in ["Routes", "/orders/:id", "/login", "Rate limited", "Server errors", "(80.0%)", "?routes=6", "(other)"] {
+            assert!(html.contains(needle), "page is missing {needle}");
+        }
+        assert!(page(1).contains("/orders/:id"));
+
+        let Json(api) = api_project_routes(State(state.clone()), AuthUser(user.clone()), Path(p), Query(MetricsQuery { hours: Some(24) })).await.ok().unwrap();
+        let first = &api["routes"][0];
+        assert_eq!(first["route"], "GET /orders/:id");
+        assert_eq!((first["req"].as_i64(), first["served"].as_i64(), first["limited"].as_i64(), first["s5xx"].as_i64(), first["client_errors"].as_i64()), (Some(100), Some(80), Some(6), Some(4), Some(10)));
+        assert_eq!(api["routes"].as_array().unwrap().len(), 2);
+
+        // Another project with no traffic gets the empty state, not an empty table.
+        let q = state.db.create_project("quiet", "/r", "main").unwrap();
+        let empty = render_project_in(&state, &user, &state.db.get_project(q).unwrap().unwrap(), &HeaderMap::new(), None, 24).ok().unwrap().into_string();
+        assert!(empty.contains("No requests in the last 24 hour(s)"));
     }
 
     #[test]

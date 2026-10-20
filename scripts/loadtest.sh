@@ -228,6 +228,26 @@ out=$(curl -s -b "$JAR" "$BASE/"); echo "$out" | has 'Requests · 24h' && echo "
 out=$(curl -s -b "$JAR" "$BASE/projects/$APP"); echo "$out" | has 'p95 latency' && echo "$out" | has '<svg' && echo "$out" | has 'Rate limited' \
   && pass "and so does the project page (latency, charts, rate-limited count)" || fail "project page lacks request metrics"
 
+# =====================================================================================
+echo "requests per route"
+bench --addr "127.0.0.1:$PPORT" --host open.localhost --path /orders/11 -n 300 -c 8 >/dev/null
+bench --addr "127.0.0.1:$PPORT" --host open.localhost --path /orders/222 -n 200 -c 8 >/dev/null
+bench --addr "127.0.0.1:$PPORT" --host open.localhost --path /users/abc/profile -n 100 -c 4 >/dev/null
+sleep 6
+OPEN_ID=$(api /api/v1/projects | j "[p['id'] for p in d if p['name']=='open'][0]")
+ROUTES=$(api "/api/v1/projects/$OPEN_ID/routes?hours=24")
+check "two ids of /orders are one route with all 500 requests" "$(echo "$ROUTES" | j "[r['req'] for r in d['routes'] if r['route']=='GET /orders/:id'][0]") == 500"
+check "a named path stays its own route (100 requests)" "$(echo "$ROUTES" | j "[r['req'] for r in d['routes'] if r['route']=='GET /users/abc/profile'][0]") == 100"
+check "per-route totals add up to the project's counter (nothing lost or double counted)" \
+  "$(echo "$ROUTES" | j "sum(r['req'] for r in d['routes'])") == $(live open requests)"
+check "server errors per route add up to the project's 5xx counter" \
+  "$(echo "$ROUTES" | j "sum(r['s5xx'] for r in d['routes'])") == $(live open s5xx)"
+APP_ROUTES=$(api "/api/v1/projects/$APP/routes?hours=24")
+check "rate-limited requests are attributed to routes and match the limiter counter" \
+  "$(echo "$APP_ROUTES" | j "sum(r['limited'] for r in d['routes'])") == $(live app limited)"
+out=$(curl -s -b "$JAR" "$BASE/projects/$OPEN_ID"); echo "$out" | has 'Routes' && echo "$out" | has '/orders/:id' \
+  && pass "the project page lists the routes" || fail "project page lacks the routes table"
+
 echo
-echo "serveit at the end: $(( $(rss_kb) / 1024 )) MB RSS after ~2.6 million requests"
+echo "serveit at the end:$(( $(rss_kb) / 1024 )) MB RSS after ~2.6 million requests"
 echo "all load checks passed"

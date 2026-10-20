@@ -81,6 +81,7 @@ main{padding:28px 0 64px}
 .btn.ghost{background:transparent;color:var(--foreground)} .btn.ghost:hover{background:var(--accent);opacity:1}
 .btn.destructive{background:var(--destructive);color:#fff} .btn.link{background:none;color:var(--foreground);padding:0;height:auto;text-decoration:underline!important;text-underline-offset:3px;font-weight:500}
 .btn.sm{height:30px;padding:0 10px;font-size:13px}
+.btn.ghost[aria-current=true]{background:var(--accent)}
 button:disabled{opacity:.5;cursor:not-allowed}
 
 /* form */

@@ -7,6 +7,7 @@
 //! Status codes: 404 unknown host, 503 project has no live release, 502 upstream refused or
 //! failed, 504 upstream sent no response headers in time, 429 over the rate limit.
 
+pub mod routes;
 pub mod stats;
 
 use axum::Router;
@@ -17,6 +18,7 @@ use axum::http::header::{
 };
 use axum::http::uri::{Authority, Parts as UriParts, PathAndQuery, Scheme};
 use axum::http::{StatusCode, Uri, Version};
+use routes::RouteStats;
 use axum::response::{IntoResponse, Response};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::client::legacy::Client;
@@ -145,12 +147,41 @@ impl Drop for InflightGuard {
     }
 }
 
+/// Where one request is counted: its project, and the route of that project it hit.
+#[derive(Clone)]
+struct Tally {
+    project: Arc<ProjectStats>,
+    route: Arc<ProjectStats>,
+}
+
+impl Tally {
+    fn record(&self, status: u16, latency_us: u64) {
+        self.project.record(status, latency_us);
+        self.route.record(status, latency_us);
+    }
+
+    fn record_limited(&self) {
+        self.project.record_limited();
+        self.route.record_limited();
+    }
+
+    fn record_upstream_error(&self) {
+        self.project.record_upstream_error();
+        self.route.record_upstream_error();
+    }
+
+    fn add_bytes_out(&self, n: u64) {
+        self.project.add_bytes_out(n);
+        self.route.add_bytes_out(n);
+    }
+}
+
 pin_project! {
     struct GuardedBody<B> {
         #[pin]
         inner: B,
         _guard: InflightGuard,
-        stats: Arc<ProjectStats>,
+        stats: Tally,
     }
 }
 
@@ -187,11 +218,12 @@ struct Route {
     upstream: Option<Arc<Upstream>>,
     limit: Option<RateLimit>,
     stats: Arc<ProjectStats>,
+    routes: Arc<RouteStats>,
 }
 
 impl Route {
     fn new() -> Self {
-        Self { upstream: None, limit: None, stats: Arc::default() }
+        Self { upstream: None, limit: None, stats: Arc::default(), routes: Arc::default() }
     }
 }
 
@@ -307,6 +339,22 @@ impl Proxy {
         self.table().routes.get(&project).map(|r| r.stats.clone())
     }
 
+    /// Current per-route counters of every project that has a route.
+    pub fn route_snapshots(&self) -> Vec<(i64, Vec<(String, Snapshot)>)> {
+        self.table()
+            .routes
+            .iter()
+            .filter(|(id, _)| **id != DASHBOARD)
+            .map(|(id, r)| (*id, r.routes.snapshots()))
+            .filter(|(_, routes)| !routes.is_empty())
+            .collect()
+    }
+
+    /// A project's live per-route counters, if it has a route.
+    pub fn route_stats_of(&self, project: i64) -> Option<Arc<RouteStats>> {
+        self.table().routes.get(&project).map(|r| r.routes.clone())
+    }
+
     /// Requests that matched no project (unknown host, or no Host header).
     pub fn unrouted(&self) -> u64 {
         self.unrouted.load(Ordering::Relaxed)
@@ -376,11 +424,15 @@ impl Proxy {
                 self.unrouted.fetch_add(1, Ordering::Relaxed);
                 return text(StatusCode::NOT_FOUND, "no project is served on this host");
             };
+            let stats = Tally {
+                project: route.stats.clone(),
+                route: route.routes.get(req.method().as_str(), req.uri().path()),
+            };
             let Some(upstream) = route.upstream.clone() else {
-                route.stats.record(503, 0);
+                stats.record(503, 0);
                 return text(StatusCode::SERVICE_UNAVAILABLE, "this project has no live release");
             };
-            (project, upstream, route.limit, route.stats.clone())
+            (project, upstream, route.limit, stats)
         };
 
         // The peer address, never X-Forwarded-For: a client could put anything in that header.
