@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn settings_default_sensibly() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let s = AlertSettings::load(&db).unwrap();
         assert_eq!((s.url, s.cpu_pct, s.disk_pct, s.down_checks, s.notify_live), (None, 90.0, 90.0, 3, false));
         db.set_setting(K_URL, "https://x/y").unwrap();

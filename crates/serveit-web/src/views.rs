@@ -669,6 +669,9 @@ pub struct SystemPage<'a> {
     pub firing: &'a [(Alert, String)],
     /// Requests that matched no project since serveit started.
     pub unrouted: u64,
+    /// Where serveit's own data lives, e.g. `SQLite /srv/serveit/serveit.db` or
+    /// `PostgreSQL db.xyz.supabase.co:5432/postgres` (never a password).
+    pub database: &'a str,
 }
 
 pub fn system(v: &SystemPage) -> Markup {
@@ -683,6 +686,7 @@ pub fn system(v: &SystemPage) -> Markup {
                 (stat("Disk used", &last(&v.disk).map_or("—".into(), |x| format!("{x:.0}%")), Some("data directory's filesystem"), ""))
                 (stat("serveit memory", &last(&v.own_mem_mb).map_or("—".into(), |x| format!("{x:.0} MB")), Some("this process"), ""))
                 (stat("Unrouted requests", &fmt_count(v.unrouted as i64), Some("unknown host, since start"), ""))
+                (stat("Database", v.database.split_once(' ').map_or(v.database, |(kind, _)| kind), Some(v.database.split_once(' ').map_or("", |(_, rest)| rest)), ""))
             }
             (card(Some("Machine"), Some("Disk and memory are percent used; CPU load is the one-minute load average as a percent of the CPU count."), html! {
                 div.charts {

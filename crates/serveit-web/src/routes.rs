@@ -766,6 +766,7 @@ async fn system_page(State(state): State<AppState>, AuthUser(user): AuthUser) ->
         gap_secs: chart_gap(&state),
         firing: &firing,
         unrouted: state.proxy.unrouted(),
+        database: &state.db.describe(),
     })))
 }
 
