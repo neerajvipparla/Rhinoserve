@@ -8,7 +8,8 @@ use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
 
 const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at,\
     webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
-    preview_inherit_env,doppler_token,doppler_preview_token";
+    preview_inherit_env,doppler_token,doppler_preview_token,\
+    install_command,build_commands,start_command,health_path";
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
@@ -31,6 +32,10 @@ fn project_row(r: &Row) -> crate::sql::Result<Project> {
         preview_inherit_env: r.get::<i64>(14)? != 0,
         doppler_token: r.get(15)?,
         doppler_preview_token: r.get(16)?,
+        install_command: r.get(17)?,
+        build_commands: r.get(18)?,
+        start_command: r.get(19)?,
+        health_path: r.get(20)?,
     })
 }
 
@@ -265,6 +270,18 @@ impl Db {
     pub fn set_webhook_secret(&self, id: i64, secret: &str) -> Result<()> {
         self.with(|c| {
             c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, secret])?;
+            Ok(())
+        })
+    }
+
+    /// Replace a project's build/start overrides. `None` (or blank) means "use the detected one".
+    pub fn set_commands(&self, id: i64, o: &crate::config::CommandOverrides) -> Result<()> {
+        let blank = |v: &Option<String>| v.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self.with(|c| {
+            c.execute(
+                "UPDATE projects SET install_command = ?2, build_commands = ?3, start_command = ?4, health_path = ?5 WHERE id = ?1",
+                params![id, blank(&o.install), blank(&o.build), blank(&o.start), blank(&o.health)],
+            )?;
             Ok(())
         })
     }
@@ -1552,5 +1569,26 @@ mod tests {
         assert_eq!(get().doppler_preview_token, None);
         let json = serde_json::to_string(&get()).unwrap();
         assert!(!json.contains("secretvalue") && !json.contains("doppler"), "{json}");
+    }
+    #[test]
+    fn custom_commands_are_stored_cleared_and_default_to_unset() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        let get = || db.get_project(p).unwrap().unwrap();
+        assert_eq!((get().install_command, get().build_commands, get().start_command, get().health_path), (None, None, None, None));
+        db.set_commands(p, &crate::config::CommandOverrides {
+            install: Some("  true ".into()),
+            build: Some("go build -o app .\nchmod +x app".into()),
+            start: Some("./app".into()),
+            health: Some("/healthz".into()),
+        }).unwrap();
+        let g = get();
+        assert_eq!(g.install_command.as_deref(), Some("true"), "trimmed");
+        assert_eq!(g.build_commands.as_deref(), Some("go build -o app .\nchmod +x app"));
+        assert_eq!((g.start_command.as_deref(), g.health_path.as_deref()), (Some("./app"), Some("/healthz")));
+        // Blank means "use the detected one" again.
+        db.set_commands(p, &crate::config::CommandOverrides { build: Some("  \n ".into()), ..Default::default() }).unwrap();
+        let g = get();
+        assert_eq!((g.install_command, g.build_commands, g.start_command, g.health_path), (None, None, None, None));
     }
 }

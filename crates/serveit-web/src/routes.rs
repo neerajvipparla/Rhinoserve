@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}/deploy", post(trigger_deploy))
         .route("/projects/{id}/settings", post(save_settings))
         .route("/projects/{id}/doppler", post(save_doppler))
+        .route("/projects/{id}/commands", post(save_commands))
         .route("/projects/{id}/domains", post(save_domains))
         .route("/projects/{id}/auto-deploy", post(save_auto_deploy))
         .route("/projects/{id}/webhook/regenerate", post(regenerate_webhook))
@@ -565,6 +566,54 @@ async fn project_page(
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let hours = q.routes.filter(|h| ROUTE_WINDOWS.contains(h)).unwrap_or(24);
     Ok(html(render_project_in(&state, &user, &p, &headers, None, None, hours)?))
+}
+
+#[derive(Deserialize)]
+struct CommandsForm {
+    #[serde(default)]
+    install: String,
+    #[serde(default)]
+    build: String,
+    #[serde(default)]
+    start: String,
+    #[serde(default)]
+    health: String,
+}
+
+/// Set (or clear) the project's own install/build/start/health commands.
+async fn save_commands(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(f): Form<CommandsForm>,
+) -> Res {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    if p.parent_id.is_some() {
+        return Err(AppError::NotFound); // a preview uses its parent's commands
+    }
+    let build = f.build.replace("\r\n", "\n");
+    let overrides = match config::CommandOverrides::validate(&f.install, &build, &f.start, &f.health) {
+        Ok(o) => o,
+        Err(msg) => {
+            return Ok(html_status(StatusCode::BAD_REQUEST, render_project(&state, &user, &p, &headers, Some(&msg))?));
+        }
+    };
+    state.db.set_commands(id, &overrides)?;
+    // Which fields are set, never what they say: a command line can carry a token.
+    let detail = match overrides.set_fields().as_slice() {
+        [] => "all cleared (auto-detected)".to_string(),
+        set => format!("custom: {}", set.join(", ")),
+    };
+    state.audit(&user.username, &ip, "project.commands", &p.name, &detail);
+    let note = if overrides.is_empty() {
+        "Back to the detected commands. They apply from the next deploy."
+    } else {
+        "Saved. Your commands apply from the next deploy."
+    };
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    Ok(html(render_project_in(&state, &user, &p, &headers, None, Some(note), 24)?))
 }
 
 #[derive(Deserialize)]
@@ -1466,6 +1515,57 @@ mod tests {
         assert!(page.contains("Disconnected") && page.contains("not connected"));
         assert_eq!(state.db.get_project(id).unwrap().unwrap().doppler_token, None);
         assert_eq!(call("test", "", "").await.status(), StatusCode::BAD_REQUEST, "nothing to test once disconnected");
+    }
+
+    #[tokio::test]
+    async fn custom_commands_are_validated_saved_shown_and_audited_without_their_content() {
+        let state = crate::state::test_state();
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        let user = state.db.user_for_session("tok").unwrap().unwrap();
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        let call = |install: &str, build: &str, start: &str, health: &str| {
+            let (state, user) = (state.clone(), user.clone());
+            let form = CommandsForm { install: install.into(), build: build.into(), start: start.into(), health: health.into() };
+            async move {
+                save_commands(State(state), AuthUser(user), ClientIp("127.0.0.1".into()), Path(id), HeaderMap::new(), Form(form))
+                    .await
+                    .ok()
+                    .unwrap()
+            }
+        };
+        let body = |r: Response| async move { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() };
+
+        let r = call("", "", "./app\nrm -rf /", "").await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("single line"));
+        assert_eq!(state.db.get_project(id).unwrap().unwrap().start_command, None, "a refused form saves nothing");
+
+        let r = call("true", "go build -o app .\r\nchmod +x app", "./app --port $PORT", "/healthz").await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let page = body(r).await;
+        assert!(page.contains("Your commands apply from the next deploy"), "{page}");
+        for shown in ["go build -o app .", "chmod +x app", "./app --port $PORT", "/healthz"] {
+            assert!(page.contains(shown), "the form shows {shown}");
+        }
+        let p = state.db.get_project(id).unwrap().unwrap();
+        assert_eq!(p.build_commands.as_deref(), Some("go build -o app .\nchmod +x app"), "CRLF from the browser is stored as LF");
+        assert_eq!(crate::deploy::command_overrides(&state, &p).unwrap().start.as_deref(), Some("./app --port $PORT"));
+
+        let audit = state.db.recent_audit(20, None).unwrap();
+        let entry = audit.iter().find(|e| e.action == "project.commands").expect("audited");
+        assert_eq!(entry.detail, "custom: install, build, start, health");
+        assert!(audit.iter().all(|e| !e.detail.contains("chmod") && !e.detail.contains("PORT")), "commands may carry tokens, so only names are recorded");
+
+        // A preview uses its parent's commands.
+        let preview = state.db.create_preview(id, "api-x", "/r", "x").unwrap();
+        let pv = state.db.get_project(preview).unwrap().unwrap();
+        assert_eq!(crate::deploy::command_overrides(&state, &pv).unwrap().start.as_deref(), Some("./app --port $PORT"));
+
+        // Blank everything and it is back to detection.
+        let page = body(call("", "", "", "").await).await;
+        assert!(page.contains("Back to the detected commands"));
+        assert!(crate::deploy::command_overrides(&state, &state.db.get_project(id).unwrap().unwrap()).unwrap().is_empty());
     }
 
     #[test]
