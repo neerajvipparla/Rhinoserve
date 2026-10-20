@@ -103,6 +103,10 @@ enum Command {
         /// Seconds between uptime checks of each live app (0 = never).
         #[arg(long, default_value_t = 60, env = "SERVEIT_CHECK_INTERVAL")]
         check_interval: u64,
+        /// Offer the git repositories directly inside this directory as a dropdown on the
+        /// new-project form, so you need not type absolute paths.
+        #[arg(long, env = "SERVEIT_REPOS_DIR")]
+        repos_dir: Option<PathBuf>,
     },
 }
 
@@ -148,7 +152,10 @@ async fn main() -> Result<()> {
         Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::StaticServer { .. } => unreachable!("handled above"),
-        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval } => {
+        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval, repos_dir } => {
+            let repos_dir = repos_dir
+                .map(|d| d.canonicalize().with_context(|| format!("--repos-dir {}", d.display())))
+                .transpose()?;
             let dashboard_host = dashboard_host
                 .map(|h| serveit_core::util::normalize_domain(&h))
                 .transpose()
@@ -177,6 +184,7 @@ async fn main() -> Result<()> {
                     monitor_interval: std::time::Duration::from_secs(monitor_interval),
                     log_max_bytes: log_max_mb * 1024 * 1024,
                     check_interval: (check_interval > 0).then(|| std::time::Duration::from_secs(check_interval)),
+                    repos_dir,
                 },
             );
             serveit_web::serve(state, bind).await

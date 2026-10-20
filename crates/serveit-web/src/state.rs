@@ -24,6 +24,8 @@ pub struct Opts {
     pub log_max_bytes: u64,
     /// How often to check that each live app answers. `None` turns uptime checks off.
     pub check_interval: Option<std::time::Duration>,
+    /// A directory whose git repositories are offered as suggestions on the new-project form.
+    pub repos_dir: Option<std::path::PathBuf>,
 }
 
 pub struct Inner {
@@ -114,6 +116,7 @@ pub fn test_state() -> AppState {
             monitor_interval: std::time::Duration::from_secs(60),
             log_max_bytes: 10 * 1024 * 1024,
             check_interval: None,
+            repos_dir: None,
         },
     )
 }
