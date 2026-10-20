@@ -445,6 +445,55 @@ Where the code differs from, or narrows, the design above:
     90k req/s at 58 µs/request (was 39k at 175). Dashboard: 20k renders/s (was 10k). The project page
     got slower to render (99 to 125 µs of CPU) because it now draws request charts; it still does
     13k/s.
+- **Database backends:** serveit's own data (users, sessions, projects, deploys, domains, audit,
+  uptime checks, alerts, settings, metrics) lives in SQLite by default and in PostgreSQL when a URL
+  is given. Repositories, releases and logs always stay on the machine's disk; only the metadata
+  moves. Choose with `SERVEIT_DATABASE_URL`, `--database-url`, or `--database-url-file` (a file
+  whose first line is the URL, for systemd; keeps the password out of the environment and `ps`).
+  Any PostgreSQL works (Supabase, Neon, RDS, a container); the SQLite file is not created then.
+  - **One body of SQL.** `store.rs` is written once in the SQL both databases share (`?1`
+    placeholders, `ON CONFLICT`, `CAST(.. AS BIGINT)`, `RETURNING id`) against `sql::Conn`
+    (`execute`, `query_all`, `query_row`, `insert_id`, `transaction`) and dynamically typed `Value`
+    rows. `pg.rs` rewrites placeholders to `$n`, adds `RETURNING id` for inserts, decodes
+    PostgreSQL's NUMERIC (what `SUM`/`AVG` return), and caches prepared statements per connection
+    so a query costs one network round trip. Each backend has its own schema because the types
+    differ (SQLite's INTEGER is 64-bit, PostgreSQL's 32-bit, so every integer there is BIGINT;
+    usernames are matched with `lower()` on both). **A schema change is two edits**: append to
+    `MIGRATIONS` in `db.rs` and to `MIGRATIONS` in `pg.rs`; a test compares the tables and columns
+    of the two and fails if they drift.
+  - **Connection.** One connection used by one caller at a time, as with SQLite. The blocking
+    `postgres` client runs its own runtime and panics inside an async one, so every operation runs
+    on a short-lived scoped thread, after `block_in_place` when the caller is a worker of the
+    multi-threaded runtime (a slow round trip then does not stall the proxy). A connection idle for
+    20 s is tested before use and replaced if the server (or a pooler) closed it. Network failures
+    surface as errors on the call that hit them.
+  - **TLS.** Remote hosts default to `sslmode=require` (encrypted, certificate not checked, libpq's
+    meaning); localhost defaults to `prefer`. For a verified connection use
+    `?sslmode=verify-full` (public CAs built in) and, for a private CA such as Supabase's,
+    `&sslrootcert=/path/ca.crt`. `disable` is available. The password never appears in logs,
+    errors or the System page (which shows `host:port/database`).
+  - **One server per database.** `serveit serve` takes a session-level advisory lock (per schema)
+    and refuses to start if another serveit holds it, since two servers would fight over deploys
+    and ports. To run two on one PostgreSQL, give each its own schema
+    (`?options=-c%20search_path%3Dserveit_a`). The lock is released when the connection ends, so a
+    crash never leaves it held.
+  - **Supabase.** Use the connection string from Project Settings > Database. The direct
+    connection (`db.<ref>.supabase.co:5432`) or the session pooler (port 5432) work; the
+    transaction pooler (port 6543) does not, because serveit relies on prepared statements and a
+    session-level lock. If the server has no IPv6, use the session pooler. Tested against
+    PostgreSQL 15 (Supabase's version) and 16, including TLS with a private CA; not against a live
+    Supabase project.
+  - **Moving.** `serveit db import-sqlite` copies a SQLite database into an empty PostgreSQL one in
+    a single transaction (ids kept, sequences advanced; it refuses a non-empty destination and
+    leaves the SQLite file untouched). `serveit db check` shows where the data lives.
+  - **Cost.** Every dashboard page and the sampler issue queries, so a database far from the
+    server adds its round-trip time to each (about ten queries for the dashboard). Keep serveit
+    and the database in the same region. Not yet optimised: sessions are checked on every request
+    and the sampler writes one statement per project per tick.
+  - **Tests.** `scripts/test-postgres.sh` runs the whole suite on SQLite and then on PostgreSQL in
+    throwaway containers (a plain server and a TLS server with a private CA); `PG_VERSION=15` picks
+    the version. The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184
+    end-to-end checks with `SERVEIT_DATABASE_URL` set.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
 - **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`

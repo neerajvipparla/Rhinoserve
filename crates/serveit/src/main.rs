@@ -23,8 +23,33 @@ struct Cli {
     #[arg(long, global = true)]
     dev: bool,
 
+    /// Keep serveit's own data (projects, deploys, users, metrics) in PostgreSQL instead of a
+    /// local SQLite file, e.g. `postgresql://user:password@host:5432/postgres`. Works with
+    /// Supabase, Neon, RDS and any other PostgreSQL. Prefer the environment variable or
+    /// --database-url-file: command-line arguments are visible to other users in `ps`.
+    #[arg(long, global = true, env = "SERVEIT_DATABASE_URL", hide_env_values = true)]
+    database_url: Option<String>,
+
+    /// Read the database URL from this file (first line), so it never appears in the environment
+    /// or a process list.
+    #[arg(long, global = true, env = "SERVEIT_DATABASE_URL_FILE")]
+    database_url_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Subcommand)]
+enum DbCommand {
+    /// Connect to the configured database and show where serveit's data is kept.
+    Check,
+    /// Copy everything from the local SQLite file into the configured PostgreSQL database
+    /// (which must be empty). The SQLite file is left as it was.
+    ImportSqlite {
+        /// The SQLite file to read. Defaults to the one in the data directory.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -36,6 +61,11 @@ enum Command {
         /// Read the password from stdin instead of prompting (for scripts).
         #[arg(long)]
         password_stdin: bool,
+    },
+    /// Inspect or move serveit's database.
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
     },
     /// Internal: serve a directory of static files (run by systemd as the project's user).
     #[command(name = "static-server", hide = true)]
@@ -105,9 +135,17 @@ async fn main() -> Result<()> {
         .with_context(|| format!("creating data dir {}", data_dir.display()))?;
     let data_dir = data_dir.canonicalize()?;
     let paths = Paths::new(data_dir);
-    let db = Db::open(&paths.db())?;
+    let database_url = database_url(cli.database_url.as_deref(), cli.database_url_file.as_deref())?;
+    if let Command::Db { command } = &cli.command {
+        return db_command(command, database_url.as_deref(), &paths);
+    }
+    let db = match &database_url {
+        Some(url) => Db::connect(url)?,
+        None => Db::open(&paths.db())?,
+    };
 
     match cli.command {
+        Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::StaticServer { .. } => unreachable!("handled above"),
         Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval } => {
@@ -115,10 +153,15 @@ async fn main() -> Result<()> {
                 .map(|h| serveit_core::util::normalize_domain(&h))
                 .transpose()
                 .map_err(anyhow::Error::msg)?;
+            // Two servers sharing one PostgreSQL database would fight over deploys and ports.
+            db.lock_instance()?;
+            tracing::info!("data in {}", db.describe());
             let runner: Arc<dyn Runner> = if cli.dev {
                 Arc::new(DevRunner::new())
             } else {
-                restrict_db_permissions(&paths)?;
+                if !db.is_postgres() {
+                    restrict_db_permissions(&paths)?;
+                }
                 Arc::new(SystemdRunner::new(paths.root().to_path_buf())?)
             };
             let state = AppState::new(
@@ -137,6 +180,54 @@ async fn main() -> Result<()> {
                 },
             );
             serveit_web::serve(state, bind).await
+        }
+    }
+}
+
+/// The PostgreSQL URL from the flag/environment or a file, if one is configured.
+fn database_url(url: Option<&str>, file: Option<&std::path::Path>) -> Result<Option<String>> {
+    match (url.map(str::trim).filter(|u| !u.is_empty()), file) {
+        (Some(_), Some(_)) => bail!("give either --database-url or --database-url-file, not both"),
+        (Some(url), None) => Ok(Some(url.to_string())),
+        (None, Some(file)) => {
+            let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+            let url = text.lines().next().unwrap_or("").trim();
+            if url.is_empty() {
+                bail!("{} is empty; put the database URL on its first line", file.display());
+            }
+            Ok(Some(url.to_string()))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn db_command(command: &DbCommand, url: Option<&str>, paths: &Paths) -> Result<()> {
+    match command {
+        DbCommand::Check => {
+            let db = match url {
+                Some(url) => Db::connect(url)?,
+                None => Db::open(&paths.db())?,
+            };
+            println!("database: {}", db.describe());
+            println!("users: {}   projects: {}", db.user_count()?, db.list_projects()?.len());
+            Ok(())
+        }
+        DbCommand::ImportSqlite { from } => {
+            let Some(url) = url else {
+                bail!("set the PostgreSQL URL first (SERVEIT_DATABASE_URL, --database-url or --database-url-file)");
+            };
+            let from = from.clone().unwrap_or_else(|| paths.db());
+            if !from.exists() {
+                bail!("no SQLite database at {}", from.display());
+            }
+            let src = Db::open(&from)?;
+            let dst = Db::connect(url)?;
+            println!("copying {} -> {}", src.describe(), dst.describe());
+            for (table, rows) in serveit_core::copy::copy_all(&src, &dst)? {
+                println!("  {table:12} {rows} rows");
+            }
+            println!("done. Start serveit with the same database URL; keep {} as a backup.", from.display());
+            Ok(())
         }
     }
 }

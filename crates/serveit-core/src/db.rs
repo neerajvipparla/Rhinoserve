@@ -1,10 +1,14 @@
+use crate::pg::{PgBackend, PgTarget};
+use crate::sql::{Conn, Kind};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Ordered migrations. `PRAGMA user_version` records how many have been applied, so new
-/// schema changes are appended here and never edited in place.
+/// Ordered SQLite migrations. `PRAGMA user_version` records how many have been applied, so new
+/// schema changes are appended here and never edited in place. Every schema change must also be
+/// appended to the PostgreSQL migrations in `pg.rs`; the parity test (run against a live
+/// PostgreSQL, see `SERVEIT_TEST_DATABASE_URL`) fails if the two drift apart.
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE users (
     id            INTEGER PRIMARY KEY,
@@ -174,12 +178,34 @@ CREATE TABLE route_metrics (
     PRIMARY KEY (project_id, route, ts)
 );
 CREATE INDEX route_metrics_ts ON route_metrics(ts);
+"#,
+r#"
+-- Rows had no key of their own and were ordered by SQLite's hidden rowid; PostgreSQL has none.
+-- Rebuild the table with a real id, keeping the existing order.
+CREATE TABLE checks_new (
+    id         INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    ts         INTEGER NOT NULL,
+    ok         INTEGER NOT NULL,
+    status     INTEGER,
+    latency_ms INTEGER
+);
+INSERT INTO checks_new (project_id, ts, ok, status, latency_ms)
+    SELECT project_id, ts, ok, status, latency_ms FROM checks ORDER BY rowid;
+DROP TABLE checks;
+ALTER TABLE checks_new RENAME TO checks;
+CREATE INDEX checks_project_ts ON checks(project_id, ts);
 "#];
 
-/// A single SQLite connection behind a mutex. Queries are tiny local lookups, so holding the
-/// lock briefly from async code is fine; never hold it across an `.await`.
+/// The database: SQLite in a file under the data directory (the default), or a PostgreSQL server
+/// when a connection URL is given. Either way, one connection used by one caller at a time.
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db(Arc<Inner>);
+
+enum Inner {
+    Sqlite { conn: Mutex<Connection>, what: String },
+    Pg(Box<PgBackend>),
+}
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
@@ -196,23 +222,82 @@ impl Db {
         // A small page cache (4 MiB) keeps memory flat; the working set here is tiny.
         conn.pragma_update(None, "cache_size", -4096)?;
         conn.pragma_update(None, "journal_size_limit", 16 * 1024 * 1024)?;
-        Self::init(conn)
+        Self::init(conn, format!("SQLite {}", path.display()))
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, "SQLite (in memory)".into())
     }
 
-    fn init(mut conn: Connection) -> Result<Self> {
+    /// Connect to a PostgreSQL server (Supabase, Neon, RDS, a local one...) and bring its schema
+    /// up to date. `url` is a standard `postgresql://user:password@host:port/database` URL; add
+    /// `?sslmode=verify-full&sslrootcert=/path/ca.crt` to verify the server's certificate.
+    pub fn connect(url: &str) -> Result<Self> {
+        Ok(Self(Arc::new(Inner::Pg(Box::new(PgBackend::connect(PgTarget::parse(url)?)?)))))
+    }
+
+    /// Where the data lives, for display: never includes a password.
+    pub fn describe(&self) -> String {
+        match &*self.0 {
+            Inner::Sqlite { what, .. } => what.clone(),
+            Inner::Pg(pg) => format!("PostgreSQL {}", pg.describe()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pg(&self) -> Option<&PgBackend> {
+        match &*self.0 {
+            Inner::Pg(pg) => Some(pg),
+            Inner::Sqlite { .. } => None,
+        }
+    }
+
+    pub fn is_postgres(&self) -> bool {
+        matches!(&*self.0, Inner::Pg(_))
+    }
+
+    /// For the server process: refuse to start if another serveit is already using this database.
+    /// SQLite is a local file that the OS already guards, so this only matters for PostgreSQL.
+    pub fn lock_instance(&self) -> Result<()> {
+        match &*self.0 {
+            Inner::Sqlite { .. } => Ok(()),
+            Inner::Pg(pg) => pg.lock_instance(),
+        }
+    }
+
+    /// A database for a test: in-memory SQLite, or, when `SERVEIT_TEST_DATABASE_URL` is set, a
+    /// fresh schema on that PostgreSQL server (dropped when the last handle goes away), so the
+    /// same tests exercise both backends.
+    pub fn open_test() -> Result<Self> {
+        match std::env::var("SERVEIT_TEST_DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => {
+                use std::sync::atomic::{AtomicU32, Ordering};
+                static N: AtomicU32 = AtomicU32::new(0);
+                let schema = format!("t_{}_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed), rand::random::<u32>());
+                Ok(Self(Arc::new(Inner::Pg(Box::new(PgBackend::connect_in_new_schema(PgTarget::parse(&url)?, &schema)?)))))
+            }
+            _ => Self::open_in_memory(),
+        }
+    }
+
+    fn init(conn: Connection, what: String) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mut conn = conn;
         migrate(&mut conn)?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        Ok(Self(Arc::new(Inner::Sqlite { conn: Mutex::new(conn), what })))
     }
 
-    pub fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        f(&conn)
+    /// Run `f` with the connection. Never hold it across an `.await`: queries are short, and the
+    /// connection is used by one caller at a time.
+    pub fn with<T: Send>(&self, f: impl FnOnce(&Conn) -> Result<T> + Send) -> Result<T> {
+        match &*self.0 {
+            Inner::Sqlite { conn, .. } => {
+                let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                f(&Conn(Kind::Sqlite(&guard)))
+            }
+            Inner::Pg(pg) => pg.with(f),
+        }
     }
 }
 
@@ -240,8 +325,34 @@ mod tests {
         // Reopening must not re-run migrations.
         let db = Db::open(&path).unwrap();
         let v: i64 = db
-            .with(|c| Ok(c.pragma_query_value(None, "user_version", |r| r.get(0))?))
+            .with(|c| Ok(c.query_row("PRAGMA user_version", (), |r| r.get(0))?))
             .unwrap();
         assert_eq!(v, MIGRATIONS.len() as i64);
+        assert!(db.describe().starts_with("SQLite "));
+        assert!(!db.is_postgres());
+    }
+
+    #[test]
+    fn the_checks_table_keeps_its_rows_and_order_through_the_rebuild() {
+        // Build the schema as it was before migration 9, add rows, then migrate.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(MIGRATIONS.len() - 1) {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        conn.execute("INSERT INTO projects (name, repo_url, branch, created_at) VALUES ('a','r','main',1)", []).unwrap();
+        for (ts, ok) in [(10, 1), (10, 0), (11, 1)] {
+            conn.execute("INSERT INTO checks (project_id, ts, ok) VALUES (1, ?1, ?2)", [ts, ok]).unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        let rows: Vec<(i64, i64, i64)> = conn
+            .prepare("SELECT id, ts, ok FROM checks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, 10, 1), (2, 10, 0), (3, 11, 1)], "same rows, same order, now with ids");
     }
 }

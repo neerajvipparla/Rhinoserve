@@ -97,7 +97,7 @@ impl AppState {
 #[cfg(test)]
 pub fn test_state() -> AppState {
     AppState::new(
-        Db::open_in_memory().unwrap(),
+        Db::open_test().unwrap(),
         // A directory that exists, so the host sampler can measure its disk.
         Paths::new(std::env::temp_dir()),
         Arc::new(serveit_run::DevRunner::new()),

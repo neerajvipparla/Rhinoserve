@@ -2,7 +2,10 @@
 
 pub mod auth;
 pub mod config;
+pub mod copy;
 pub mod db;
+pub mod pg;
+pub mod sql;
 pub mod models;
 pub mod paths;
 pub mod store;

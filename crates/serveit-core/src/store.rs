@@ -4,7 +4,7 @@ use crate::db::Db;
 use crate::models::{Alert, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, RouteSample, RouteTotals, User, status};
 use crate::util::now;
 use anyhow::{Result, bail};
-use rusqlite::{OptionalExtension, Row, params};
+use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
 
 const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at,\
     webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
@@ -12,30 +12,38 @@ const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_depl
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
-fn project_row(r: &Row) -> rusqlite::Result<Project> {
+fn project_row(r: &Row) -> crate::sql::Result<Project> {
     Ok(Project {
         id: r.get(0)?,
         name: r.get(1)?,
         repo_url: r.get(2)?,
         branch: r.get(3)?,
-        auto_deploy: r.get::<_, i64>(4)? != 0,
+        auto_deploy: r.get::<i64>(4)? != 0,
         env: r.get(5)?,
         current_deploy_id: r.get(6)?,
         created_at: r.get(7)?,
         webhook_secret: r.get(8)?,
         parent_id: r.get(9)?,
-        previews_enabled: r.get::<_, i64>(10)? != 0,
+        previews_enabled: r.get::<i64>(10)? != 0,
         preview_domain: r.get(11)?,
         max_previews: r.get(12)?,
         preview_env: r.get(13)?,
-        preview_inherit_env: r.get::<_, i64>(14)? != 0,
+        preview_inherit_env: r.get::<i64>(14)? != 0,
     })
 }
+
+/// The columns of a metrics row, in the order they are bound, and the `DO UPDATE` that replaces
+/// every one but the key. (`INSERT OR REPLACE` is SQLite-only; `ON CONFLICT` works in both.)
+const METRIC_COLS: &str = "scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct, req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p50_ms, p95_ms";
+const METRIC_UPDATE: &str = "cpu = excluded.cpu, mem_bytes = excluded.mem_bytes, load_pct = excluded.load_pct,
+    mem_pct = excluded.mem_pct, disk_pct = excluded.disk_pct, req = excluded.req, s2xx = excluded.s2xx,
+    s3xx = excluded.s3xx, s4xx = excluded.s4xx, s5xx = excluded.s5xx, limited = excluded.limited,
+    bytes_out = excluded.bytes_out, span_s = excluded.span_s, p50_ms = excluded.p50_ms, p95_ms = excluded.p95_ms";
 
 const ALERT_COLS: &str =
     "id,kind,scope,project_id,message,state,started_at,resolved_at,last_delivery_error";
 
-fn alert_row(r: &Row) -> rusqlite::Result<Alert> {
+fn alert_row(r: &Row) -> crate::sql::Result<Alert> {
     Ok(Alert {
         id: r.get(0)?,
         kind: r.get(1)?,
@@ -49,7 +57,7 @@ fn alert_row(r: &Row) -> rusqlite::Result<Alert> {
     })
 }
 
-fn alert_by_id(c: &rusqlite::Connection, id: i64) -> Result<Alert> {
+fn alert_by_id(c: &Conn, id: i64) -> Result<Alert> {
     Ok(c.query_row(&format!("SELECT {ALERT_COLS} FROM alerts WHERE id = ?1"), [id], alert_row)?)
 }
 
@@ -60,7 +68,7 @@ pub enum AutoTrigger {
     Skipped(&'static str),
 }
 
-fn deploy_row(r: &Row) -> rusqlite::Result<Deploy> {
+fn deploy_row(r: &Row) -> crate::sql::Result<Deploy> {
     Ok(Deploy {
         id: r.get(0)?,
         project_id: r.get(1)?,
@@ -84,30 +92,29 @@ impl Db {
     pub fn create_user(&self, username: &str, password_hash: &str) -> Result<i64> {
         self.with(|c| {
             let exists: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = lower(?1))",
                 [username],
                 |r| r.get(0),
             )?;
             if exists {
                 bail!("user `{username}` already exists");
             }
-            c.execute(
+            Ok(c.insert_id(
                 "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
                 params![username, password_hash, now()],
-            )?;
-            Ok(c.last_insert_rowid())
+            )?)
         })
     }
 
     pub fn user_count(&self) -> Result<i64> {
-        self.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?))
+        self.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM users", (), |r| r.get(0))?))
     }
 
     /// Returns the user and their password hash.
     pub fn user_by_name(&self, username: &str) -> Result<Option<(User, String)>> {
         self.with(|c| {
             Ok(c.query_row(
-                "SELECT id, username, password_hash FROM users WHERE username = ?1",
+                "SELECT id, username, password_hash FROM users WHERE lower(username) = lower(?1)",
                 [username],
                 |r| {
                     Ok((
@@ -172,11 +179,10 @@ impl Db {
             if exists {
                 bail!("a project named `{name}` already exists");
             }
-            c.execute(
+            Ok(c.insert_id(
                 "INSERT INTO projects (name, repo_url, branch, created_at) VALUES (?1,?2,?3,?4)",
                 params![name, repo_url, branch, now()],
-            )?;
-            Ok(c.last_insert_rowid())
+            )?)
         })
     }
 
@@ -187,8 +193,8 @@ impl Db {
                 "SELECT {PROJECT_COLS} FROM projects WHERE parent_id IS NULL ORDER BY name"
             ))?;
             Ok(stmt
-                .query_map([], project_row)?
-                .collect::<rusqlite::Result<_>>()?)
+                .query_map((), project_row)?
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -202,7 +208,7 @@ impl Db {
             ))?;
             Ok(stmt
                 .query_map([parent_id], project_row)?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -224,8 +230,8 @@ impl Db {
                 "SELECT {PROJECT_COLS} FROM projects WHERE auto_deploy = 1 ORDER BY id"
             ))?;
             Ok(stmt
-                .query_map([], project_row)?
-                .collect::<rusqlite::Result<_>>()?)
+                .query_map((), project_row)?
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -239,12 +245,11 @@ impl Db {
             if taken {
                 bail!("a project named `{name}` already exists");
             }
-            c.execute(
+            Ok(c.insert_id(
                 "INSERT INTO projects (name, repo_url, branch, auto_deploy, parent_id, created_at)
                  VALUES (?1, ?2, ?3, 1, ?4, ?5)",
                 params![name, repo_url, branch, parent_id, now()],
-            )?;
-            Ok(c.last_insert_rowid())
+            )?)
         })
     }
 
@@ -297,46 +302,44 @@ impl Db {
         allow_first: bool,
     ) -> Result<AutoTrigger> {
         self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            let latest: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT commit_sha FROM deploys WHERE project_id = ?1 AND branch = ?2
-                     ORDER BY id DESC LIMIT 1",
-                    params![project_id, branch],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match &latest {
-                None if !allow_first => {
-                    return Ok(AutoTrigger::Skipped("never deployed; deploy it once by hand first"))
+            c.transaction(|tx| {
+                let latest: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT commit_sha FROM deploys WHERE project_id = ?1 AND branch = ?2
+                         ORDER BY id DESC LIMIT 1",
+                        params![project_id, branch],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match &latest {
+                    None if !allow_first => {
+                        return Ok(AutoTrigger::Skipped("never deployed; deploy it once by hand first"))
+                    }
+                    Some(Some(seen)) if seen == sha => {
+                        return Ok(AutoTrigger::Skipped("this commit already has a deploy"))
+                    }
+                    _ => {}
                 }
-                Some(Some(seen)) if seen == sha => {
-                    return Ok(AutoTrigger::Skipped("this commit already has a deploy"))
+                // A queued deploy has not cloned yet, so it will pick up the branch tip anyway.
+                let queued: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM deploys WHERE project_id = ?1 AND branch = ?2 AND status = ?3
+                         ORDER BY id DESC LIMIT 1",
+                        params![project_id, branch, status::QUEUED],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = queued {
+                    tx.execute("UPDATE deploys SET commit_sha = ?2 WHERE id = ?1", params![id, sha])?;
+                    return Ok(AutoTrigger::Skipped("a deploy is already queued and will pick this up"));
                 }
-                _ => {}
-            }
-            // A queued deploy has not cloned yet, so it will pick up the branch tip anyway.
-            let queued: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM deploys WHERE project_id = ?1 AND branch = ?2 AND status = ?3
-                     ORDER BY id DESC LIMIT 1",
-                    params![project_id, branch, status::QUEUED],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = queued {
-                tx.execute("UPDATE deploys SET commit_sha = ?2 WHERE id = ?1", params![id, sha])?;
-                tx.commit()?;
-                return Ok(AutoTrigger::Skipped("a deploy is already queued and will pick this up"));
-            }
-            tx.execute(
-                "INSERT INTO deploys (project_id, branch, commit_sha, status, source, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![project_id, branch, sha, status::QUEUED, source, now()],
-            )?;
-            let id = tx.last_insert_rowid();
-            tx.commit()?;
-            Ok(AutoTrigger::Created(id))
+                let id = tx.insert_id(
+                    "INSERT INTO deploys (project_id, branch, commit_sha, status, source, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![project_id, branch, sha, status::QUEUED, source, now()],
+                )?;
+                Ok(AutoTrigger::Created(id))
+            })
         })
     }
 
@@ -345,8 +348,8 @@ impl Db {
             let mut stmt =
                 c.prepare(&format!("SELECT {PROJECT_COLS} FROM projects ORDER BY name"))?;
             Ok(stmt
-                .query_map([], project_row)?
-                .collect::<rusqlite::Result<_>>()?)
+                .query_map((), project_row)?
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -389,23 +392,19 @@ impl Db {
     /// counts for the same instant can never overwrite each other's columns.
     pub fn record_metrics(&self, points: &[(String, MetricPoint)]) -> Result<()> {
         self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO metrics_1m
-                       (scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct,
-                        req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p50_ms, p95_ms)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                )?;
+            c.transaction(|tx| {
                 for (scope, p) in points {
-                    stmt.execute(params![
-                        scope, p.ts, p.cpu, p.mem_bytes, p.load_pct, p.mem_pct, p.disk_pct,
-                        p.req, p.s2xx, p.s3xx, p.s4xx, p.s5xx, p.limited, p.bytes_out, p.span_s, p.p50_ms, p.p95_ms
-                    ])?;
+                    tx.execute(
+                        &format!("INSERT INTO metrics_1m ({METRIC_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                                  ON CONFLICT (scope, ts) DO UPDATE SET {METRIC_UPDATE}"),
+                        params![
+                            scope, p.ts, p.cpu, p.mem_bytes, p.load_pct, p.mem_pct, p.disk_pct,
+                            p.req, p.s2xx, p.s3xx, p.s4xx, p.s5xx, p.limited, p.bytes_out, p.span_s, p.p50_ms, p.p95_ms
+                        ],
+                    )?;
                 }
-            }
-            tx.commit()?;
-            Ok(())
+                Ok(())
+            })
         })
     }
 
@@ -441,7 +440,7 @@ impl Db {
                         p95_ms: r.get(15)?,
                     })
                 })?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -454,7 +453,7 @@ impl Db {
                 "SELECT ts, SUM(req), SUM(s5xx), MAX(span_s)
                  FROM (SELECT ts, req, s5xx, span_s FROM metrics_15m WHERE ts >= ?1 AND scope LIKE 'p:%'
                        UNION ALL
-                       SELECT ts, req, s5xx, span_s FROM metrics_1m WHERE ts >= ?1 AND scope LIKE 'p:%')
+                       SELECT ts, req, s5xx, span_s FROM metrics_1m WHERE ts >= ?1 AND scope LIKE 'p:%') AS m
                  WHERE req IS NOT NULL AND span_s > 0
                  GROUP BY ts ORDER BY ts",
             )?;
@@ -464,7 +463,7 @@ impl Db {
                     let (req, errs): (i64, Option<i64>) = (r.get(1)?, r.get(2)?);
                     Ok((r.get(0)?, req as f64 / span * 60.0, errs.unwrap_or(0) as f64 / span * 60.0))
                 })?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -485,15 +484,15 @@ impl Db {
                 "SELECT scope, SUM(req), SUM(s2xx), SUM(s3xx), SUM(s4xx), SUM(s5xx), SUM(limited),
                         SUM(bytes_out), SUM(span_s), MAX(p95_ms)
                  FROM (SELECT scope, req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p95_ms
-                         FROM metrics_15m WHERE ts >= ?1 AND scope LIKE 'p:%' AND (?2 IS NULL OR scope = ?2)
+                         FROM metrics_15m WHERE ts >= ?1 AND scope LIKE 'p:%' AND (CAST(?2 AS TEXT) IS NULL OR scope = ?2)
                        UNION ALL
                        SELECT scope, req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p95_ms
-                         FROM metrics_1m WHERE ts >= ?1 AND scope LIKE 'p:%' AND (?2 IS NULL OR scope = ?2))
+                         FROM metrics_1m WHERE ts >= ?1 AND scope LIKE 'p:%' AND (CAST(?2 AS TEXT) IS NULL OR scope = ?2)) AS m
                  GROUP BY scope",
             )?;
             Ok(stmt
                 .query_map(params![since_ts, scope], |r| {
-                    let n = |i: usize| -> rusqlite::Result<i64> { Ok(r.get::<_, Option<i64>>(i)?.unwrap_or(0)) };
+                    let n = |i: usize| -> crate::sql::Result<i64> { Ok(r.get::<Option<i64>>(i)?.unwrap_or(0)) };
                     Ok(RequestTotals {
                         scope: r.get(0)?,
                         req: n(1)?,
@@ -503,11 +502,11 @@ impl Db {
                         s5xx: n(5)?,
                         limited: n(6)?,
                         bytes_out: n(7)?,
-                        span_s: r.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
+                        span_s: r.get::<Option<f64>>(8)?.unwrap_or(0.0),
                         worst_p95_ms: r.get(9)?,
                     })
                 })?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -527,21 +526,20 @@ impl Db {
         const BUCKET: i64 = 900;
         let cutoff = (now_ts - keep_raw_secs).div_euclid(BUCKET) * BUCKET;
         self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            tx.execute(
-                "INSERT OR REPLACE INTO metrics_15m
-                   (scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct,
-                    req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p50_ms, p95_ms)
-                 SELECT scope, (ts / ?1) * ?1, AVG(cpu), CAST(AVG(mem_bytes) AS INTEGER),
-                        AVG(load_pct), AVG(mem_pct), AVG(disk_pct),
-                        SUM(req), SUM(s2xx), SUM(s3xx), SUM(s4xx), SUM(s5xx), SUM(limited),
-                        SUM(bytes_out), SUM(span_s), AVG(p50_ms), MAX(p95_ms)
-                 FROM metrics_1m WHERE ts < ?2 GROUP BY scope, (ts / ?1) * ?1",
-                params![BUCKET, cutoff],
-            )?;
-            let removed = tx.execute("DELETE FROM metrics_1m WHERE ts < ?1", [cutoff])?;
-            tx.commit()?;
-            Ok(removed)
+            c.transaction(|tx| {
+                tx.execute(
+                    &format!("INSERT INTO metrics_15m ({METRIC_COLS})
+                     SELECT scope, (ts / ?1) * ?1, AVG(cpu), CAST(AVG(mem_bytes) AS BIGINT),
+                            AVG(load_pct), AVG(mem_pct), AVG(disk_pct),
+                            CAST(SUM(req) AS BIGINT), CAST(SUM(s2xx) AS BIGINT), CAST(SUM(s3xx) AS BIGINT),
+                            CAST(SUM(s4xx) AS BIGINT), CAST(SUM(s5xx) AS BIGINT), CAST(SUM(limited) AS BIGINT),
+                            CAST(SUM(bytes_out) AS BIGINT), SUM(span_s), AVG(p50_ms), MAX(p95_ms)
+                     FROM metrics_1m WHERE ts < ?2 GROUP BY scope, (ts / ?1) * ?1
+                     ON CONFLICT (scope, ts) DO UPDATE SET {METRIC_UPDATE}"),
+                    params![BUCKET, cutoff],
+                )?;
+                Ok(tx.execute("DELETE FROM metrics_1m WHERE ts < ?1", [cutoff])?)
+            })
         })
     }
 
@@ -564,54 +562,59 @@ impl Db {
     /// Write one tick's route samples (for any number of projects) in one transaction.
     pub fn record_route_metrics(&self, samples: &[(i64, RouteSample)]) -> Result<()> {
         self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO route_metrics
-                       (project_id, route, ts, span_s, req, s2xx, s3xx, s4xx, s5xx, limited,
-                        upstream_errors, bytes_out, p50_ms, p95_ms)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                )?;
+            c.transaction(|tx| {
                 for (project, s) in samples {
-                    stmt.execute(params![
-                        project, s.route, s.ts, s.span_s, s.req, s.s2xx, s.s3xx, s.s4xx, s.s5xx, s.limited,
-                        s.upstream_errors, s.bytes_out, s.p50_ms, s.p95_ms
-                    ])?;
+                    tx.execute(
+                        "INSERT INTO route_metrics
+                           (project_id, route, ts, span_s, req, s2xx, s3xx, s4xx, s5xx, limited,
+                            upstream_errors, bytes_out, p50_ms, p95_ms)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                         ON CONFLICT (project_id, route, ts) DO UPDATE SET
+                            span_s = excluded.span_s, req = excluded.req, s2xx = excluded.s2xx,
+                            s3xx = excluded.s3xx, s4xx = excluded.s4xx, s5xx = excluded.s5xx,
+                            limited = excluded.limited, upstream_errors = excluded.upstream_errors,
+                            bytes_out = excluded.bytes_out, p50_ms = excluded.p50_ms, p95_ms = excluded.p95_ms",
+                        params![
+                            project, s.route, s.ts, s.span_s, s.req, s.s2xx, s.s3xx, s.s4xx, s.s5xx, s.limited,
+                            s.upstream_errors, s.bytes_out, s.p50_ms, s.p95_ms
+                        ],
+                    )?;
                 }
-            }
-            tx.commit()?;
-            Ok(())
+                Ok(())
+            })
         })
     }
 
     /// A project's routes over the window starting at `since_ts`, busiest first.
     pub fn route_totals(&self, project: i64, since_ts: i64, limit: i64) -> Result<Vec<RouteTotals>> {
         self.with(|c| {
-            let mut stmt = c.prepare_cached(
-                "SELECT route, SUM(req), SUM(s2xx) + SUM(s3xx), SUM(s4xx) - SUM(limited), SUM(limited),
-                        SUM(s5xx), SUM(upstream_errors), SUM(bytes_out),
-                        SUM(p50_ms * req) / NULLIF(SUM(CASE WHEN p50_ms IS NULL THEN 0 ELSE req END), 0),
+            Ok(c.query_all(
+                "SELECT route, CAST(SUM(req) AS BIGINT), CAST(SUM(s2xx) + SUM(s3xx) AS BIGINT),
+                        CAST(SUM(s4xx) - SUM(limited) AS BIGINT), CAST(SUM(limited) AS BIGINT),
+                        CAST(SUM(s5xx) AS BIGINT), CAST(SUM(upstream_errors) AS BIGINT),
+                        CAST(SUM(bytes_out) AS BIGINT),
+                        CAST(SUM(p50_ms * req) / NULLIF(SUM(CASE WHEN p50_ms IS NULL THEN 0 ELSE req END), 0) AS DOUBLE PRECISION),
                         MAX(p95_ms)
                  FROM route_metrics WHERE project_id = ?1 AND ts >= ?2
                  GROUP BY route
                  ORDER BY SUM(req) DESC, route ASC
                  LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![project, since_ts, limit], |r| {
-                Ok(RouteTotals {
-                    route: r.get(0)?,
-                    req: r.get(1)?,
-                    served: r.get(2)?,
-                    client_errors: r.get::<_, i64>(3)?.max(0),
-                    limited: r.get(4)?,
-                    s5xx: r.get(5)?,
-                    upstream_errors: r.get(6)?,
-                    bytes_out: r.get(7)?,
-                    p50_ms: r.get(8)?,
-                    p95_ms: r.get(9)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                params![project, since_ts, limit],
+                |r| {
+                    Ok(RouteTotals {
+                        route: r.get(0)?,
+                        req: r.get(1)?,
+                        served: r.get(2)?,
+                        client_errors: r.get::<i64>(3)?.max(0),
+                        limited: r.get(4)?,
+                        s5xx: r.get(5)?,
+                        upstream_errors: r.get(6)?,
+                        bytes_out: r.get(7)?,
+                        p50_ms: r.get(8)?,
+                        p95_ms: r.get(9)?,
+                    })
+                },
+            )?)
         })
     }
 
@@ -632,13 +635,13 @@ impl Db {
                    ON c.project_id = m.project_id AND c.ts = m.mts",
             )?;
             Ok(stmt
-                .query_map([], |r| {
+                .query_map((), |r| {
                     Ok((
-                        r.get::<_, i64>(0)?,
-                        Check { ts: r.get(1)?, ok: r.get::<_, i64>(2)? != 0, status: r.get(3)?, latency_ms: r.get(4)? },
+                        r.get::<i64>(0)?,
+                        Check { ts: r.get(1)?, ok: r.get::<i64>(2)? != 0, status: r.get(3)?, latency_ms: r.get(4)? },
                     ))
                 })?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -649,9 +652,9 @@ impl Db {
                 "SELECT {DEPLOY_COLS} FROM deploys WHERE id IN (SELECT MAX(id) FROM deploys GROUP BY project_id)"
             ))?;
             Ok(stmt
-                .query_map([], deploy_row)?
+                .query_map((), deploy_row)?
                 .map(|d| d.map(|d| (d.project_id, d)))
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -663,9 +666,9 @@ impl Db {
             let marks = vec!["?"; ids.len()].join(",");
             let mut stmt = c.prepare(&format!("SELECT {DEPLOY_COLS} FROM deploys WHERE id IN ({marks})"))?;
             Ok(stmt
-                .query_map(rusqlite::params_from_iter(ids.iter()), deploy_row)?
+                .query_map(params_from_iter(ids.iter()), deploy_row)?
                 .map(|d| d.map(|d| (d.id, d)))
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -684,8 +687,8 @@ impl Db {
                 "SELECT parent_id, COUNT(*) FROM projects WHERE parent_id IS NOT NULL GROUP BY parent_id",
             )?;
             Ok(stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize)))?
-                .collect::<rusqlite::Result<_>>()?)
+                .query_map((), |r| Ok((r.get::<i64>(0)?, r.get::<i64>(1)? as usize)))?
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -706,18 +709,18 @@ impl Db {
         self.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT ts, ok, status, latency_ms FROM checks WHERE project_id = ?1
-                 ORDER BY ts DESC, rowid DESC LIMIT ?2",
+                 ORDER BY ts DESC, id DESC LIMIT ?2",
             )?;
             Ok(stmt
                 .query_map(params![project_id, limit], |r| {
                     Ok(Check {
                         ts: r.get(0)?,
-                        ok: r.get::<_, i64>(1)? != 0,
+                        ok: r.get::<i64>(1)? != 0,
                         status: r.get(2)?,
                         latency_ms: r.get(3)?,
                     })
                 })?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -742,15 +745,17 @@ impl Db {
     /// is new and should be announced; `None` means it was already open.
     pub fn open_alert(&self, kind: &str, scope: &str, project_id: Option<i64>, message: &str) -> Result<Option<Alert>> {
         self.with(|c| {
-            let changed = c.execute(
-                "INSERT OR IGNORE INTO alerts (kind, scope, project_id, message, state, started_at)
-                 VALUES (?1, ?2, ?3, ?4, 'firing', ?5)",
+            // The unique index on firing alerts turns a second open into "nothing inserted".
+            let changed = c.query_all(
+                "INSERT INTO alerts (kind, scope, project_id, message, state, started_at)
+                 VALUES (?1, ?2, ?3, ?4, 'firing', ?5) ON CONFLICT DO NOTHING RETURNING id",
                 params![kind, scope, project_id, message, now()],
+                |r| r.get::<i64>(0),
             )?;
-            if changed == 0 {
-                return Ok(None);
+            match changed.first() {
+                Some(id) => Ok(Some(alert_by_id(c, *id)?)),
+                None => Ok(None),
             }
-            Ok(Some(alert_by_id(c, c.last_insert_rowid())?))
         })
     }
 
@@ -778,7 +783,7 @@ impl Db {
             let mut stmt = c.prepare(&format!(
                 "SELECT {ALERT_COLS} FROM alerts WHERE state = 'firing' ORDER BY started_at DESC"
             ))?;
-            Ok(stmt.query_map([], alert_row)?.collect::<rusqlite::Result<_>>()?)
+            Ok(stmt.query_map((), alert_row)?.collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -787,7 +792,7 @@ impl Db {
             let mut stmt = c.prepare(&format!(
                 "SELECT {ALERT_COLS} FROM alerts ORDER BY id DESC LIMIT ?1"
             ))?;
-            Ok(stmt.query_map([limit], alert_row)?.collect::<rusqlite::Result<_>>()?)
+            Ok(stmt.query_map([limit], alert_row)?.collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -849,7 +854,7 @@ impl Db {
         self.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT id, ts, actor, ip, action, target, detail FROM audit
-                 WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
+                 WHERE (CAST(?1 AS BIGINT) IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
             )?;
             Ok(stmt
                 .query_map(params![before, limit.clamp(1, 500)], |r| {
@@ -863,7 +868,7 @@ impl Db {
                         detail: r.get(6)?,
                     })
                 })?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -886,27 +891,27 @@ impl Db {
     /// names the owner; nothing is changed in that case.
     pub fn set_project_domains(&self, project_id: i64, domains: &[String]) -> Result<()> {
         self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            tx.execute("DELETE FROM domains WHERE project_id = ?1", [project_id])?;
-            for d in domains {
-                let owner: Option<String> = tx
-                    .query_row(
-                        "SELECT p.name FROM domains d JOIN projects p ON p.id = d.project_id
-                         WHERE d.domain = ?1 AND d.project_id != ?2",
+            c.transaction(|tx| {
+                tx.execute("DELETE FROM domains WHERE project_id = ?1", [project_id])?;
+                for d in domains {
+                    let owner: Option<String> = tx
+                        .query_row(
+                            "SELECT p.name FROM domains d JOIN projects p ON p.id = d.project_id
+                             WHERE d.domain = ?1 AND d.project_id != ?2",
+                            params![d, project_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(owner) = owner {
+                        bail!("domain `{d}` is already used by project `{owner}`");
+                    }
+                    tx.execute(
+                        "INSERT INTO domains (domain, project_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
                         params![d, project_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(owner) = owner {
-                    bail!("domain `{d}` is already used by project `{owner}`");
+                    )?;
                 }
-                tx.execute(
-                    "INSERT OR IGNORE INTO domains (domain, project_id) VALUES (?1, ?2)",
-                    params![d, project_id],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
+                Ok(())
+            })
         })
     }
 
@@ -916,7 +921,7 @@ impl Db {
                 c.prepare("SELECT domain FROM domains WHERE project_id = ?1 ORDER BY domain")?;
             Ok(stmt
                 .query_map([project_id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -925,8 +930,8 @@ impl Db {
         self.with(|c| {
             let mut stmt = c.prepare("SELECT domain, project_id FROM domains")?;
             Ok(stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?)
+                .query_map((), |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -934,12 +939,11 @@ impl Db {
 
     pub fn create_deploy(&self, project_id: i64, branch: &str, source: &str) -> Result<i64> {
         self.with(|c| {
-            c.execute(
+            Ok(c.insert_id(
                 "INSERT INTO deploys (project_id, branch, status, source, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![project_id, branch, status::QUEUED, source, now()],
-            )?;
-            Ok(c.last_insert_rowid())
+            )?)
         })
     }
 
@@ -961,7 +965,7 @@ impl Db {
             ))?;
             Ok(stmt
                 .query_map(params![project_id, limit], deploy_row)?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -977,7 +981,7 @@ impl Db {
                     params![project_id, status::LIVE, status::SUPERSEDED],
                     deploy_row,
                 )?
-                .collect::<rusqlite::Result<_>>()?)
+                .collect::<crate::sql::Result<_>>()?)
         })
     }
 
@@ -985,7 +989,7 @@ impl Db {
         self.with(|c| {
             c.execute(
                 "UPDATE deploys SET status = ?2,
-                     started_at = COALESCE(started_at, CASE WHEN ?2 = 'cloning' THEN ?3 END)
+                     started_at = COALESCE(started_at, CASE WHEN ?2 = 'cloning' THEN CAST(?3 AS BIGINT) END)
                  WHERE id = ?1",
                 params![id, new_status, now()],
             )?;
@@ -1031,29 +1035,29 @@ impl Db {
     /// Returns the previous live deploy id, if any.
     pub fn promote_deploy(&self, project_id: i64, deploy_id: i64) -> Result<Option<i64>> {
         self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            let previous: Option<i64> = tx.query_row(
-                "SELECT current_deploy_id FROM projects WHERE id = ?1",
-                [project_id],
-                |r| r.get(0),
-            )?;
-            let t = now();
-            if let Some(prev) = previous.filter(|p| *p != deploy_id) {
-                tx.execute(
-                    "UPDATE deploys SET status = ?2, pid = NULL, port = NULL WHERE id = ?1",
-                    params![prev, status::SUPERSEDED],
+            c.transaction(|tx| {
+                let previous: Option<i64> = tx.query_row(
+                    "SELECT current_deploy_id FROM projects WHERE id = ?1",
+                    [project_id],
+                    |r| r.get(0),
                 )?;
-            }
-            tx.execute(
-                "UPDATE deploys SET status = ?2, error = NULL, finished_at = ?3 WHERE id = ?1",
-                params![deploy_id, status::LIVE, t],
-            )?;
-            tx.execute(
-                "UPDATE projects SET current_deploy_id = ?2 WHERE id = ?1",
-                params![project_id, deploy_id],
-            )?;
-            tx.commit()?;
-            Ok(previous.filter(|p| *p != deploy_id))
+                let t = now();
+                if let Some(prev) = previous.filter(|p| *p != deploy_id) {
+                    tx.execute(
+                        "UPDATE deploys SET status = ?2, pid = NULL, port = NULL WHERE id = ?1",
+                        params![prev, status::SUPERSEDED],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE deploys SET status = ?2, error = NULL, finished_at = ?3 WHERE id = ?1",
+                    params![deploy_id, status::LIVE, t],
+                )?;
+                tx.execute(
+                    "UPDATE projects SET current_deploy_id = ?2 WHERE id = ?1",
+                    params![project_id, deploy_id],
+                )?;
+                Ok(previous.filter(|p| *p != deploy_id))
+            })
         })
     }
 
@@ -1087,7 +1091,7 @@ mod tests {
 
     #[test]
     fn project_and_deploy_lifecycle() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/tmp/r", "main").unwrap();
         assert!(db.create_project("api", "/tmp/r", "main").is_err());
 
@@ -1107,7 +1111,7 @@ mod tests {
 
     #[test]
     fn domains_are_unique_across_projects() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let a = db.create_project("a", "/r", "main").unwrap();
         let b = db.create_project("b", "/r", "main").unwrap();
         db.set_project_domains(a, &["x.example.com".into(), "y.example.com".into()]).unwrap();
@@ -1127,7 +1131,7 @@ mod tests {
 
     #[test]
     fn auto_deploys_are_deduplicated_atomically() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/r", "main").unwrap();
         let sha = |c: char| c.to_string().repeat(40);
 
@@ -1168,7 +1172,7 @@ mod tests {
 
     #[test]
     fn previews_belong_to_their_parent() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let parent = db.create_project("shop", "/r", "main").unwrap();
         let a = db.create_preview(parent, "shop-feature-a", "/r", "feature/a").unwrap();
         let b = db.create_preview(parent, "shop-feature-b", "/r", "feature/b").unwrap();
@@ -1199,7 +1203,7 @@ mod tests {
 
     #[test]
     fn the_webhook_secret_never_serializes() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/r", "main").unwrap();
         db.set_webhook_secret(p, "super-secret-value").unwrap();
         db.set_preview_settings(p, true, Some("pv.example.com"), 5, "KEY=preview-only-secret", true).unwrap();
@@ -1212,7 +1216,7 @@ mod tests {
 
     #[test]
     fn at_most_one_alert_fires_per_kind_and_scope() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/r", "main").unwrap();
         let scope = format!("p:{p}");
         let first = db.open_alert("down", &scope, Some(p), "api is down").unwrap().expect("new");
@@ -1243,7 +1247,7 @@ mod tests {
 
     #[test]
     fn metrics_roll_up_into_15_minute_averages_idempotently() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let day = 86_400;
         let t0 = 1_000_000_i64 / 900 * 900; // a bucket boundary
         // Bucket A (t0..t0+900): four raw samples, one with no CPU reading.
@@ -1272,7 +1276,7 @@ mod tests {
 
         // A bucket still inside the raw window is not touched, even though part of it is older
         // than the cutoff: the cutoff is aligned down to a bucket boundary.
-        let db2 = Db::open_in_memory().unwrap();
+        let db2 = Db::open_test().unwrap();
         db2.record_metric("p:1", &sample(t0 + 10, Some(1.0), None)).unwrap();
         db2.record_metric("p:1", &sample(t0 + 600, Some(3.0), None)).unwrap();
         assert_eq!(db2.rollup_metrics(t0 + 400 + day, day).unwrap(), 0, "the bucket is not complete yet");
@@ -1286,7 +1290,7 @@ mod tests {
 
     #[test]
     fn request_counters_roll_up_as_sums_and_worst_p95_and_totals_come_from_one_query() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let t0 = 1_000_000_i64 / 900 * 900;
         let req = |ts: i64, req: i64, errs: i64, limited: i64, p50: f64, p95: f64| MetricPoint {
             ts, req: Some(req), s2xx: Some(req - errs - limited), s4xx: Some(limited), s5xx: Some(errs),
@@ -1320,7 +1324,7 @@ mod tests {
 
     #[test]
     fn bulk_dashboard_queries_agree_with_the_per_project_ones() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let a = db.create_project("a", "/r", "main").unwrap();
         let b = db.create_project("b", "/r", "main").unwrap();
         let prev = db.create_preview(a, "a-x", "/r", "x").unwrap();
@@ -1364,7 +1368,7 @@ mod tests {
     fn one_row_per_scope_per_tick_keeps_every_column() {
         // The failure this guards against: two inserts for the same (scope, ts), the second
         // replacing the first and wiping its columns.
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let both = MetricPoint { ts: 500, cpu: Some(12.0), mem_bytes: Some(1000), req: Some(7), s2xx: Some(7), ..Default::default() };
         db.record_metrics(&[("p:1".into(), both)]).unwrap();
         let got = db.metrics_since("p:1", 0).unwrap();
@@ -1377,7 +1381,7 @@ mod tests {
 
     #[test]
     fn recent_metrics_are_newest_first_and_ranges_respect_since() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         for i in 0..5 {
             db.record_metric("host", &MetricPoint { ts: 1000 + i * 60, load_pct: Some(i as f64), ..Default::default() }).unwrap();
         }
@@ -1391,7 +1395,7 @@ mod tests {
 
     #[test]
     fn checks_and_uptime_counts() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/r", "main").unwrap();
         for ok in [true, true, false, true] {
             db.record_check(p, ok, ok.then_some(200), Some(12)).unwrap();
@@ -1410,7 +1414,7 @@ mod tests {
 
     #[test]
     fn settings_upsert() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         assert_eq!(db.get_setting("k").unwrap(), None);
         db.set_setting("k", "1").unwrap();
         db.set_setting("k", "2").unwrap();
@@ -1421,7 +1425,7 @@ mod tests {
 
     #[test]
     fn audit_log_records_pages_and_prunes() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         for i in 0..5 {
             db.audit("admin", "10.0.0.1", "deploy.trigger", &format!("app-{i}"), "manual").unwrap();
         }
@@ -1445,7 +1449,7 @@ mod tests {
 
     #[test]
     fn sessions_expire() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let u = db.create_user("admin", "hash").unwrap();
         db.create_session("live", u, 3600).unwrap();
         db.create_session("dead", u, -10).unwrap();
@@ -1456,7 +1460,7 @@ mod tests {
 
     #[test]
     fn interrupted_deploys_fail() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/tmp/r", "main").unwrap();
         let d = db.create_deploy(p, "main", "manual").unwrap();
         db.set_deploy_status(d, status::BUILDING).unwrap();
@@ -1473,7 +1477,7 @@ mod tests {
 
     #[test]
     fn route_totals_split_served_from_not_served_and_order_by_traffic() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/tmp/r", "main").unwrap();
         let q = db.create_project("web", "/tmp/s", "main").unwrap();
         db.record_route_metrics(&[
@@ -1506,7 +1510,7 @@ mod tests {
 
     #[test]
     fn route_samples_are_pruned_and_removed_with_their_project() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/tmp/r", "main").unwrap();
         db.record_route_metrics(&[(p, route_sample("GET /a", 100, 1, 1, 0, 0, 0)), (p, route_sample("GET /a", 500, 1, 1, 0, 0, 0))]).unwrap();
         assert_eq!(db.prune_route_metrics(300).unwrap(), 1);
