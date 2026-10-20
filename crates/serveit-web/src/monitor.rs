@@ -4,11 +4,11 @@
 use crate::alerts::{self, AlertSettings, Event};
 use crate::logs;
 use crate::state::AppState;
-use serveit_core::models::{Alert, MetricPoint, Plan, Project};
+use serveit_core::models::{Alert, MetricPoint, Plan, Project, RouteSample};
 use serveit_core::util::now;
 use serveit_proxy::Snapshot;
 use serveit_run::health;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
@@ -19,6 +19,8 @@ const CHECKS_KEEP_SECS: i64 = 30 * 24 * 3600;
 const ALERTS_KEEP_SECS: i64 = 90 * 24 * 3600;
 
 const RAW_METRICS_KEEP_SECS: i64 = 24 * 3600;
+/// Per-route samples are only kept for a day: there can be many routes per project.
+const ROUTE_METRICS_KEEP_SECS: i64 = 24 * 3600;
 const METRICS_KEEP_SECS: i64 = 30 * 24 * 3600;
 /// Host samples over the threshold, in a row, before a resource alert fires.
 const SUSTAINED: usize = 3;
@@ -51,6 +53,7 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
 /// records what happened since, and when that tick was.
 struct Sampler {
     prev: HashMap<i64, Snapshot>,
+    prev_routes: HashMap<(i64, String), Snapshot>,
     last: Instant,
     /// serveit's own cumulative CPU seconds at the previous tick.
     own_cpu: Option<(Instant, f64)>,
@@ -58,7 +61,7 @@ struct Sampler {
 
 impl Sampler {
     fn new() -> Self {
-        Self { prev: HashMap::new(), last: Instant::now(), own_cpu: None }
+        Self { prev: HashMap::new(), prev_routes: HashMap::new(), last: Instant::now(), own_cpu: None }
     }
 }
 
@@ -78,6 +81,53 @@ fn request_columns(point: &mut MetricPoint, delta: &Snapshot, span_s: f64) {
     point.p95_ms = delta.quantile_ms(0.95);
 }
 
+/// What each route did since the previous tick: one sample for every route that saw a request.
+/// `now` is replaced into `prev` so the next tick diffs against this one; projects that no longer
+/// exist are dropped (their rows would also be refused by the database).
+fn route_samples(
+    prev: &mut HashMap<(i64, String), Snapshot>,
+    now: Vec<(i64, Vec<(String, Snapshot)>)>,
+    known: &HashSet<i64>,
+    ts: i64,
+    span_s: f64,
+) -> Vec<(i64, RouteSample)> {
+    let empty = Snapshot::default();
+    let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    let mut out = Vec::new();
+    let mut next = HashMap::new();
+    for (project, routes) in now {
+        if !known.contains(&project) {
+            continue;
+        }
+        for (route, snap) in routes {
+            let delta = snap.since(prev.get(&(project, route.clone())).unwrap_or(&empty));
+            if delta.requests > 0 {
+                out.push((
+                    project,
+                    RouteSample {
+                        route: route.clone(),
+                        ts,
+                        span_s,
+                        req: n(delta.requests),
+                        s2xx: n(delta.s2xx),
+                        s3xx: n(delta.s3xx),
+                        s4xx: n(delta.s4xx),
+                        s5xx: n(delta.s5xx),
+                        limited: n(delta.limited),
+                        upstream_errors: n(delta.upstream_errors),
+                        bytes_out: n(delta.bytes_out),
+                        p50_ms: delta.quantile_ms(0.50),
+                        p95_ms: delta.quantile_ms(0.95),
+                    },
+                ));
+            }
+            next.insert((project, route), snap);
+        }
+    }
+    *prev = next;
+    out
+}
+
 /// Record what each live app and the host are using, and how many requests each served, since
 /// the previous tick. One row per project holding every figure, written in one transaction.
 async fn sample_metrics(state: &AppState, sampler: &mut Sampler) {
@@ -92,9 +142,11 @@ async fn sample_metrics_at(state: &AppState, sampler: &mut Sampler, ts: i64) {
     let counters: HashMap<i64, Snapshot> = state.proxy.snapshots().into_iter().collect();
     let empty = Snapshot::default();
     let mut batch: Vec<(String, MetricPoint)> = Vec::new();
+    let mut known: HashSet<i64> = HashSet::new();
 
     match state.db.list_projects() {
         Ok(projects) => {
+            known.extend(projects.iter().map(|p| p.id));
             for project in projects {
                 // Resources only for what the proxy is serving (same rule as the uptime checks)...
                 let stats = match project.current_deploy_id {
@@ -120,6 +172,12 @@ async fn sample_metrics_at(state: &AppState, sampler: &mut Sampler, ts: i64) {
     }
     // Replaced wholesale: counters of deleted projects drop out instead of accumulating.
     sampler.prev = counters;
+    let routes = route_samples(&mut sampler.prev_routes, state.proxy.route_snapshots(), &known, ts, span_s);
+    if !routes.is_empty() {
+        if let Err(e) = state.db.record_route_metrics(&routes) {
+            tracing::error!("recording route metrics: {e:#}");
+        }
+    }
 
     // serveit's own footprint, so the System page can show what the dashboard itself costs.
     if let Some((cpu_secs, rss)) = serveit_run::stats::self_stats() {
@@ -333,6 +391,9 @@ async fn housekeeping(state: &AppState, last_audit_prune: &mut Option<Instant>) 
         if let Err(e) = state.db.prune_metrics(now() - METRICS_KEEP_SECS) {
             tracing::error!("pruning old metrics: {e:#}");
         }
+        if let Err(e) = state.db.prune_route_metrics(now() - ROUTE_METRICS_KEEP_SECS) {
+            tracing::error!("pruning route metrics: {e:#}");
+        }
     }
 }
 
@@ -476,6 +537,45 @@ mod tests {
         assert!(!sampler.prev.contains_key(&served));
         // The host is sampled alongside, in the same transaction.
         assert!(!state.db.metrics_since("host", 0).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sampler_records_per_route_deltas_and_ignores_deleted_projects() {
+        let state = test_state();
+        let api = state.db.create_project("api", "/r", "main").unwrap();
+        let gone = state.db.create_project("gone", "/r", "main").unwrap();
+        state.proxy.set_hosts([("a.test".to_string(), api), ("g.test".to_string(), gone)].into());
+        state.proxy.set_upstream(api, Some(serveit_proxy::Upstream::new(1, 1)), None);
+        state.proxy.set_upstream(gone, Some(serveit_proxy::Upstream::new(2, 2)), None);
+        let routes = state.proxy.route_stats_of(api).unwrap();
+        let orders = routes.get("GET", "/orders/1");
+        let health = routes.get("GET", "/health");
+        for _ in 0..5 {
+            orders.record(200, 3_000);
+        }
+        orders.record(500, 80_000);
+        health.record(200, 500);
+        state.proxy.route_stats_of(gone).unwrap().get("GET", "/x").record(200, 100);
+        // The project row disappears while the proxy still has its counters: nothing may fail.
+        state.db.delete_project(gone).unwrap();
+
+        let mut sampler = Sampler::new();
+        sample_metrics_at(&state, &mut sampler, 2_000).await;
+        let totals = state.db.route_totals(api, 0, 10).unwrap();
+        assert_eq!(totals.iter().map(|t| (t.route.as_str(), t.req)).collect::<Vec<_>>(), [("GET /orders/:id", 6), ("GET /health", 1)]);
+        assert_eq!((totals[0].served, totals[0].s5xx), (5, 1));
+        assert!(totals[0].p95_ms.unwrap() >= 80.0);
+        assert!(state.db.route_totals(gone, 0, 10).unwrap().is_empty());
+
+        // Only what happened since the last tick is stored, and a quiet route stores nothing.
+        for _ in 0..3 {
+            health.record(200, 400);
+        }
+        sampler.last -= Duration::from_secs(60);
+        sample_metrics_at(&state, &mut sampler, 2_060).await;
+        let totals = state.db.route_totals(api, 2_050, 10).unwrap();
+        assert_eq!(totals.iter().map(|t| (t.route.as_str(), t.req)).collect::<Vec<_>>(), [("GET /health", 3)], "a delta of 3, and /orders was quiet");
+        assert_eq!(state.db.route_totals(api, 0, 10).unwrap().iter().find(|t| t.route == "GET /health").unwrap().req, 4);
     }
 
     #[test]

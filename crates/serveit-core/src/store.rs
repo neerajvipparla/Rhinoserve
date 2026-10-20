@@ -1,7 +1,7 @@
 //! Queries. All of them are plain functions on [`Db`] so callers never see SQL.
 
 use crate::db::Db;
-use crate::models::{Alert, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, User, status};
+use crate::models::{Alert, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, RouteSample, RouteTotals, User, status};
 use crate::util::now;
 use anyhow::{Result, bail};
 use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
@@ -555,6 +555,72 @@ impl Db {
             c.execute("DELETE FROM metrics_15m WHERE scope = ?1", [scope])?;
             Ok(())
         })
+    }
+
+    // ---- per-route request metrics ----
+
+    /// Write one tick's route samples (for any number of projects) in one transaction.
+    pub fn record_route_metrics(&self, samples: &[(i64, RouteSample)]) -> Result<()> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                for (project, s) in samples {
+                    tx.execute(
+                        "INSERT INTO route_metrics
+                           (project_id, route, ts, span_s, req, s2xx, s3xx, s4xx, s5xx, limited,
+                            upstream_errors, bytes_out, p50_ms, p95_ms)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                         ON CONFLICT (project_id, route, ts) DO UPDATE SET
+                            span_s = excluded.span_s, req = excluded.req, s2xx = excluded.s2xx,
+                            s3xx = excluded.s3xx, s4xx = excluded.s4xx, s5xx = excluded.s5xx,
+                            limited = excluded.limited, upstream_errors = excluded.upstream_errors,
+                            bytes_out = excluded.bytes_out, p50_ms = excluded.p50_ms, p95_ms = excluded.p95_ms",
+                        params![
+                            project, s.route, s.ts, s.span_s, s.req, s.s2xx, s.s3xx, s.s4xx, s.s5xx, s.limited,
+                            s.upstream_errors, s.bytes_out, s.p50_ms, s.p95_ms
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// A project's routes over the window starting at `since_ts`, busiest first.
+    pub fn route_totals(&self, project: i64, since_ts: i64, limit: i64) -> Result<Vec<RouteTotals>> {
+        self.with(|c| {
+            Ok(c.query_all(
+                "SELECT route, CAST(SUM(req) AS BIGINT), CAST(SUM(s2xx) + SUM(s3xx) AS BIGINT),
+                        CAST(SUM(s4xx) - SUM(limited) AS BIGINT), CAST(SUM(limited) AS BIGINT),
+                        CAST(SUM(s5xx) AS BIGINT), CAST(SUM(upstream_errors) AS BIGINT),
+                        CAST(SUM(bytes_out) AS BIGINT),
+                        CAST(SUM(p50_ms * req) / NULLIF(SUM(CASE WHEN p50_ms IS NULL THEN 0 ELSE req END), 0) AS DOUBLE PRECISION),
+                        MAX(p95_ms)
+                 FROM route_metrics WHERE project_id = ?1 AND ts >= ?2
+                 GROUP BY route
+                 ORDER BY SUM(req) DESC, route ASC
+                 LIMIT ?3",
+                params![project, since_ts, limit],
+                |r| {
+                    Ok(RouteTotals {
+                        route: r.get(0)?,
+                        req: r.get(1)?,
+                        served: r.get(2)?,
+                        client_errors: r.get::<i64>(3)?.max(0),
+                        limited: r.get(4)?,
+                        s5xx: r.get(5)?,
+                        upstream_errors: r.get(6)?,
+                        bytes_out: r.get(7)?,
+                        p50_ms: r.get(8)?,
+                        p95_ms: r.get(9)?,
+                    })
+                },
+            )?)
+        })
+    }
+
+    /// Drop route samples older than `before_ts`.
+    pub fn prune_route_metrics(&self, before_ts: i64) -> Result<usize> {
+        self.with(|c| Ok(c.execute("DELETE FROM route_metrics WHERE ts < ?1", [before_ts])?))
     }
 
     // ---- bulk reads for the dashboard (a fixed number of queries however many projects) ----
@@ -1400,5 +1466,56 @@ mod tests {
         db.set_deploy_status(d, status::BUILDING).unwrap();
         assert_eq!(db.fail_interrupted().unwrap(), 1);
         assert_eq!(db.get_deploy(d).unwrap().unwrap().status, status::FAILED);
+    }
+    fn route_sample(route: &str, ts: i64, req: i64, served: i64, e404: i64, limited: i64, e5xx: i64) -> RouteSample {
+        RouteSample {
+            route: route.into(), ts, span_s: 60.0, req, s2xx: served, s3xx: 0,
+            s4xx: e404 + limited, s5xx: e5xx, limited, upstream_errors: e5xx.min(1), bytes_out: served * 100,
+            p50_ms: Some(2.0), p95_ms: Some(10.0 + ts as f64),
+        }
+    }
+
+    #[test]
+    fn route_totals_split_served_from_not_served_and_order_by_traffic() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/tmp/r", "main").unwrap();
+        let q = db.create_project("web", "/tmp/s", "main").unwrap();
+        db.record_route_metrics(&[
+            (p, route_sample("GET /orders/:id", 100, 50, 40, 6, 3, 1)),
+            (p, route_sample("GET /health", 100, 10, 10, 0, 0, 0)),
+            (q, route_sample("GET /", 100, 7, 7, 0, 0, 0)),
+        ])
+        .unwrap();
+        db.record_route_metrics(&[(p, route_sample("GET /orders/:id", 160, 30, 30, 0, 0, 0))]).unwrap();
+
+        let totals = db.route_totals(p, 0, 10).unwrap();
+        assert_eq!(totals.iter().map(|t| t.route.as_str()).collect::<Vec<_>>(), ["GET /orders/:id", "GET /health"]);
+        let orders = &totals[0];
+        assert_eq!((orders.req, orders.served, orders.client_errors, orders.limited, orders.s5xx), (80, 70, 6, 3, 1));
+        assert_eq!(orders.served + orders.client_errors + orders.limited + orders.s5xx, orders.req, "every request is in exactly one bucket");
+        assert_eq!(orders.p50_ms, Some(2.0));
+        assert_eq!(orders.p95_ms, Some(170.0), "the worst interval p95");
+        assert_eq!(orders.bytes_out, 7000);
+
+        // Windows, limits and project isolation.
+        assert_eq!(db.route_totals(p, 150, 10).unwrap().len(), 1, "only the later interval is in the window");
+        assert_eq!(db.route_totals(p, 0, 1).unwrap().len(), 1);
+        assert_eq!(db.route_totals(q, 0, 10).unwrap()[0].route, "GET /");
+        assert!(db.route_totals(999, 0, 10).unwrap().is_empty());
+
+        // Re-recording the same tick replaces it rather than doubling it.
+        db.record_route_metrics(&[(q, route_sample("GET /", 100, 9, 9, 0, 0, 0))]).unwrap();
+        assert_eq!(db.route_totals(q, 0, 10).unwrap()[0].req, 9);
+    }
+
+    #[test]
+    fn route_samples_are_pruned_and_removed_with_their_project() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/tmp/r", "main").unwrap();
+        db.record_route_metrics(&[(p, route_sample("GET /a", 100, 1, 1, 0, 0, 0)), (p, route_sample("GET /a", 500, 1, 1, 0, 0, 0))]).unwrap();
+        assert_eq!(db.prune_route_metrics(300).unwrap(), 1);
+        assert_eq!(db.route_totals(p, 0, 10).unwrap()[0].req, 1);
+        db.delete_project(p).unwrap();
+        assert!(db.route_totals(p, 0, 10).unwrap().is_empty(), "history goes with the project");
     }
 }

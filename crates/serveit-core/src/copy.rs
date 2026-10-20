@@ -25,6 +25,11 @@ pub const TABLES: &[(&str, &[&str], &str)] = &[
         "id",
     ),
     ("domains", &["domain", "project_id"], "domain"),
+    (
+        "route_metrics",
+        &["project_id", "route", "ts", "span_s", "req", "s2xx", "s3xx", "s4xx", "s5xx", "limited", "upstream_errors", "bytes_out", "p50_ms", "p95_ms"],
+        "project_id, route, ts",
+    ),
     ("audit", &["id", "ts", "actor", "ip", "action", "target", "detail"], "id"),
     ("checks", &["id", "project_id", "ts", "ok", "status", "latency_ms"], "id"),
     (
@@ -110,6 +115,7 @@ mod tests {
         db.record_check(pv, false, None, None).unwrap();
         db.open_alert("down", &format!("p:{pv}"), Some(pv), "down").unwrap();
         db.set_setting("k", "v").unwrap();
+        db.record_route_metrics(&[(p, crate::models::RouteSample { route: "GET /orders/:id".into(), ts: 100, span_s: 60.0, req: 5, s2xx: 4, s5xx: 1, p50_ms: Some(2.0), p95_ms: Some(9.0), ..Default::default() })]).unwrap();
         db.record_metric("p:1", &MetricPoint { ts: 100, cpu: Some(1.5), mem_bytes: Some(5_000_000_000), req: Some(7), span_s: Some(60.0), ..Default::default() }).unwrap();
         db.record_metric("host", &MetricPoint { ts: 100, load_pct: Some(3.0), ..Default::default() }).unwrap();
         db.rollup_metrics(100 + 10 * 86_400, 86_400).unwrap();

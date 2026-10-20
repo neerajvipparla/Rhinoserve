@@ -180,3 +180,40 @@ pub struct Plan {
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
 }
+
+/// What one route of a project did in one sampling interval.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouteSample {
+    pub route: String,
+    pub ts: i64,
+    pub span_s: f64,
+    pub req: i64,
+    pub s2xx: i64,
+    pub s3xx: i64,
+    pub s4xx: i64,
+    pub s5xx: i64,
+    pub limited: i64,
+    pub upstream_errors: i64,
+    pub bytes_out: i64,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+}
+
+/// One route's totals over a window. "Served" is a 2xx or 3xx; "not served" is what the rate
+/// limiter refused (`limited`) plus 5xx (`s5xx`, which includes `upstream_errors`); every other 4xx
+/// is the client's error (`client_errors`, a 404 for instance).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct RouteTotals {
+    pub route: String,
+    pub req: i64,
+    pub served: i64,
+    pub client_errors: i64,
+    pub limited: i64,
+    pub s5xx: i64,
+    pub upstream_errors: i64,
+    pub bytes_out: i64,
+    /// Request-weighted mean of the intervals' medians.
+    pub p50_ms: Option<f64>,
+    /// The worst interval p95 in the window.
+    pub p95_ms: Option<f64>,
+}
