@@ -458,9 +458,12 @@ Where the code differs from, or narrows, the design above:
     PostgreSQL's NUMERIC (what `SUM`/`AVG` return), and caches prepared statements per connection
     so a query costs one network round trip. Each backend has its own schema because the types
     differ (SQLite's INTEGER is 64-bit, PostgreSQL's 32-bit, so every integer there is BIGINT;
-    usernames are matched with `lower()` on both). **A schema change is two edits**: append to
-    `MIGRATIONS` in `db.rs` and to `MIGRATIONS` in `pg.rs`; a test compares the tables and columns
-    of the two and fails if they drift.
+    usernames are matched with `lower()` on both). **A schema change is a new file in each of
+    `crates/serveit-core/migrations/sqlite/` and `.../postgres/`** (`NNNN_what_it_does.sql`,
+    embedded into the binary by `build.rs` and applied automatically at startup, never by hand; see
+    `migrations/README.md`). The build rejects gaps and misnamed files, a test pins every file's
+    SHA-256 in `migrations/CHECKSUMS` so a released migration cannot be edited, and a test compares
+    the tables and columns of the two databases and fails if they drift.
   - **Connection.** One connection used by one caller at a time, as with SQLite. The blocking
     `postgres` client runs its own runtime and panics inside an async one, so every operation runs
     on a short-lived scoped thread, after `block_in_place` when the caller is a worker of the
