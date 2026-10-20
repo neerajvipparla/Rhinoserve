@@ -306,6 +306,86 @@ async fn counts_every_outcome_against_the_right_project() {
     assert!(b.bytes_out >= 4 * "app b".len() as u64, "bytes served are counted: {}", b.bytes_out);
 }
 
+fn route_snap(proxy: &Arc<Proxy>, project: i64, route: &str) -> Snapshot {
+    let all = proxy.route_snapshots().into_iter().find(|(id, _)| *id == project).map(|(_, r)| r).unwrap_or_default();
+    all.into_iter().find(|(name, _)| name == route).unwrap_or_else(|| panic!("no counters for {route}")).1
+}
+
+#[tokio::test]
+async fn counts_served_and_unserved_requests_per_route() {
+    let proxy = Proxy::new("http");
+    let addr = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("a.test", 1), ("lim.test", 2), ("dead.test", 3), ("idle.test", 4)]));
+    proxy.set_upstream(1, Some(Upstream::new(10, spawn_app("a").await)), None);
+    proxy.set_upstream(2, Some(Upstream::new(20, spawn_app("lim").await)), Some(RateLimit { requests_per_second: 1, burst: 2 }));
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    proxy.set_upstream(3, Some(Upstream::new(30, closed)), None);
+    proxy.set_upstream(4, None, None);
+
+    for _ in 0..3 {
+        fetch(addr, "a.test", "GET", "/", "", b"").await;
+    }
+    fetch(addr, "a.test", "POST", "/len?x=1", "", b"12345").await;
+    fetch(addr, "a.test", "POST", "/len", "", b"1").await;
+    // Two different ids of an unknown route are one route, and they are 404s, not served.
+    for id in [11, 12, 13] {
+        assert_eq!(fetch(addr, "a.test", "GET", &format!("/orders/{id}"), "", b"").await.0, 404);
+    }
+    // The rate limit is per project; the 429s are attributed to the route that was refused.
+    for _ in 0..4 {
+        fetch(addr, "lim.test", "GET", "/", "", b"").await;
+    }
+    for _ in 0..2 {
+        fetch(addr, "dead.test", "GET", "/api/v1/ping", "", b"").await;
+    }
+    fetch(addr, "idle.test", "GET", "/", "", b"").await;
+
+    let home = route_snap(&proxy, 1, "GET /");
+    assert_eq!((home.requests, home.s2xx, home.s4xx, home.s5xx), (3, 3, 0, 0));
+    let post = route_snap(&proxy, 1, "POST /len");
+    assert_eq!((post.requests, post.s2xx), (2, 2), "the query string does not make a new route");
+    assert!(post.bytes_out > 0);
+    let orders = route_snap(&proxy, 1, "GET /orders/:id");
+    assert_eq!((orders.requests, orders.s2xx, orders.s4xx), (3, 0, 3), "3 ids, 1 route, 0 served");
+
+    let limited = route_snap(&proxy, 2, "GET /");
+    assert_eq!((limited.requests, limited.s2xx, limited.limited), (4, 2, 2), "{limited:?}");
+    let dead = route_snap(&proxy, 3, "GET /api/v1/ping");
+    assert_eq!((dead.requests, dead.s5xx, dead.upstream_errors), (2, 2, 2));
+    let idle = route_snap(&proxy, 4, "GET /");
+    assert_eq!((idle.requests, idle.s5xx), (1, 1), "a project with no release still counts the route");
+
+    // Per-route totals add up to the project's: nothing is lost or double counted.
+    for project in [1, 2, 3, 4] {
+        let sum: u64 = proxy.route_snapshots().into_iter().find(|(id, _)| *id == project).unwrap().1.iter().map(|(_, s)| s.requests).sum();
+        assert_eq!(sum, snap_of(&proxy, project).requests, "project {project}");
+    }
+    assert!(proxy.route_stats_of(1).is_some() && proxy.route_stats_of(99).is_none());
+    proxy.remove_project(1);
+    assert!(proxy.route_snapshots().iter().all(|(id, _)| *id != 1), "a deleted project's routes go with it");
+}
+
+#[tokio::test]
+async fn a_scan_of_random_paths_cannot_grow_the_route_table() {
+    let proxy = Proxy::new("http");
+    let addr = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("a.test", 1)]));
+    proxy.set_upstream(1, Some(Upstream::new(10, spawn_app("a").await)), None);
+    for i in 0..(routes::MAX_ROUTES + 40) {
+        // Distinct, letters-only names: each is its own route until the cap is reached.
+        let name: String = [i / 26, i % 26].iter().map(|&c| (b'a' + c as u8) as char).collect();
+        fetch(addr, "a.test", "GET", &format!("/scan-{name}"), "", b"").await;
+    }
+    let routes = proxy.route_stats_of(1).unwrap();
+    assert_eq!(routes.len(), routes::MAX_ROUTES, "capped");
+    let snaps = routes.snapshots();
+    assert_eq!(snaps.last().unwrap().0, routes::OTHER);
+    assert_eq!(snaps.iter().map(|(_, s)| s.requests).sum::<u64>(), (routes::MAX_ROUTES + 40) as u64, "every request is still counted");
+}
+
 #[tokio::test]
 async fn counters_survive_a_redeploy_swap_and_bytes_match_what_clients_got() {
     let proxy = Proxy::new("http");

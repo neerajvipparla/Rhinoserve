@@ -412,6 +412,19 @@ Where the code differs from, or narrows, the design above:
     with SUM for counts and MAX for p95. The dashboard shows totals and a traffic chart; the project
     page shows requests/min, error rate, rate-limited count, p50/p95 and throughput;
     `/system` shows serveit's own CPU and memory. JSON: `/api/v1/proxy/stats`.
+  - **Per-route metrics:** inside each project the proxy also counts by route. A path is collapsed
+    into a pattern (`/orders/42` and `/orders/97` are both `GET /orders/:id`: numbers, UUIDs, hex
+    hashes, hashes inside file names and long opaque tokens become `:id`; at most 8 segments are
+    kept; unusual HTTP methods share `OTHER`). Each pattern has the same lock-free counters as a
+    project, so a request is counted twice with a few relaxed atomic adds and no allocation: the
+    pattern is built in a stack buffer and looked up by `&str`. A project tracks at most 64 patterns;
+    later ones go to `(other)` without taking a write lock, so a scanner probing random paths
+    cannot grow memory. The sampler stores each tick's per-route deltas (only for routes that saw
+    traffic) in `route_metrics`, kept 24 hours. The project page has a Routes table (1h/6h/24h):
+    requests, served (2xx/3xx), rate limited, server errors, client errors (other 4xx) and p50/p95;
+    JSON at `/api/v1/projects/{id}/routes`. "Not served" means rate limited plus server errors.
+    Cost measured with `scripts/bench.sh`: proxying a fast app went from 45.9 to 46.6 µs of CPU per
+    request with unchanged throughput.
   - **Dashboard UI:** server-rendered with maud and one embedded stylesheet (`ui.css`, served
     cached as `/static/app.css?v=<hash>`). It follows the Rust/UI (shadcn) design language: its
     oklch tokens, cards, badges, tables and buttons, light and dark by `prefers-color-scheme`.

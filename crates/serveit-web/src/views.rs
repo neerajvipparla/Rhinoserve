@@ -5,7 +5,7 @@ use crate::alerts::{AlertSettings, mask_url};
 use crate::charts::{self, Series};
 use crate::ui::{self, Nav, alert, badge, card, card_flush, empty, fmt_bytes, fmt_count, fmt_ms, fmt_pct_of, fmt_rate, icon, page, page_head, stat, status_badge};
 use maud::{Markup, PreEscaped, html};
-use serveit_core::models::{Alert, AuditEntry, Check, Deploy, Project, RateLimit, RequestTotals, status};
+use serveit_core::models::{Alert, AuditEntry, Check, Deploy, Project, RateLimit, RequestTotals, RouteTotals, status};
 use serveit_core::util::fmt_ts;
 use std::collections::HashSet;
 
@@ -249,6 +249,9 @@ pub struct ProjectPage<'a> {
     /// Requests over the last 24 hours.
     pub totals: Option<&'a RequestTotals>,
     pub rate_limit: Option<RateLimit>,
+    /// Busiest routes over the last `route_hours` hours.
+    pub routes: &'a [RouteTotals],
+    pub route_hours: i64,
 }
 
 pub fn project(v: &ProjectPage) -> Markup {
@@ -295,6 +298,7 @@ pub fn project(v: &ProjectPage) -> Markup {
             }
             (stats_row(v))
             (traffic_card(v))
+            (routes_card(v))
             (uptime_card(v))
 
             (card_flush("Deploys", html! {}, html! {
@@ -410,6 +414,55 @@ fn traffic_card(v: &ProjectPage) -> Markup {
             }))
         }
     }
+}
+
+/// Requests per route: what each endpoint served and what it did not. Served is a 2xx/3xx; not
+/// served is rate limited plus server errors; other 4xx (a 404, say) are the client's.
+fn routes_card(v: &ProjectPage) -> Markup {
+    let windows = [1, 6, 24];
+    let actions = html! {
+        @for h in windows {
+            a.btn.sm.ghost href=(format!("/projects/{}?routes={h}", v.project.id)) aria-current=[(h == v.route_hours).then_some("true")] { (h) "h" }
+        }
+    };
+    card_flush("Routes", actions, html! {
+        @if v.routes.is_empty() {
+            div.empty { "No requests in the last " (v.route_hours) " hour(s). Routes appear here once the proxy serves traffic for this project." }
+        } @else {
+            div.table-wrap {
+                table {
+                    thead { tr {
+                        th { "Route" } th.num { "Requests" } th.num { "Served" } th.num { "Rate limited" }
+                        th.num { "Server errors" } th.num { "Client errors" } th.num { "p50" } th.num { "p95" }
+                    } }
+                    tbody {
+                        @for r in v.routes {
+                            @let (method, path) = r.route.split_once(' ').unwrap_or(("", &r.route));
+                            @let failing = r.req > 0 && r.s5xx * 20 > r.req; // over 5% server errors
+                            tr {
+                                td {
+                                    @if !method.is_empty() { span.badge.outline { (method) } " " }
+                                    code { (path) }
+                                }
+                                td.num { (fmt_count(r.req)) }
+                                td.num { (fmt_count(r.served)) " " span.muted { "(" (fmt_pct_of(r.served, r.req)) ")" } }
+                                td.num { (fmt_count(r.limited)) }
+                                td.num style=(if failing { "color:var(--destructive);font-weight:600" } else { "" }) { (fmt_count(r.s5xx)) }
+                                td.num { (fmt_count(r.client_errors)) }
+                                td.num { (r.p50_ms.map_or("—".into(), fmt_ms)) }
+                                td.num { (r.p95_ms.map_or("—".into(), fmt_ms)) }
+                            }
+                        }
+                    }
+                }
+            }
+            p.help style="padding:12px 16px" {
+                "Ids in paths are grouped, so " code { "/orders/42" } " counts under " code { "/orders/:id" } ". "
+                "Served is a 2xx or 3xx; not served is rate limited plus server errors; other 4xx (such as a 404) are client errors. "
+                "A project tracks up to 64 routes; the rest are counted under " code { "(other)" } ". Kept for 24 hours."
+            }
+        }
+    })
 }
 
 fn uptime_card(v: &ProjectPage) -> Markup {
