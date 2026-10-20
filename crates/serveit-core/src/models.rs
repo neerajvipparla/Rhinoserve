@@ -9,6 +9,8 @@ pub mod status {
     pub const SUPERSEDED: &str = "superseded";
     pub const FAILED: &str = "failed";
     pub const STOPPED: &str = "stopped";
+    /// Abandoned by the user while it was still being built or started.
+    pub const CANCELLED: &str = "cancelled";
 
     /// In-flight states: the deploy task is (or should be) running.
     pub fn is_active(s: &str) -> bool {
@@ -17,7 +19,7 @@ pub mod status {
 
     /// The log for this deploy will not grow any more.
     pub fn is_terminal(s: &str) -> bool {
-        matches!(s, LIVE | SUPERSEDED | FAILED | STOPPED)
+        matches!(s, LIVE | SUPERSEDED | FAILED | STOPPED | CANCELLED)
     }
 }
 
@@ -165,6 +167,14 @@ pub struct Deploy {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+}
+
+impl Deploy {
+    /// Taken down by the user rather than by a failure. A relaunch that failed after a restart
+    /// is also `stopped`, but records why, so only this one stays down across restarts.
+    pub fn stopped_on_purpose(&self) -> bool {
+        self.status == status::STOPPED && self.error.is_none()
+    }
 }
 
 /// What to run for a release. Serialized into `deploys.plan` so a release can be

@@ -37,6 +37,7 @@ pub fn icon(name: &str) -> Markup {
         "back" => r#"<path d="m12 19-7-7 7-7M19 12H5"/>"#,
         "external" => r#"<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#,
         "play" => r#"<path d="m6 3 14 9-14 9z"/>"#,
+        "stop" => r#"<rect x="5" y="5" width="14" height="14" rx="2"/>"#,
         "undo" => r#"<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/>"#,
         "trash" => r#"<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#,
         "alert" => r#"<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>"#,

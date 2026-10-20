@@ -36,6 +36,9 @@ pub struct Inner {
     pub opts: Opts,
     /// One deploy (or delete/restart) at a time per project.
     project_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// The running task of each deploy that can still be cancelled, by deploy id. An entry goes
+    /// when the deploy finishes, or at the point it starts going live.
+    pub(crate) deploy_tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
     /// Serializes preview creation so two webhooks for one new branch make one preview.
     pub(crate) preview_lock: Mutex<()>,
     /// (window start, events) for audit entries anyone can cause without logging in.
@@ -56,6 +59,7 @@ impl AppState {
             proxy,
             opts,
             project_locks: Mutex::default(),
+            deploy_tasks: Mutex::default(),
             preview_lock: Mutex::default(),
             unauth_audit: Mutex::new((Instant::now(), 0)),
             login_failures: Mutex::default(),

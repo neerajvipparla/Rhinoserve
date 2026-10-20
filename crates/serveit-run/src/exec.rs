@@ -14,6 +14,19 @@ pub fn kill_group(pgid: i32, signal: i32) -> bool {
     unsafe { libc::killpg(pgid, signal) == 0 }
 }
 
+/// Kills a command's whole process group when dropped. A task that is cancelled (dropped at an
+/// await) would otherwise leave the build running: tokio's `kill_on_drop` only reaches the
+/// direct child, not the `npm` or `cargo` it started.
+struct GroupGuard(Option<i32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            kill_group(pgid, libc::SIGKILL);
+        }
+    }
+}
+
 pub fn append_log(log: &Path, msg: &str) {
     use std::io::Write;
     // The first line of a project's very first deploy is written before anything else has made
@@ -132,16 +145,19 @@ pub async fn run_logged(mut cmd: Command, log: &Path, timeout: Duration) -> Resu
         .kill_on_drop(true);
     let mut child = cmd.spawn().context("spawning command")?;
     let pgid = child.id().map(|p| p as i32);
+    let mut guard = GroupGuard(pgid);
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(status) => {
             let status = status?;
             // Reap anything the command left behind (backgrounded helpers, etc.).
+            guard.0 = None;
             if let Some(pgid) = pgid {
                 kill_group(pgid, libc::SIGKILL);
             }
             Ok(status)
         }
         Err(_) => {
+            guard.0 = None;
             if let Some(pgid) = pgid {
                 kill_group(pgid, libc::SIGKILL);
             }
@@ -160,9 +176,11 @@ pub async fn run_capture(mut cmd: Command, log: &Path, timeout: Duration) -> Res
         .process_group(0)
         .kill_on_drop(true);
     let child = cmd.spawn().context("spawning command")?;
+    let mut guard = GroupGuard(child.id().map(|p| p as i32));
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| anyhow::anyhow!("timed out after {}s", timeout.as_secs()))??;
+    guard.0 = None;
     if !output.status.success() {
         bail!("command exited with {}", output.status);
     }
@@ -198,6 +216,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_task_kills_everything_the_command_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("l.log");
+        let pidfile = dir.path().join("bg.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let (d, l) = (dir.path().to_path_buf(), log.clone());
+        let task = tokio::spawn(async move { run_shell(&script, &d, &[], &l, Duration::from_secs(60)).await });
+        let mut pid = None;
+        for _ in 0..100 {
+            if let Some(p) = std::fs::read_to_string(&pidfile).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+                pid = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = pid.expect("the command started");
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+        task.abort();
+        let _ = task.await;
+        for _ in 0..100 {
+            // SAFETY: as above.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the background process outlived its cancelled task");
     }
 
     #[test]
