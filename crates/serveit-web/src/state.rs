@@ -16,6 +16,8 @@ pub struct Opts {
     pub proxy_bind: Option<std::net::SocketAddr>,
     /// Serve the dashboard itself on this hostname through the proxy (normalized).
     pub dashboard_host: Option<String>,
+    /// How often to check auto-deploy projects' remotes for new commits. `None` disables polling.
+    pub poll_interval: Option<std::time::Duration>,
 }
 
 pub struct Inner {
@@ -26,6 +28,8 @@ pub struct Inner {
     pub opts: Opts,
     /// One deploy (or delete/restart) at a time per project.
     project_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes preview creation so two webhooks for one new branch make one preview.
+    pub(crate) preview_lock: Mutex<()>,
     /// username -> (failed attempts, window start)
     pub(crate) login_failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
@@ -42,6 +46,7 @@ impl AppState {
             proxy,
             opts,
             project_locks: Mutex::default(),
+            preview_lock: Mutex::default(),
             login_failures: Mutex::default(),
         }))
     }

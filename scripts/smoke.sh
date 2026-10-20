@@ -39,7 +39,7 @@ via_code() { curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" "$PROXY$2"; }
 
 start_server() {
   SERVEIT_SECRET_TEST=hunter2 "$BIN" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" serve --bind "127.0.0.1:$PORT" \
-    --proxy-bind "127.0.0.1:$PPORT" --dashboard-host dash.localhost >>"$WORK/server.log" 2>&1 &
+    --proxy-bind "127.0.0.1:$PPORT" --dashboard-host dash.localhost --poll-interval 2 >>"$WORK/server.log" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 50); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && return; sleep 0.1; done
   fail "server did not start"
@@ -292,11 +292,181 @@ if [ "$MODE" = system ]; then
   systemd-run --quiet --collect --unit=serveit-99999 sleep 1000 && pass "planted an orphan unit for the sweep" || fail "could not plant orphan"
 fi
 
+# ---- webhooks, polling, auto-deploy and branch previews ----
+# Own fixture and project, so nothing above is disturbed. The server polls every 2s.
+echo "auto-deploy"
+mkdir -p "$WORK/auto-app" && git -C "$WORK/auto-app" init -q -b main
+cat >"$WORK/auto-app/package.json" <<'EOF'
+{"name":"auto","version":"1.0.0","scripts":{"start":"node server.js"}}
+EOF
+write_app() { # label: a server that prints the label and the preview-only variable
+  cat >"$WORK/auto-app/server.js" <<EOF
+require('http').createServer((req, res) => {
+  if (req.url === '/env') res.end(JSON.stringify(process.env));
+  else res.end('auto $1 ' + (process.env.PREVIEW_ONLY || '-') + '\n');
+}).listen(process.env.PORT, '127.0.0.1');
+EOF
+}
+head_of() { git -C "$WORK/auto-app" rev-parse "$1"; }
+page() { curl -s -b "$JAR" -w '\n%{http_code}' "$BASE$1"; }
+proj_json() { api "/api/v1/projects/$1"; }
+deploy_count() { proj_json "$1" | json "len(d['deploys'])"; }
+latest() { proj_json "$1" | json "' '.join(str(x) for x in (d['deploys'][0]['id'], d['deploys'][0]['status'], d['deploys'][0]['source']))"; }
+project_id() { api /api/v1/projects | json "([p['id'] for p in d if p['name']=='$1'] or [''])[0]"; }
+wait_latest() { # project id, source, status: wait for the newest deploy to have this source and status
+  for _ in $(seq 1 240); do
+    set -- "$1" "$2" "$3" $(latest "$1")
+    [ "$6" = "$2" ] && [ "$5" = "$3" ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+wait_project() { # name -> id of the project once its newest deploy is live
+  for _ in $(seq 1 240); do
+    pid=$(project_id "$1")
+    if [ -n "$pid" ]; then
+      st=$(proj_json "$pid" | json "d['deploys'][0]['status'] if d['deploys'] else ''")
+      [ "$st" = live ] && { echo "$pid"; return 0; }
+      [ "$st" = failed ] && { echo "FAILED"; return 1; }
+    fi
+    sleep 0.5
+  done
+  echo TIMEOUT; return 1
+}
+sign() { python3 -c "import hmac,hashlib,sys; print('sha256='+hmac.new(sys.argv[1].encode(), sys.stdin.buffer.read(), hashlib.sha256).hexdigest())" "$1"; }
+hook() { # project event body [secret] -> "<response body> [<status>]"
+  local sig; sig=$(printf '%s' "$3" | sign "${4:-$SECRET}")
+  curl -s -w ' [%{http_code}]' -H "X-GitHub-Event: $2" -H "X-Hub-Signature-256: $sig" -H 'Content-Type: application/json' --data-binary "$3" "$BASE/hooks/github/$1"
+}
+push_body() { printf '{"ref":"refs/heads/%s","after":"%s"}' "$1" "$2"; }
+expect() { # description, actual, pattern
+  case "$2" in *$3*) pass "$1";; *) fail "$1 (got: $2)";; esac
+}
+
+write_app v1; commit "$WORK/auto-app" v1
+AID=$(create auto-app "$WORK/auto-app")
+set_domains "$AID" auto.localhost >/dev/null
+curl -s -b "$JAR" -o /dev/null --data-urlencode "env=PROD_SECRET=prod-only-value" -d "branch=main" "$BASE/projects/$AID/settings"
+AD1=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$AID/deploy" | json "d['deploy_id']")
+[ "$(wait_deploy "$AD1")" = live ] && via auto.localhost / | grep -q 'auto v1 -' && pass "first deploy by hand is live" || fail "auto-app first deploy failed"
+
+[ "$(post -d 'auto_deploy=on' "$BASE/projects/$AID/auto-deploy")" = 303 ] && pass "auto-deploy switched on" || fail "could not enable auto-deploy"
+SECRET=$(api "/projects/$AID" | python3 -c "import sys,re; print(re.search(r'id=\"webhook-secret\">([0-9a-f]+)<', sys.stdin.read()).group(1))")
+[ "${#SECRET}" = 64 ] && pass "a 64-character webhook secret was generated and shown on the project page" || fail "no webhook secret on the page"
+if { api /api/v1/projects; proj_json "$AID"; } | grep -qE "$SECRET|webhook_secret|prod-only-value"; then fail "a secret leaked through the JSON API"; else pass "neither the webhook secret nor the variables appear in the JSON API"; fi
+
+echo "webhook authentication"
+body=$(push_body main "$(head_of main)")
+expect "a wrong secret is rejected with 401" "$(hook "$AID" push "$body" wrong-secret)" '*\[401\]'
+expect "a missing signature header is rejected with 401" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H 'Content-Type: application/json' --data-binary "$body" "$BASE/hooks/github/$AID")" '*\[401\]'
+sig=$(printf '%s' "$body" | sign "$SECRET")
+expect "a valid signature over a different body is rejected" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H "X-Hub-Signature-256: $sig" -H 'Content-Type: application/json' --data-binary "${body}x" "$BASE/hooks/github/$AID")" '*\[401\]'
+expect "a project without a webhook secret is a 404" "$(hook "$SID" push "$body")" '*\[404\]'
+expect "an unknown project is a 404" "$(hook 99999 push "$body")" '*\[404\]'
+expect "a form-encoded delivery gets a 415 telling you what to change" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H "X-Hub-Signature-256: $sig" -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$body" "$BASE/hooks/github/$AID")" '*application/json*\[415\]'
+expect "ping answers pong" "$(hook "$AID" ping '{"zen":"hi"}')" '*pong*\[200\]'
+expect "other events are ignored" "$(hook "$AID" issues '{"action":"opened"}')" '*ignored*\[200\]'
+expect "a tag push is ignored" "$(hook "$AID" push "$(printf '{"ref":"refs/tags/v1","after":"%s"}' "$(head_of main)")")" '*not a branch push*'
+expect "a malformed commit id is ignored" "$(hook "$AID" push "$(push_body main not-a-sha)")" '*no valid commit id*'
+
+echo "push to main deploys"
+write_app v2; commit "$WORK/auto-app" v2
+V2=$(head_of main)
+out=$(hook "$AID" push "$(push_body main "$V2")")
+expect "a signed push to the deployed branch is accepted (202)" "$out" '*"deploying"*\[202\]'
+wait_latest "$AID" webhook live && pass "the webhook deploy went live" || fail "webhook deploy did not go live: $(latest "$AID")"
+via auto.localhost / | grep -q 'auto v2 -' && pass "the new commit is being served" || fail "v2 not served"
+proj_json "$AID" | json "d['deploys'][0]['commit_sha']" | grep -q "$V2" && pass "the deploy records the pushed commit" || fail "commit not recorded"
+n1=$(deploy_count "$AID")
+expect "redelivering the same push creates nothing" "$(hook "$AID" push "$(push_body main "$V2")")" '*already has a deploy*\[200\]'
+sleep 2; [ "$(deploy_count "$AID")" = "$n1" ] && pass "still $n1 deploys after the replay" || fail "replay created a deploy"
+
+echo "auto-deploy off"
+post -d '' "$BASE/projects/$AID/auto-deploy" >/dev/null
+write_app v3; commit "$WORK/auto-app" v3
+expect "a push is ignored while auto-deploy is off" "$(hook "$AID" push "$(push_body main "$(head_of main)")")" '*auto-deploy is off*\[200\]'
+sleep 6
+[ "$(deploy_count "$AID")" = "$n1" ] && via auto.localhost / | grep -q 'auto v2 -' && pass "neither the webhook nor the poller deployed it (still v2)" || fail "deployed while off"
+
+echo "polling"
+post -d 'auto_deploy=on' "$BASE/projects/$AID/auto-deploy" >/dev/null
+wait_latest "$AID" poll live && pass "the poller deployed a commit no webhook ever announced" || fail "poller did not deploy: $(latest "$AID")"
+via auto.localhost / | grep -q 'auto v3 -' && pass "and it is being served" || fail "v3 not served"
+
+echo "a failing commit is not retried forever"
+echo "process.exit(1)" >"$WORK/auto-app/server.js"; commit "$WORK/auto-app" broken
+wait_latest "$AID" poll failed && pass "the poller tried the broken commit once and it failed its health gate" || fail "broken commit not attempted: $(latest "$AID")"
+nb=$(deploy_count "$AID"); sleep 9
+[ "$(deploy_count "$AID")" = "$nb" ] && pass "no further deploys over 4+ poll intervals ($nb in total)" || fail "the failing commit was redeployed: $nb -> $(deploy_count "$AID")"
+via auto.localhost / | grep -q 'auto v3 -' && pass "production kept serving the last good release" || fail "production lost its release"
+write_app v4; commit "$WORK/auto-app" v4
+wait_latest "$AID" poll live && via auto.localhost / | grep -q 'auto v4 -' && pass "pushing a fix deploys it" || fail "fix not deployed"
+
+echo "branch previews"
+for b in feature/x feature/y feature/z; do
+  git -C "$WORK/auto-app" checkout -q -b "$b"
+  write_app "PREVIEW-${b#feature/}"; commit "$WORK/auto-app" "branch $b"
+  git -C "$WORK/auto-app" checkout -q main
+done
+expect "a push to another branch is ignored while previews are off" "$(hook "$AID" push "$(push_body feature/x "$(head_of feature/x)")")" '*previews are off*'
+curl -s -b "$JAR" -o /dev/null --data-urlencode 'preview_env=PREVIEW_ONLY=from-preview-env' \
+  -d 'previews_enabled=on&preview_domain=pv.localhost&max_previews=2' "$BASE/projects/$AID/previews/settings"
+[ "$(post -d 'previews_enabled=on&preview_domain=not%20a%20domain&max_previews=2&preview_env=' "$BASE/projects/$AID/previews/settings")" = 400 ] && pass "an invalid preview domain is rejected" || fail "bad preview domain accepted"
+[ "$(post -d 'previews_enabled=on&preview_domain=pv.localhost&max_previews=99&preview_env=' "$BASE/projects/$AID/previews/settings")" = 400 ] && pass "an out-of-range preview limit is rejected" || fail "bad limit accepted"
+out=$(hook "$AID" push "$(push_body feature/x "$(head_of feature/x)")")
+expect "a push to a new branch creates a preview" "$out" '*auto-app-feature-x*"deploying"*\[202\]'
+XID=$(wait_project auto-app-feature-x) && pass "preview auto-app-feature-x is live" || fail "preview did not go live: $XID"
+expect "a preview has no webhook endpoint of its own (404)" "$(hook "$XID" push "$(push_body feature/x "$(head_of feature/x)")")" '*\[404\]'
+PX=feature-x-auto-app.pv.localhost
+via "$PX" / | grep -q 'auto PREVIEW-x from-preview-env' && pass "the preview serves its own branch at $PX, with the preview variables" || fail "preview content wrong: $(via "$PX" /)"
+via auto.localhost / | grep -q 'auto v4 -' && pass "production is unaffected by the preview" || fail "production changed"
+via "$PX" /env | python3 -c "import sys,json; e=json.load(sys.stdin); assert 'PROD_SECRET' not in e and e['PREVIEW_ONLY']=='from-preview-env'" \
+  && pass "the preview does NOT see production's variables" || fail "preview can see PROD_SECRET"
+via auto.localhost /env | python3 -c "import sys,json; e=json.load(sys.stdin); assert e['PROD_SECRET']=='prod-only-value' and 'PREVIEW_ONLY' not in e" \
+  && pass "(control) production still has its own variable and not the preview's" || fail "production env wrong"
+out=$(page /); echo "$out" | grep -q 'auto-app' && ! echo "$out" | grep -q 'auto-app-feature-x' && echo "$out" | grep -q '+1 preview' \
+  && pass "the dashboard lists the project with '+1 preview', not the preview itself" || fail "dashboard shows previews wrongly"
+
+echo "opt in to production variables"
+git -C "$WORK/auto-app" checkout -q feature/x; echo "// touch" >>"$WORK/auto-app/server.js"; commit "$WORK/auto-app" "x again"; git -C "$WORK/auto-app" checkout -q main
+curl -s -b "$JAR" -o /dev/null --data-urlencode 'preview_env=PREVIEW_ONLY=from-preview-env' \
+  -d 'previews_enabled=on&preview_domain=pv.localhost&max_previews=2&preview_inherit_env=on' "$BASE/projects/$AID/previews/settings"
+expect "pushing to an existing preview redeploys that preview" "$(hook "$AID" push "$(push_body feature/x "$(head_of feature/x)")")" '*auto-app-feature-x*"deploying"*\[202\]'
+wait_latest "$XID" webhook live || fail "preview redeploy: $(latest "$XID")"
+via "$PX" /env | python3 -c "import sys,json; e=json.load(sys.stdin); assert e['PROD_SECRET']=='prod-only-value' and e['PREVIEW_ONLY']=='from-preview-env'" \
+  && pass "with the opt-in on, the preview gets production's variables too (its own values still win)" || fail "inherit opt-in did not apply"
+
+echo "preview limit and cleanup"
+sleep 1
+[ "$(post -d 'branch=feature/y' "$BASE/projects/$AID/previews")" = 303 ] && pass "a branch can be deployed as a preview by hand" || fail "manual preview failed"
+YID=$(wait_project auto-app-feature-y) && pass "preview auto-app-feature-y is live" || fail "y preview: $YID"
+[ "$(post -d 'branch=--evil' "$BASE/projects/$AID/previews")" = 400 ] && pass "an invalid branch name is rejected" || fail "bad branch accepted"
+post -d 'branch=feature/z' "$BASE/projects/$AID/previews" >/dev/null
+ZID=$(wait_project auto-app-feature-z) && pass "preview auto-app-feature-z is live (3 created, limit 2)" || fail "z preview: $ZID"
+for _ in $(seq 1 60); do [ "$(via_code "$PX" /)" = 404 ] && break; sleep 0.5; done
+[ "$(via_code "$PX" /)" = 404 ] && [ -z "$(project_id auto-app-feature-x)" ] && pass "the least recently active preview (feature/x) was evicted and its route is gone" || fail "oldest preview not evicted"
+[ -n "$(project_id auto-app-feature-y)" ] && [ -n "$ZID" ] && pass "the newer previews are kept" || fail "wrong previews evicted"
+expect "deleting a branch removes its preview" "$(hook "$AID" push "$(printf '{"ref":"refs/heads/feature/y","after":"%040d","deleted":true}' 0)")" '*removing-preview*\[202\]'
+for _ in $(seq 1 60); do [ -z "$(project_id auto-app-feature-y)" ] && break; sleep 0.5; done
+[ -z "$(project_id auto-app-feature-y)" ] && [ "$(via_code feature-y-auto-app.pv.localhost /)" = 404 ] && pass "preview y is gone after its branch was deleted" || fail "preview y survived branch deletion"
+
+echo "deleting a project removes its previews"
+ZPORT=$(deploy_port "$(proj_json "$ZID" | json "d['project']['current_deploy_id']")")
+post "$BASE/projects/$AID/delete" >/dev/null
+[ -z "$(project_id auto-app)" ] && [ -z "$(project_id auto-app-feature-z)" ] && pass "parent and preview rows are gone" || fail "rows left behind"
+port_open "$ZPORT" && fail "the preview's app is still running" || pass "the preview's process was stopped"
+[ "$(via_code feature-z-auto-app.pv.localhost /)" = 404 ] && [ "$(via_code auto.localhost /)" = 404 ] && pass "all their routes are gone" || fail "routes survived"
+[ ! -d "$DATA/projects/$ZID" ] && [ ! -d "$DATA/projects/$AID" ] && pass "their files were removed" || fail "files left behind"
+if [ "$MODE" = system ]; then
+  if id "sv-$ZID" >/dev/null 2>&1 || id "sv-$AID" >/dev/null 2>&1; then fail "project users left behind"; else pass "their system users were removed"; fi
+fi
+
 # ---- the server-rendered UI and the live log stream ----
 echo "ui"
 page() { curl -s -b "$JAR" -w '\n%{http_code}' "$BASE$1"; }
 out=$(page /); [ "${out##*$'\n'}" = 200 ] && echo "$out" | grep -q 'node-app' && echo "$out" | grep -q 'static-app' \
-  && pass "dashboard lists the projects" || fail "dashboard page wrong"
+  && echo "$out" | grep -q "http://node.localhost:$PPORT" && echo "$out" | grep -q 'rel="icon"' \
+  && pass "dashboard lists the projects, links their domains, and declares a favicon" || fail "dashboard page wrong"
 out=$(page "/projects/$NID"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | grep -q 'Deploy main' && echo "$out" | grep -q 'GREETING=hello world' \
   && echo "$out" | grep -q 'node.localhost' && echo "$out" | grep -q "Served at" && echo "$out" | grep -q "Roll back" \
   && pass "project page shows deploys, variables, domains and a rollback button" || fail "project page wrong"

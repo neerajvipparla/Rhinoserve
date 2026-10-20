@@ -39,6 +39,21 @@ pub struct Project {
     pub env: String,
     pub current_deploy_id: Option<i64>,
     pub created_at: i64,
+    /// HMAC key for GitHub webhooks. Never serialized: it must not leave through the JSON API.
+    #[serde(skip)]
+    pub webhook_secret: Option<String>,
+    /// Set on a branch preview: the production project it belongs to.
+    pub parent_id: Option<i64>,
+    pub previews_enabled: bool,
+    /// Previews are served at `<label>.<preview_domain>`.
+    pub preview_domain: Option<String>,
+    pub max_previews: u32,
+    /// Variables every preview gets (and, if enabled, on top of production's).
+    #[serde(skip)]
+    pub preview_env: String,
+    /// Also give previews the production variables. Off by default: a preview runs whatever
+    /// anyone pushed to a branch and must not see production secrets unless asked to.
+    pub preview_inherit_env: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]

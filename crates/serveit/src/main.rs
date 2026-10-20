@@ -60,6 +60,10 @@ enum Command {
         /// Also serve the dashboard through the proxy on this hostname.
         #[arg(long, env = "SERVEIT_DASHBOARD_HOST", requires = "proxy_bind")]
         dashboard_host: Option<String>,
+        /// Seconds between checks of auto-deploy projects' remotes for new commits (0 = never).
+        /// A fallback for repositories that cannot send webhooks.
+        #[arg(long, default_value_t = 60, env = "SERVEIT_POLL_INTERVAL")]
+        poll_interval: u64,
     },
 }
 
@@ -97,7 +101,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::StaticServer { .. } => unreachable!("handled above"),
-        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host } => {
+        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval } => {
             let dashboard_host = dashboard_host
                 .map(|h| serveit_core::util::normalize_domain(&h))
                 .transpose()
@@ -113,7 +117,12 @@ async fn main() -> Result<()> {
                 paths,
                 runner,
                 Proxy::new("http"),
-                Opts { secure_cookies, proxy_bind, dashboard_host },
+                Opts {
+                    secure_cookies,
+                    proxy_bind,
+                    dashboard_host,
+                    poll_interval: (poll_interval > 0).then(|| std::time::Duration::from_secs(poll_interval)),
+                },
             );
             serveit_web::serve(state, bind).await
         }

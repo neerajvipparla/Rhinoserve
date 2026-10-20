@@ -230,7 +230,7 @@ crates/serveit-web         # axum API, SSE, templates, assets
 crates/serveit             # binary: server + CLI (clap)
 ```
 
-## As built: milestones 1, 2 and 3
+## As built: milestones 1 to 4
 
 Where the code differs from, or narrows, the design above:
 
@@ -263,7 +263,8 @@ Where the code differs from, or narrows, the design above:
   Secure cookies on plain-http localhost). CSRF is an `Origin`-vs-`Host` check on every
   non-GET. Five failed logins per username lock it for five minutes (in memory).
   TOTP and API tokens are not built; the JSON API uses the session cookie.
-- **Not built yet:** TLS, `serveit install` (unit file, firewall, directories), TOTP, API tokens, webhooks and auto-deploy,
+- **Not built yet:** TLS, `serveit install` (unit file, firewall, directories), private-repo
+  credentials (deploy keys, tokens), pull-request previews, TOTP, API tokens, webhooks and auto-deploy,
   encrypted variables (project variables are plaintext `KEY=VALUE` text until milestone 6),
   stop/start buttons, `max_body` / `max_connections` limits.
 - **Known limits:** each release builds from scratch (no build cache), `git submodules` are not
@@ -317,18 +318,60 @@ Where the code differs from, or narrows, the design above:
   - Known gaps: apps may bind `0.0.0.0` (the firewall that hides direct ports is part of
     `serveit install`, milestone 6); the data directory must not contain whitespace and must not be
     under `/tmp`, `/home` or `/run`; no per-app memory or CPU limits yet.
+- **Auto-deploy (webhooks and polling):**
+  - `POST /hooks/github/{project id}` accepts GitHub (and GitHub-compatible, e.g. Gitea) `push`
+    events. The `X-Hub-Signature-256` HMAC-SHA256 is verified over the exact request bytes, in
+    constant time, before the body is parsed. 404 for an unknown project, one with no secret, or a
+    preview (hooks belong to the parent); 401 for a missing or wrong signature; 415 if the content
+    type is not `application/json`; `ping` answers 200. The handler only decides and queues work and
+    answers fast (GitHub gives up after ~10s); the reason it returns appears in GitHub's delivery log.
+    Bodies are capped at 5 MiB.
+  - The per-project secret (64 hex chars) is shown on the project page, can be regenerated, and is
+    `#[serde(skip)]`: it never appears in the JSON API. Stored in plaintext until milestone 6.
+  - Polling is a fallback for repos that cannot send webhooks: `serve --poll-interval 60` (0 = off)
+    runs `git ls-remote` for every auto-deploy project. It never starts a project's first deploy.
+  - Dedupe is one atomic store call (`create_auto_deploy`): skip if the newest deploy of that branch
+    already has this commit (failed ones included), or if one is still queued (the queued deploy
+    resolves the branch tip when it clones, so its commit is just updated). The pushed commit is
+    written onto the new row immediately, so a deploy that fails before cloning (bad variables)
+    is not retried on every poll. A webhook and the poller racing on one push make one deploy.
+  - Git runs with `GIT_TERMINAL_PROMPT=0`, a restricted protocol list and
+    `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"` so a host-key or
+    passphrase prompt cannot hang a deploy. Only public or SSH-key-in-agent repos work for now.
+- **Branch previews:** a preview is a child project (`parent_id`), so deploys, the proxy, rollback,
+  deletion and the sandbox user are reused unchanged; the dashboard lists only top-level projects
+  and shows "+N previews".
+  - Created by a push to any other branch when previews are on, or by hand from "Deploy any branch
+    as a preview" (works even with previews off). Existing previews redeploy on pushes to their branch
+    (webhook, or polling), and are deleted when the branch is deleted (webhook `deleted` push, or
+    the poller seeing the branch missing).
+  - Served at `<branch-slug>-<project>.<base domain>` (set per project; point a wildcard DNS record
+    at the server). Labels never contain `--` (Let's Encrypt reserves it), stay within 63 characters,
+    and get a short branch-hash suffix on truncation or collision. Names fit the 40-character limit.
+  - **Variables:** previews get only the project's *preview variables*. Production's are passed too
+    only if "also give previews production variables" is ticked (off by default; the preview
+    values win). A preview runs whatever anyone pushed to a branch, so it must not see production
+    secrets unless asked to.
+  - Limit (default 3, max 20): creating one over the limit evicts the least recently active
+    preview. Deleting a project first deletes its previews through the normal path, so their
+    processes, units, users and files go too (the database cascade alone would orphan them).
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
-- **Verification:** `cargo test --workspace` (52 unit tests); `scripts/smoke.sh` (60 end-to-end
+- **Verification:** `cargo test --workspace` (61 unit tests); `scripts/smoke.sh` (113 end-to-end
   checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
-  script with 87 checks against the real systemd runner inside a throwaway privileged Debian
+  script (141 checks) against the real systemd runner inside a throwaway privileged Debian
   container (needs Docker on the machine running the test; serveit itself never uses it). The
-  dev-mode script covers login, static and Node deploys, a
-  redeploy under a continuous request loop (0 failures) with a 4s request in flight across the
-  swap, a failed deploy keeping the old release, rollback and roll-forward, upgrade tunnelling,
-  429/404/503/400, restart relaunch and delete. As a negative control, setting the drain timeout
-  to 0 makes the in-flight check fail with a 502. The UI was checked through HTTP, not yet
-  looked at in a browser.
+  script covers login, static and Node deploys, a redeploy under a continuous request loop (0
+  failures) with a 4s request in flight across the swap, a failed deploy keeping the old release,
+  rollback and roll-forward, upgrade tunnelling, 429/404/503/400, untrusted-repo symlinks, signed
+  webhooks (wrong secret, missing header, tampered body, wrong content type, replay), polling, a
+  failing commit not redeploying across several poll intervals, previews (isolation of production
+  variables, the opt-in, the limit and eviction, branch deletion, deleting a parent), restart
+  relaunch or adoption, and delete. Under systemd it also checks users, sandbox denials, secrets
+  and crash recovery. As a negative control, setting the drain timeout to 0 makes the in-flight
+  check fail with a 502. The UI was checked in a headless browser (login, dashboard, project, log
+  and failed-deploy pages render; console clean); dark mode and phone width were captured but not
+  yet reviewed.
 
 ## Milestones
 
@@ -336,7 +379,7 @@ Where the code differs from, or narrows, the design above:
 2. **Deploy MVP:** project CRUD, clone, detect + build (Rust/Node/Go/static), dev-mode runner, deploy log in UI.
 3. **Serve (done):** proxy with host routing, health-gated swap, drain, rollback, domains, rate
    limiting, and the systemd runner.
-4. **Triggers:** GitHub webhook + polling, branch auto-deploy, previews.
+4. **Triggers (done):** GitHub webhook + polling, branch auto-deploy, previews.
 5. **Observability:** log streaming, metrics, uptime, alerts, audit log.
 6. **TLS + hardening:** ACME, encrypted variables, rate limits, `serveit install` (unit + user + dirs).
 7. **Later:** workers/cron, Python stack, multi-server agent mode, services.

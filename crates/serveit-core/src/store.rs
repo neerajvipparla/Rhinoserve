@@ -6,7 +6,9 @@ use crate::util::now;
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, Row, params};
 
-const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at";
+const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at,\
+    webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
+    preview_inherit_env";
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
@@ -20,7 +22,21 @@ fn project_row(r: &Row) -> rusqlite::Result<Project> {
         env: r.get(5)?,
         current_deploy_id: r.get(6)?,
         created_at: r.get(7)?,
+        webhook_secret: r.get(8)?,
+        parent_id: r.get(9)?,
+        previews_enabled: r.get::<_, i64>(10)? != 0,
+        preview_domain: r.get(11)?,
+        max_previews: r.get(12)?,
+        preview_env: r.get(13)?,
+        preview_inherit_env: r.get::<_, i64>(14)? != 0,
     })
+}
+
+/// What an automatic trigger (webhook or poll) did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoTrigger {
+    Created(i64),
+    Skipped(&'static str),
 }
 
 fn deploy_row(r: &Row) -> rusqlite::Result<Deploy> {
@@ -140,6 +156,166 @@ impl Db {
                 params![name, repo_url, branch, now()],
             )?;
             Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// Production projects only; previews are shown under their parent.
+    pub fn list_top_level_projects(&self) -> Result<Vec<Project>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {PROJECT_COLS} FROM projects WHERE parent_id IS NULL ORDER BY name"
+            ))?;
+            Ok(stmt
+                .query_map([], project_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Previews of `parent_id`, least recently active first (the order they are evicted in).
+    pub fn previews_of(&self, parent_id: i64) -> Result<Vec<Project>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {PROJECT_COLS} FROM projects p WHERE parent_id = ?1
+                 ORDER BY COALESCE((SELECT MAX(created_at) FROM deploys WHERE project_id = p.id),
+                                   p.created_at) ASC, id ASC"
+            ))?;
+            Ok(stmt
+                .query_map([parent_id], project_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn preview_for_branch(&self, parent_id: i64, branch: &str) -> Result<Option<Project>> {
+        self.with(|c| {
+            Ok(c.query_row(
+                &format!("SELECT {PROJECT_COLS} FROM projects WHERE parent_id = ?1 AND branch = ?2"),
+                params![parent_id, branch],
+                project_row,
+            )
+            .optional()?)
+        })
+    }
+
+    /// Projects (and previews) that deploy themselves when their branch moves.
+    pub fn list_auto_deploy_projects(&self) -> Result<Vec<Project>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {PROJECT_COLS} FROM projects WHERE auto_deploy = 1 ORDER BY id"
+            ))?;
+            Ok(stmt
+                .query_map([], project_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn create_preview(&self, parent_id: i64, name: &str, repo_url: &str, branch: &str) -> Result<i64> {
+        self.with(|c| {
+            let taken: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )?;
+            if taken {
+                bail!("a project named `{name}` already exists");
+            }
+            c.execute(
+                "INSERT INTO projects (name, repo_url, branch, auto_deploy, parent_id, created_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+                params![name, repo_url, branch, parent_id, now()],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    pub fn set_auto_deploy(&self, id: i64, enabled: bool) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE projects SET auto_deploy = ?2 WHERE id = ?1", params![id, enabled])?;
+            Ok(())
+        })
+    }
+
+    pub fn set_webhook_secret(&self, id: i64, secret: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, secret])?;
+            Ok(())
+        })
+    }
+
+    pub fn set_preview_settings(
+        &self,
+        id: i64,
+        enabled: bool,
+        domain: Option<&str>,
+        max_previews: u32,
+        preview_env: &str,
+        inherit_env: bool,
+    ) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE projects SET previews_enabled = ?2, preview_domain = ?3, max_previews = ?4,
+                     preview_env = ?5, preview_inherit_env = ?6 WHERE id = ?1",
+                params![id, enabled, domain, max_previews, preview_env, inherit_env],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Decide whether `sha` on `branch` needs a deploy and, if so, queue one, atomically: the
+    /// check and the insert happen under one lock, so a webhook and the poller racing on the
+    /// same push create a single deploy. The commit is recorded on the new row immediately, so
+    /// a deploy that fails before it ever clones (bad variables, say) still counts as having
+    /// seen this commit and is not retried every poll.
+    ///
+    /// `allow_first` lets a webhook start a project's very first deploy; the poller never does.
+    pub fn create_auto_deploy(
+        &self,
+        project_id: i64,
+        branch: &str,
+        sha: &str,
+        source: &str,
+        allow_first: bool,
+    ) -> Result<AutoTrigger> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let latest: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT commit_sha FROM deploys WHERE project_id = ?1 AND branch = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![project_id, branch],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match &latest {
+                None if !allow_first => {
+                    return Ok(AutoTrigger::Skipped("never deployed; deploy it once by hand first"))
+                }
+                Some(Some(seen)) if seen == sha => {
+                    return Ok(AutoTrigger::Skipped("this commit already has a deploy"))
+                }
+                _ => {}
+            }
+            // A queued deploy has not cloned yet, so it will pick up the branch tip anyway.
+            let queued: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM deploys WHERE project_id = ?1 AND branch = ?2 AND status = ?3
+                     ORDER BY id DESC LIMIT 1",
+                    params![project_id, branch, status::QUEUED],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = queued {
+                tx.execute("UPDATE deploys SET commit_sha = ?2 WHERE id = ?1", params![id, sha])?;
+                tx.commit()?;
+                return Ok(AutoTrigger::Skipped("a deploy is already queued and will pick this up"));
+            }
+            tx.execute(
+                "INSERT INTO deploys (project_id, branch, commit_sha, status, source, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![project_id, branch, sha, status::QUEUED, source, now()],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            Ok(AutoTrigger::Created(id))
         })
     }
 
@@ -424,6 +600,91 @@ mod tests {
 
         db.delete_project(a).unwrap();
         assert_eq!(db.all_domains().unwrap(), vec![("x.example.com".to_string(), b)]);
+    }
+
+    #[test]
+    fn auto_deploys_are_deduplicated_atomically() {
+        let db = Db::open_in_memory().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        let sha = |c: char| c.to_string().repeat(40);
+
+        // The poller never starts a project's first deploy; a webhook may.
+        assert!(matches!(db.create_auto_deploy(p, "main", &sha('a'), "poll", false).unwrap(), AutoTrigger::Skipped(_)));
+        let first = match db.create_auto_deploy(p, "main", &sha('a'), "webhook", true).unwrap() {
+            AutoTrigger::Created(id) => id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(db.get_deploy(first).unwrap().unwrap().commit_sha.as_deref(), Some(sha('a').as_str()),
+            "the commit is recorded at trigger time");
+
+        // The same push again (webhook redelivery, or the poller racing the webhook).
+        assert!(matches!(db.create_auto_deploy(p, "main", &sha('a'), "poll", false).unwrap(), AutoTrigger::Skipped(_)));
+        // Still queued: a newer commit just updates the queued row instead of stacking another.
+        assert!(matches!(db.create_auto_deploy(p, "main", &sha('b'), "webhook", true).unwrap(), AutoTrigger::Skipped(_)));
+        assert_eq!(db.get_deploy(first).unwrap().unwrap().commit_sha.as_deref(), Some(sha('b').as_str()));
+        assert_eq!(db.list_deploys(p, 10).unwrap().len(), 1);
+
+        // Once it is running, a new commit needs its own deploy.
+        db.set_deploy_status(first, status::CLONING).unwrap();
+        let second = match db.create_auto_deploy(p, "main", &sha('c'), "webhook", true).unwrap() {
+            AutoTrigger::Created(id) => id,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(first, second);
+
+        // A deploy that failed before cloning still remembers its commit: no retry storm.
+        db.fail_deploy(second, "bad variables").unwrap();
+        for _ in 0..3 {
+            assert!(matches!(db.create_auto_deploy(p, "main", &sha('c'), "poll", false).unwrap(), AutoTrigger::Skipped(_)));
+        }
+        assert_eq!(db.list_deploys(p, 10).unwrap().len(), 2);
+
+        // Other branches are independent.
+        assert!(matches!(db.create_auto_deploy(p, "dev", &sha('c'), "webhook", true).unwrap(), AutoTrigger::Created(_)));
+    }
+
+    #[test]
+    fn previews_belong_to_their_parent() {
+        let db = Db::open_in_memory().unwrap();
+        let parent = db.create_project("shop", "/r", "main").unwrap();
+        let a = db.create_preview(parent, "shop-feature-a", "/r", "feature/a").unwrap();
+        let b = db.create_preview(parent, "shop-feature-b", "/r", "feature/b").unwrap();
+        assert!(db.create_preview(parent, "shop-feature-a", "/r", "x").is_err(), "names stay unique");
+        assert_eq!(db.list_top_level_projects().unwrap().len(), 1);
+        assert_eq!(db.list_projects().unwrap().len(), 3);
+        assert_eq!(db.preview_for_branch(parent, "feature/b").unwrap().unwrap().id, b);
+        assert!(db.preview_for_branch(parent, "feature/zzz").unwrap().is_none());
+        assert!(db.get_project(a).unwrap().unwrap().auto_deploy);
+
+        // Least recently active first. Timestamps are whole seconds, so age `b` explicitly
+        // instead of relying on the clock ticking between two inserts.
+        db.with(|c| Ok(c.execute("UPDATE projects SET created_at = created_at - 100 WHERE id = ?1", [b])?))
+            .unwrap();
+        db.create_deploy(a, "feature/a", "manual").unwrap();
+        let order: Vec<i64> = db.previews_of(parent).unwrap().iter().map(|p| p.id).collect();
+        assert_eq!(order, vec![b, a], "b has had no activity, so it is evicted first");
+        // Fresh activity on `b` moves it to the back.
+        db.create_deploy(b, "feature/b", "manual").unwrap();
+        db.with(|c| Ok(c.execute("UPDATE deploys SET created_at = created_at - 50 WHERE project_id = ?1", [a])?))
+            .unwrap();
+        let order: Vec<i64> = db.previews_of(parent).unwrap().iter().map(|p| p.id).collect();
+        assert_eq!(order, vec![a, b], "a deploy on b makes a the eviction candidate");
+
+        db.delete_project(parent).unwrap();
+        assert!(db.get_project(a).unwrap().is_none(), "previews are removed with their parent");
+    }
+
+    #[test]
+    fn the_webhook_secret_never_serializes() {
+        let db = Db::open_in_memory().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        db.set_webhook_secret(p, "super-secret-value").unwrap();
+        db.set_preview_settings(p, true, Some("pv.example.com"), 5, "KEY=preview-only-secret", true).unwrap();
+        let project = db.get_project(p).unwrap().unwrap();
+        assert_eq!(project.webhook_secret.as_deref(), Some("super-secret-value"));
+        let json = serde_json::to_string(&project).unwrap();
+        assert!(!json.contains("super-secret-value") && !json.contains("preview-only-secret"), "{json}");
+        assert!(json.contains("previews_enabled"));
     }
 
     #[test]

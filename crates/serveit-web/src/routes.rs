@@ -1,6 +1,6 @@
-use crate::deploy;
+use crate::{deploy, hooks, previews};
 use crate::state::AppState;
-use crate::views::{self, ProjectPage, ProjectRow};
+use crate::views::{self, PreviewRow, ProjectPage, ProjectRow};
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::request::Parts;
@@ -39,6 +39,14 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}/deploy", post(trigger_deploy))
         .route("/projects/{id}/settings", post(save_settings))
         .route("/projects/{id}/domains", post(save_domains))
+        .route("/projects/{id}/auto-deploy", post(save_auto_deploy))
+        .route("/projects/{id}/webhook/regenerate", post(regenerate_webhook))
+        .route("/projects/{id}/previews/settings", post(save_preview_settings))
+        .route("/projects/{id}/previews", post(create_preview))
+        .route(
+            "/hooks/github/{id}",
+            post(hooks::github).layer(axum::extract::DefaultBodyLimit::max(hooks::MAX_BODY)),
+        )
         .route("/projects/{id}/rollback/{did}", post(rollback))
         .route("/projects/{id}/delete", post(delete_project))
         .route("/projects/{id}/deploys/{did}", get(deploy_page))
@@ -254,15 +262,22 @@ fn host_of(headers: &HeaderMap) -> String {
 
 async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, headers: HeaderMap) -> Res {
     let mut rows = Vec::new();
-    for project in state.db.list_projects()? {
+    for project in state.db.list_top_level_projects()? {
         let current = match project.current_deploy_id {
             Some(id) => state.db.get_deploy(id)?,
             None => None,
         };
         let latest = state.db.list_deploys(project.id, 1)?.into_iter().next();
-        rows.push(ProjectRow { project, current, latest });
+        let domains = state.db.project_domains(project.id)?;
+        let previews = state.db.previews_of(project.id)?.len();
+        rows.push(ProjectRow { project, current, latest, domains, previews });
     }
-    Ok(html(views::dashboard(&user.username, &rows, &host_of(&headers))))
+    Ok(html(views::dashboard(
+        &user.username,
+        &rows,
+        &host_of(&headers),
+        state.opts.proxy_bind.map(|a| a.port()),
+    )))
 }
 
 async fn new_project_page(AuthUser(user): AuthUser) -> Res {
@@ -321,6 +336,23 @@ fn render_project(
         })
         .map(|d| d.id)
         .collect();
+    let parent = match p.parent_id {
+        Some(pid) => state.db.get_project(pid)?,
+        None => None,
+    };
+    let mut preview_rows = Vec::new();
+    for preview in state.db.previews_of(p.id)? {
+        let latest = state.db.list_deploys(preview.id, 1)?.into_iter().next();
+        let live_port = match preview.current_deploy_id {
+            Some(id) => state.db.get_deploy(id)?.filter(|d| d.status == status::LIVE).and_then(|d| d.port),
+            None => None,
+        };
+        let domains = state.db.project_domains(preview.id)?;
+        preview_rows.push(PreviewRow { project: preview, latest, live_port, domains });
+    }
+    let scheme = if state.opts.secure_cookies { "https" } else { "http" };
+    let raw_host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost");
+    let hook_url = format!("{scheme}://{raw_host}/hooks/github/{}", p.id);
     Ok(views::project(&ProjectPage {
         user: &user.username,
         project: p,
@@ -330,6 +362,10 @@ fn render_project(
         host: &host_of(headers),
         proxy_port: state.opts.proxy_bind.map(|a| a.port()),
         error,
+        parent: parent.as_ref(),
+        previews: &preview_rows,
+        hook_url: &hook_url,
+        poll_secs: state.opts.poll_interval.map(|d| d.as_secs()),
     }))
 }
 
@@ -438,8 +474,125 @@ async fn rollback(
 }
 
 async fn delete_project(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res {
+    let parent = state.db.get_project(id)?.and_then(|p| p.parent_id);
     deploy::delete_project(&state, id).await?;
-    Ok(Redirect::to("/").into_response())
+    let back = match parent {
+        Some(parent_id) => format!("/projects/{parent_id}"),
+        None => "/".to_string(),
+    };
+    Ok(Redirect::to(&back).into_response())
+}
+
+/// Auto-deploy and previews belong to production projects, not to previews.
+fn parent_project(state: &AppState, id: i64) -> Res<Project> {
+    state
+        .db
+        .get_project(id)?
+        .filter(|p| p.parent_id.is_none())
+        .ok_or(AppError::NotFound)
+}
+
+#[derive(Deserialize)]
+struct AutoDeployForm {
+    /// An unchecked checkbox sends nothing and a checked one sends "on", so this is not a bool.
+    auto_deploy: Option<String>,
+}
+
+async fn save_auto_deploy(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>, Form(f): Form<AutoDeployForm>) -> Res {
+    let p = parent_project(&state, id)?;
+    let enabled = f.auto_deploy.is_some();
+    state.db.set_auto_deploy(id, enabled)?;
+    if enabled && p.webhook_secret.is_none() {
+        state.db.set_webhook_secret(id, &auth::new_token())?;
+    }
+    Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+}
+
+async fn regenerate_webhook(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res {
+    parent_project(&state, id)?;
+    state.db.set_webhook_secret(id, &auth::new_token())?;
+    Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+}
+
+#[derive(Deserialize)]
+struct PreviewSettingsForm {
+    previews_enabled: Option<String>,
+    preview_domain: String,
+    max_previews: String,
+    preview_env: String,
+    preview_inherit_env: Option<String>,
+}
+
+async fn save_preview_settings(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(f): Form<PreviewSettingsForm>,
+) -> Res {
+    let p = parent_project(&state, id)?;
+    let env = f.preview_env.replace("\r\n", "\n");
+    let domain = match f.preview_domain.trim() {
+        "" => Ok(None),
+        d => util::normalize_domain(d).map(Some),
+    };
+    let max = f
+        .max_previews
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=20).contains(n))
+        .ok_or_else(|| "keep between 1 and 20 previews".to_string());
+    let checked = domain
+        .and_then(|d| max.map(|m| (d, m)))
+        .and_then(|(d, m)| config::parse_env(&env).map(|_| (d, m)));
+    match checked {
+        Err(msg) => Ok(html_status(
+            StatusCode::BAD_REQUEST,
+            render_project(&state, &user, &p, &headers, Some(&msg))?,
+        )),
+        Ok((domain, max)) => {
+            state.db.set_preview_settings(
+                id,
+                f.previews_enabled.is_some(),
+                domain.as_deref(),
+                max,
+                &env,
+                f.preview_inherit_env.is_some(),
+            )?;
+            Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BranchForm {
+    branch: String,
+}
+
+/// Build any branch on demand as a preview, whether or not previews are switched on.
+async fn create_preview(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(f): Form<BranchForm>,
+) -> Res {
+    let p = parent_project(&state, id)?;
+    let branch = f.branch.trim();
+    let created = previews::create(&state, &p, branch);
+    let (preview, evict) = match created {
+        Ok(ok) => ok,
+        Err(e) => {
+            return Ok(html_status(
+                StatusCode::BAD_REQUEST,
+                render_project(&state, &user, &p, &headers, Some(&format!("{e:#}")))?,
+            ))
+        }
+    };
+    let deploy_id = deploy::trigger(&state, preview.id, "manual").await?;
+    previews::spawn_delete(&state, evict);
+    Ok(Redirect::to(&format!("/projects/{}/deploys/{deploy_id}", preview.id)).into_response())
 }
 
 async fn deploy_page(

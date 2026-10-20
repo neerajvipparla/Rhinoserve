@@ -30,6 +30,11 @@ textarea{min-height:110px;font-family:ui-monospace,Menlo,monospace;font-size:13p
 button{padding:8px 14px;border:0;border-radius:6px;background:var(--acc);color:#fff;font:inherit;cursor:pointer}
 button.link{background:none;color:var(--acc);padding:0}
 button.danger{background:var(--bad)}
+label.check{display:flex;gap:8px;align-items:flex-start;font-weight:400;margin:10px 0}
+input[type=checkbox]{width:auto;margin-top:5px}
+input[type=number]{width:100px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
+code{font-family:ui-monospace,Menlo,monospace;font-size:13px;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:1px 5px;word-break:break-all}
+.banner{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--acc);border-radius:6px;padding:8px 12px;margin:0 0 12px}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--line)}
 .b-live{color:var(--ok);border-color:var(--ok)} .b-failed{color:var(--bad);border-color:var(--bad)}
 .b-active{color:var(--warn);border-color:var(--warn)}
@@ -48,6 +53,7 @@ pub fn page(title: &str, user: Option<&str>, refresh: bool, body: Markup) -> Mar
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 @if refresh { meta http-equiv="refresh" content="3"; }
+                link rel="icon" href="data:,";
                 title { (title) " · serveit" }
                 style { (PreEscaped(CSS)) }
             }
@@ -110,13 +116,23 @@ pub struct ProjectRow {
     pub project: Project,
     pub current: Option<Deploy>,
     pub latest: Option<Deploy>,
+    pub domains: Vec<String>,
+    pub previews: usize,
+}
+
+pub struct PreviewRow {
+    pub project: Project,
+    pub latest: Option<Deploy>,
+    /// The live deploy's direct port, if it is live.
+    pub live_port: Option<u16>,
+    pub domains: Vec<String>,
 }
 
 pub fn app_url(host: &str, port: u16) -> String {
     format!("http://{host}:{port}")
 }
 
-pub fn dashboard(user: &str, rows: &[ProjectRow], host: &str) -> Markup {
+pub fn dashboard(user: &str, rows: &[ProjectRow], host: &str, proxy_port: Option<u16>) -> Markup {
     let busy = rows
         .iter()
         .any(|r| r.latest.as_ref().is_some_and(|d| status::is_active(&d.status)));
@@ -130,7 +146,12 @@ pub fn dashboard(user: &str, rows: &[ProjectRow], host: &str) -> Markup {
                 tbody {
                     @for r in rows {
                         tr {
-                            td { a href=(format!("/projects/{}", r.project.id)) { (r.project.name) } }
+                            td {
+                                a href=(format!("/projects/{}", r.project.id)) { (r.project.name) }
+                                @if r.previews > 0 {
+                                    " " span.muted { "+" (r.previews) @if r.previews == 1 { " preview" } @else { " previews" } }
+                                }
+                            }
                             td.mono { (r.project.branch) }
                             td {
                                 @match (&r.latest, &r.current) {
@@ -143,7 +164,12 @@ pub fn dashboard(user: &str, rows: &[ProjectRow], host: &str) -> Markup {
                             td {
                                 @if let Some(Deploy { port: Some(port), status: s, .. }) = &r.current {
                                     @if s == status::LIVE {
-                                        a href=(app_url(host, *port)) { (app_url(host, *port)) }
+                                        @match (proxy_port, r.domains.first()) {
+                                            (Some(pp), Some(domain)) => {
+                                                a href=(public_url(domain, pp)) { (public_url(domain, pp)) }
+                                            }
+                                            _ => { a href=(app_url(host, *port)) { (app_url(host, *port)) } }
+                                        }
                                     }
                                 }
                             }
@@ -183,6 +209,12 @@ pub struct ProjectPage<'a> {
     /// Port the proxy listens on, if it is enabled.
     pub proxy_port: Option<u16>,
     pub error: Option<&'a str>,
+    /// For a preview: the project it belongs to.
+    pub parent: Option<&'a Project>,
+    pub previews: &'a [PreviewRow],
+    /// Where the Git host should send push events, e.g. `https://deploy.example.com/hooks/github/3`.
+    pub hook_url: &'a str,
+    pub poll_secs: Option<u64>,
 }
 
 fn public_url(domain: &str, proxy_port: u16) -> String {
@@ -208,6 +240,12 @@ pub fn project(v: &ProjectPage) -> Markup {
             }
         }
         p.muted { span.mono { (p.repo_url) } " · branch " span.mono { (p.branch) } }
+        @if let Some(parent) = v.parent {
+            div.banner {
+                "Branch preview of " a href=(format!("/projects/{}", parent.id)) { (parent.name) }
+                ". It follows " code { (p.branch) } " and gets the parent's preview variables."
+            }
+        }
         (error_box(v.error))
         @if let Some(Deploy { port: Some(port), .. }) = live {
             p { "Live at " a href=(app_url(v.host, *port)) { (app_url(v.host, *port)) }
@@ -258,14 +296,19 @@ pub fn project(v: &ProjectPage) -> Markup {
             p { button type="submit" { "Save domains" } }
         }
 
-        h2 { "Settings" }
-        form.card method="post" action=(format!("/projects/{}/settings", p.id)) {
-            label for="b" { "Branch to deploy" }
-            input #b type="text" name="branch" value=(p.branch) required;
-            label for="e" { "Environment variables (KEY=VALUE per line)" }
-            textarea #e name="env" spellcheck="false" { (p.env) }
-            p.muted { "Stored in plaintext for now; encryption lands in milestone 6. Applied on the next deploy." }
-            p { button type="submit" { "Save" } }
+        @if v.parent.is_none() {
+            (auto_deploy_section(v))
+            (previews_section(v))
+
+            h2 { "Settings" }
+            form.card method="post" action=(format!("/projects/{}/settings", p.id)) {
+                label for="b" { "Branch to deploy" }
+                input #b type="text" name="branch" value=(p.branch) required;
+                label for="e" { "Environment variables (KEY=VALUE per line)" }
+                textarea #e name="env" spellcheck="false" { (p.env) }
+                p.muted { "Stored in plaintext for now; encryption lands in milestone 6. Applied on the next deploy." }
+                p { button type="submit" { "Save" } }
+            }
         }
 
         h2 { "Danger zone" }
@@ -274,6 +317,107 @@ pub fn project(v: &ProjectPage) -> Markup {
             button.danger type="submit" { "Delete project" }
         }
     })
+}
+
+fn auto_deploy_section(v: &ProjectPage) -> Markup {
+    let p = v.project;
+    html! {
+        h2 { "Auto-deploy" }
+        form.card method="post" action=(format!("/projects/{}/auto-deploy", p.id)) {
+            label.check {
+                input type="checkbox" name="auto_deploy" checked[p.auto_deploy];
+                span { "Deploy automatically when " code { (p.branch) } " changes" }
+            }
+            p.muted {
+                "Triggered by the webhook below"
+                @if let Some(secs) = v.poll_secs { ", and by checking the remote every " (secs) "s" }
+                @else { " (polling is off; start serveit with " code { "--poll-interval 60" } " to also poll)" }
+                ". A project must be deployed by hand once before polling will deploy it."
+            }
+            p { button type="submit" { "Save" } }
+        }
+        @if let Some(secret) = &p.webhook_secret {
+            div.card style="margin-top:12px" {
+                strong { "Webhook" }
+                p.muted style="margin:4px 0 8px" { "In your repository: Settings → Webhooks → Add webhook." }
+                table {
+                    tr { td { "Payload URL" } td { code #webhook-url { (v.hook_url) } } }
+                    tr { td { "Content type" } td { code { "application/json" } } }
+                    tr { td { "Secret" } td { code #webhook-secret { (secret) } } }
+                    tr { td { "Events" } td { "Just the push event" } }
+                }
+                form method="post" action=(format!("/projects/{}/webhook/regenerate", p.id))
+                    onsubmit="return confirm('Generate a new secret? You must update it in your Git host.')" {
+                    p style="margin:12px 0 0" { button.link type="submit" { "Regenerate secret" } }
+                }
+            }
+        } @else {
+            p.muted { "Turn on auto-deploy to create a webhook secret." }
+        }
+    }
+}
+
+fn previews_section(v: &ProjectPage) -> Markup {
+    let p = v.project;
+    html! {
+        h2 { "Branch previews" }
+        form.card method="post" action=(format!("/projects/{}/previews/settings", p.id)) {
+            label.check {
+                input type="checkbox" name="previews_enabled" checked[p.previews_enabled];
+                span { "Create a preview for every other branch that is pushed (needs the webhook)" }
+            }
+            label for="pd" { "Base domain" }
+            input #pd type="text" name="preview_domain" value=(p.preview_domain.clone().unwrap_or_default()) placeholder="preview.example.com";
+            p.muted { "A preview is served at " code { "<branch>-" (p.name) ".<base domain>" } ". Point a wildcard DNS record (" code { "*.preview.example.com" } ") at this server." }
+            label for="mp" { "Keep at most" }
+            input #mp type="number" name="max_previews" value=(p.max_previews) min="1" max="20";
+            p.muted { "When a new preview would exceed this, the least recently active one is removed." }
+            label for="pe" { "Preview variables (KEY=VALUE per line)" }
+            textarea #pe name="preview_env" spellcheck="false" { (p.preview_env) }
+            label.check {
+                input type="checkbox" name="preview_inherit_env" checked[p.preview_inherit_env];
+                span { "Also give previews this project's production variables (the preview values above win). "
+                       strong { "Off by default" } ": a preview runs whatever was pushed to a branch." }
+            }
+            p { button type="submit" { "Save preview settings" } }
+        }
+        @if !v.previews.is_empty() {
+            table style="margin-top:12px" {
+                thead { tr { th { "Preview" } th { "Branch" } th { "Status" } th { "URL" } th {} } }
+                tbody {
+                    @for r in v.previews {
+                        tr {
+                            td { a href=(format!("/projects/{}", r.project.id)) { (r.project.name) } }
+                            td.mono { (r.project.branch) }
+                            td {
+                                @if let Some(d) = &r.latest { (badge(&d.status)) } @else { span.muted { "—" } }
+                            }
+                            td {
+                                @match (v.proxy_port, r.domains.first(), r.live_port) {
+                                    (Some(pp), Some(domain), Some(_)) => { a href=(public_url(domain, pp)) { (public_url(domain, pp)) } }
+                                    (_, _, Some(port)) => { a href=(app_url(v.host, port)) { (app_url(v.host, port)) } }
+                                    _ => {}
+                                }
+                            }
+                            td {
+                                form method="post" action=(format!("/projects/{}/delete", r.project.id))
+                                    onsubmit="return confirm('Stop and delete this preview?')" {
+                                    button.link type="submit" { "Delete" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        form.card method="post" action=(format!("/projects/{}/previews", p.id)) style="margin-top:12px" {
+            label for="pb" { "Deploy any branch as a preview" }
+            div.row {
+                input #pb type="text" name="branch" placeholder="feature/login" style="flex:1" required;
+                button type="submit" { "Deploy preview" }
+            }
+        }
+    }
 }
 
 pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {

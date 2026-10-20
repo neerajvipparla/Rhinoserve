@@ -30,9 +30,33 @@ pub async fn trigger(state: &AppState, project_id: i64, source: &str) -> Result<
         .get_project(project_id)?
         .ok_or_else(|| anyhow!("project not found"))?;
     let deploy_id = state.db.create_deploy(project_id, &project.branch, source)?;
+    spawn_deploy(state, project_id, deploy_id);
+    Ok(deploy_id)
+}
+
+/// Run an already-queued deploy in the background.
+pub fn spawn_deploy(state: &AppState, project_id: i64, deploy_id: i64) {
     let state = state.clone();
     tokio::spawn(async move { run(state, project_id, deploy_id).await });
-    Ok(deploy_id)
+}
+
+/// The variables a project's processes get. A preview runs whatever was pushed to a branch, so
+/// it gets only the project's *preview* variables unless the owner opted in to also passing
+/// production's (previews' own values then win).
+pub fn effective_env(state: &AppState, project: &Project) -> Result<Vec<(String, String)>> {
+    let parse = |text: &str| config::parse_env(text).map_err(|e| anyhow!("project variables: {e}"));
+    match project.parent_id {
+        None => parse(&project.env),
+        Some(parent_id) => {
+            let parent = state
+                .db
+                .get_project(parent_id)?
+                .context("this preview's parent project no longer exists")?;
+            let mut env = if parent.preview_inherit_env { parse(&parent.env)? } else { Vec::new() };
+            env.extend(parse(&parent.preview_env)?);
+            Ok(env)
+        }
+    }
 }
 
 async fn run(state: AppState, project_id: i64, deploy_id: i64) {
@@ -48,10 +72,13 @@ async fn run(state: AppState, project_id: i64, deploy_id: i64) {
     }
 }
 
-fn git(args: &[&str]) -> Command {
+pub(crate) fn git(args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // ssh does not read stdin, so a host-key or passphrase prompt would hang forever.
+        // `accept-new` trusts a host on first contact and still refuses a changed key.
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new")
         // No `ext::` or other exotic transports, whatever the repo URL says.
         .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh");
     cmd
@@ -63,7 +90,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path) 
     let project = db
         .get_project(project_id)?
         .context("project was deleted before the deploy started")?;
-    let env = config::parse_env(&project.env).map_err(|e| anyhow!("project variables: {e}"))?;
+    let env = effective_env(state, &project)?;
 
     // ---- clone / fetch ----
     db.set_deploy_status(deploy_id, status::CLONING)?;
@@ -145,7 +172,7 @@ async fn start_and_gate(
     plan: &Plan,
     log: &Path,
 ) -> Result<(u16, Option<u32>)> {
-    let env = config::parse_env(&project.env).map_err(|e| anyhow!("project variables: {e}"))?;
+    let env = effective_env(state, project)?;
     let reservation = alloc_port()?;
     let port = reservation.port();
     let started = state
@@ -306,6 +333,11 @@ fn prune(state: &AppState, project_id: i64) {
 
 /// Stop the project's running release and remove everything it owns.
 pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
+    // Previews first: deleting the parent's row would cascade to theirs in the database but
+    // leave their processes, users and files behind.
+    for preview in state.db.previews_of(project_id)? {
+        Box::pin(delete_project(state, preview.id)).await?;
+    }
     let lock = state.project_lock(project_id);
     let _guard = lock.lock().await;
     // Stop routing to it before stopping it, so no request lands on a dying process.
@@ -409,7 +441,7 @@ async fn relaunch(state: &AppState, project: &Project, deploy_id: i64) -> Result
         tracing::warn!("{}: running instance {deploy_id} is not answering; restarting it", project.name);
         state.runner.stop(deploy_id, Duration::from_secs(5)).await;
     }
-    let env = config::parse_env(&project.env).map_err(|e| anyhow!("project variables: {e}"))?;
+    let env = effective_env(state, project)?;
     let reservation = alloc_port()?;
     let port = reservation.port();
     let started = state

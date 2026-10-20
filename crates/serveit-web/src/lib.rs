@@ -1,6 +1,9 @@
 //! The dashboard, JSON API and deploy pipeline.
 
 pub mod deploy;
+pub mod hooks;
+pub mod poller;
+pub mod previews;
 pub mod routes;
 pub mod state;
 pub mod views;
@@ -48,6 +51,9 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         shutdown_signal().await;
         let _ = stop_tx.send(true);
     });
+    if let Some(interval) = state.opts.poll_interval {
+        tokio::spawn(poller::run(state.clone(), interval, stop_rx.clone()));
+    }
 
     let dashboard_server = with_deadline(
         axum::serve(dashboard, routes::router(state.clone()))
