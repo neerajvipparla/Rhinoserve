@@ -177,7 +177,7 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
 
 // ---------- new project ----------
 
-pub fn new_project(user: &str, error: Option<&str>, name: &str, repo: &str, branch: &str) -> Markup {
+pub fn new_project(user: &str, error: Option<&str>, name: &str, repo: &str, branch: &str, local_repos: &[String]) -> Markup {
     page("New project", Some(user), Nav::Projects, false, html! {
         a.crumb href="/" { (icon("back")) "Projects" }
         (page_head("New project", Some("Point serveit at a git repository and a branch."), html! {}))
@@ -185,7 +185,14 @@ pub fn new_project(user: &str, error: Option<&str>, name: &str, repo: &str, bran
         form method="post" action="/projects" style="max-width:640px" {
             (card(None, None, html! {
                 div.field { label for="n" { "Name" } input.input #n type="text" name="name" value=(name) placeholder="my-api" required; p.help { "Lowercase letters, digits and dashes." } }
-                div.field { label for="r" { "Repository" } input.input #r type="text" name="repo_url" value=(repo) placeholder="https://github.com/you/app.git or /path/to/repo" required; }
+                div.field {
+                    label for="r" { "Repository" }
+                    input.input #r type="text" name="repo_url" value=(repo) placeholder="https://github.com/you/app.git or /path/to/repo" required list=[(!local_repos.is_empty()).then_some("local-repos")] autocomplete="off";
+                    @if !local_repos.is_empty() {
+                        datalist #local-repos { @for r in local_repos { option value=(r) {} } }
+                        p.help { "Pick a folder from the list, or type a URL or path." }
+                    }
+                }
                 div.field { label for="b" { "Branch" } input.input #b type="text" name="branch" value=(branch) required; }
                 div.field { button.btn type="submit" { "Create project" } }
             }))

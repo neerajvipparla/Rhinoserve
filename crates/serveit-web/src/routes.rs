@@ -385,8 +385,34 @@ async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, head
     })))
 }
 
-async fn new_project_page(AuthUser(user): AuthUser) -> Res {
-    Ok(html(views::new_project(&user.username, None, "", "", "main")))
+async fn new_project_page(State(state): State<AppState>, AuthUser(user): AuthUser) -> Res {
+    let repos = local_repos(&state).await;
+    Ok(html(views::new_project(&user.username, None, "", "", "main", &repos)))
+}
+
+/// Most folders offered on the new-project form.
+const MAX_LOCAL_REPOS: usize = 500;
+
+/// The git repositories directly inside `--repos-dir`, as absolute paths, sorted by name.
+async fn local_repos(state: &AppState) -> Vec<String> {
+    let Some(dir) = state.opts.repos_dir.clone() else { return Vec::new() };
+    tokio::task::spawn_blocking(move || scan_repos(&dir)).await.unwrap_or_default()
+}
+
+fn scan_repos(dir: &FsPath) -> Vec<String> {
+    let mut repos: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join(".git").exists())
+        .filter_map(|p| p.to_str().map(str::to_string))
+        // Anything the form would refuse anyway (e.g. a space in the path) is not worth offering.
+        .filter(|p| util::validate_repo_url(p).is_ok())
+        .collect();
+    repos.sort_unstable();
+    repos.truncate(MAX_LOCAL_REPOS);
+    repos
 }
 
 #[derive(Deserialize)]
@@ -407,7 +433,7 @@ async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser,
     match invalid {
         Some(msg) => Ok(html_status(
             StatusCode::BAD_REQUEST,
-            views::new_project(&user.username, Some(&msg), name, repo, branch),
+            views::new_project(&user.username, Some(&msg), name, repo, branch, &local_repos(&state).await),
         )),
         None => {
             let id = state
@@ -1466,6 +1492,21 @@ mod tests {
         assert!(page.contains("Disconnected") && page.contains("not connected"));
         assert_eq!(state.db.get_project(id).unwrap().unwrap().doppler_token, None);
         assert_eq!(call("test", "", "").await.status(), StatusCode::BAD_REQUEST, "nothing to test once disconnected");
+    }
+
+    #[test]
+    fn scan_repos_lists_only_git_folders() {
+        let root = std::env::temp_dir().join(format!("serveit-repos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["b-app/.git", "a-app/.git", "plain", "has space/.git"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("file.txt"), "").unwrap();
+        let found = scan_repos(&root);
+        let names: Vec<_> = found.iter().map(|p| FsPath::new(p).file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["a-app", "b-app"]);
+        assert!(scan_repos(&root.join("missing")).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
