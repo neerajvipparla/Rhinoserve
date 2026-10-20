@@ -1067,6 +1067,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "serveit-bench"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "serveit-build"
 version = "0.1.0"
 dependencies = [
@@ -1100,6 +1107,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "http-body",
  "http-body-util",
  "hyper",
@@ -1122,6 +1130,7 @@ dependencies = [
  "serveit-core",
  "tempfile",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
 ]

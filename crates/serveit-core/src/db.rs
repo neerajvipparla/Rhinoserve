@@ -125,6 +125,32 @@ CREATE TABLE metrics_15m (
     disk_pct  REAL,
     PRIMARY KEY (scope, ts)
 );
+"#,
+r#"
+-- Request counters for the interval a row covers (`span_s` seconds): requests, status classes,
+-- 429s from the rate limiter, bytes served, and latency to the first byte. In 15-minute rows the
+-- counts are sums, p50 is an average and p95 is the worst 1-minute p95 (percentiles cannot be
+-- averaged, so the maximum is the honest figure).
+ALTER TABLE metrics_1m ADD COLUMN req INTEGER;
+ALTER TABLE metrics_1m ADD COLUMN s2xx INTEGER;
+ALTER TABLE metrics_1m ADD COLUMN s3xx INTEGER;
+ALTER TABLE metrics_1m ADD COLUMN s4xx INTEGER;
+ALTER TABLE metrics_1m ADD COLUMN s5xx INTEGER;
+ALTER TABLE metrics_1m ADD COLUMN limited INTEGER;
+ALTER TABLE metrics_1m ADD COLUMN bytes_out INTEGER;
+ALTER TABLE metrics_1m ADD COLUMN span_s REAL;
+ALTER TABLE metrics_1m ADD COLUMN p50_ms REAL;
+ALTER TABLE metrics_1m ADD COLUMN p95_ms REAL;
+ALTER TABLE metrics_15m ADD COLUMN req INTEGER;
+ALTER TABLE metrics_15m ADD COLUMN s2xx INTEGER;
+ALTER TABLE metrics_15m ADD COLUMN s3xx INTEGER;
+ALTER TABLE metrics_15m ADD COLUMN s4xx INTEGER;
+ALTER TABLE metrics_15m ADD COLUMN s5xx INTEGER;
+ALTER TABLE metrics_15m ADD COLUMN limited INTEGER;
+ALTER TABLE metrics_15m ADD COLUMN bytes_out INTEGER;
+ALTER TABLE metrics_15m ADD COLUMN span_s REAL;
+ALTER TABLE metrics_15m ADD COLUMN p50_ms REAL;
+ALTER TABLE metrics_15m ADD COLUMN p95_ms REAL;
 "#];
 
 /// A single SQLite connection behind a mutex. Queries are tiny local lookups, so holding the
@@ -140,6 +166,13 @@ impl Db {
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // With a write-ahead log, NORMAL syncs only at checkpoints: a crash can lose the last
+        // few commits but never corrupts the database, and writes stop waiting on the disk.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        // A small page cache (4 MiB) keeps memory flat; the working set here is tiny.
+        conn.pragma_update(None, "cache_size", -4096)?;
+        conn.pragma_update(None, "journal_size_limit", 16 * 1024 * 1024)?;
         Self::init(conn)
     }
 

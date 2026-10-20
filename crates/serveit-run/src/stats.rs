@@ -112,6 +112,43 @@ fn disk_used_pct(path: &std::path::Path) -> Option<f64> {
     (blocks > 0.0).then(|| ((blocks - available) / blocks * 100.0).clamp(0.0, 100.0))
 }
 
+/// This process's own cumulative CPU seconds and current resident memory, so the dashboard can
+/// show what serveit itself costs.
+pub fn self_stats() -> Option<(f64, u64)> {
+    // SAFETY: `ru` is a valid out-parameter for getrusage.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+        return None;
+    }
+    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    Some((secs(ru.ru_utime) + secs(ru.ru_stime), own_rss_bytes()?))
+}
+
+#[cfg(target_os = "linux")]
+fn own_rss_bytes() -> Option<u64> {
+    // /proc/self/statm: size resident shared ... in pages.
+    let pages: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    Some(pages * page)
+}
+
+#[cfg(target_os = "macos")]
+fn own_rss_bytes() -> Option<u64> {
+    // SAFETY: `info` is a valid, correctly sized out-parameter for PROC_PIDTASKINFO.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(std::process::id() as libc::c_int, libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), size)
+    };
+    (n == size).then_some(info.pti_resident_size)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn own_rss_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +197,20 @@ mod tests {
         assert_eq!(parse_meminfo(mem), Some(75.0));
         assert_eq!(parse_meminfo("MemTotal: 1 kB\n"), None, "no MemAvailable: unknown, not zero");
         assert_eq!(parse_meminfo(""), None);
+    }
+
+    #[test]
+    fn a_process_can_see_its_own_footprint() {
+        let (cpu0, rss) = self_stats().expect("getrusage and the platform's RSS source work here");
+        assert!(rss > 1_000_000, "a running test binary uses more than 1 MB: {rss}");
+        // Burn a little CPU; cumulative CPU time must not go backwards and should move.
+        let mut x = 0u64;
+        for i in 0..40_000_000u64 {
+            x = x.wrapping_add(i ^ (x >> 3));
+        }
+        std::hint::black_box(x);
+        let (cpu1, _) = self_stats().unwrap();
+        assert!(cpu1 > cpu0, "cpu time advanced: {cpu0} -> {cpu1}");
     }
 
     #[test]

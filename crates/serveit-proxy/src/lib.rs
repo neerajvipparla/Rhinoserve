@@ -7,12 +7,15 @@
 //! Status codes: 404 unknown host, 503 project has no live release, 502 upstream refused or
 //! failed, 504 upstream sent no response headers in time, 429 over the rate limit.
 
+pub mod stats;
+
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{
     CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, UPGRADE,
 };
+use axum::http::uri::{Authority, Parts as UriParts, PathAndQuery, Scheme};
 use axum::http::{StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -20,16 +23,68 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use pin_project_lite::pin_project;
+pub use stats::{ProjectStats, Snapshot};
 use serveit_core::models::RateLimit;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+
+/// Header names built once at compile time. Removing or inserting by `&str` would validate and
+/// lower-case the name on every call, on every request.
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const FORWARDED: HeaderName = HeaderName::from_static("forwarded");
+/// The standard hop-by-hop set, which describes one connection and must not be forwarded.
+static HOP_BY_HOP: [HeaderName; 9] = [
+    CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-authenticate"),
+    HeaderName::from_static("proxy-authorization"),
+    HeaderName::from_static("proxy-connection"),
+    HeaderName::from_static("te"),
+    HeaderName::from_static("trailer"),
+    HeaderName::from_static("transfer-encoding"),
+    UPGRADE,
+];
+
+/// FxHash: a very cheap hash for the route tables, whose keys are operator-chosen hostnames and
+/// project ids. Not collision resistant, so it is *not* used for anything keyed by client
+/// addresses (the rate limiter's buckets keep the default SipHash).
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(K);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_i64(&mut self, n: i64) {
+        self.write_u64(n as u64);
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Pseudo project id for the dashboard itself, so it can be reached on its own hostname.
 pub const DASHBOARD: i64 = 0;
@@ -45,15 +100,18 @@ pub struct Upstream {
     pub instance: i64,
     pub port: u16,
     inflight: AtomicUsize,
+    /// `127.0.0.1:<port>`, parsed once here instead of building and parsing a URL per request.
+    authority: Authority,
 }
 
 impl Upstream {
     pub fn new(instance: i64, port: u16) -> Arc<Self> {
-        Arc::new(Self { instance, port, inflight: AtomicUsize::new(0) })
+        let authority = format!("127.0.0.1:{port}").parse().expect("a loopback address is a valid authority");
+        Arc::new(Self { instance, port, inflight: AtomicUsize::new(0), authority })
     }
 
     pub fn inflight(&self) -> usize {
-        self.inflight.load(Ordering::SeqCst)
+        self.inflight.load(Ordering::Relaxed)
     }
 
     /// Wait until no request (or upgraded connection) is using this upstream. Returns whether
@@ -76,14 +134,14 @@ struct InflightGuard(Arc<Upstream>);
 
 impl InflightGuard {
     fn new(up: &Arc<Upstream>) -> Self {
-        up.inflight.fetch_add(1, Ordering::SeqCst);
+        up.inflight.fetch_add(1, Ordering::Relaxed);
         Self(up.clone())
     }
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+        self.0.inflight.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -92,6 +150,7 @@ pin_project! {
         #[pin]
         inner: B,
         _guard: InflightGuard,
+        stats: Arc<ProjectStats>,
     }
 }
 
@@ -103,7 +162,14 @@ impl<B: HttpBody> HttpBody for GuardedBody<B> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        self.project().inner.poll_frame(cx)
+        let this = self.project();
+        let polled = this.inner.poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            if let Some(data) = frame.data_ref() {
+                this.stats.add_bytes_out(bytes::Buf::remaining(data) as u64);
+            }
+        }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -115,11 +181,24 @@ impl<B: HttpBody> HttpBody for GuardedBody<B> {
     }
 }
 
+/// Everything the request path needs about one project, so it is a single lookup. The counters
+/// live here, not in `Upstream`, so a redeploy (a new upstream) does not reset them.
+struct Route {
+    upstream: Option<Arc<Upstream>>,
+    limit: Option<RateLimit>,
+    stats: Arc<ProjectStats>,
+}
+
+impl Route {
+    fn new() -> Self {
+        Self { upstream: None, limit: None, stats: Arc::default() }
+    }
+}
+
 #[derive(Default)]
 struct Table {
-    hosts: HashMap<String, i64>,
-    upstreams: HashMap<i64, Arc<Upstream>>,
-    limits: HashMap<i64, RateLimit>,
+    hosts: FxMap<String, i64>,
+    routes: FxMap<i64, Route>,
 }
 
 struct Bucket {
@@ -127,11 +206,30 @@ struct Bucket {
     last: Instant,
 }
 
+/// The rate limiter's token buckets are split over this many independently locked shards, so
+/// requests from different clients (or projects) rarely wait on each other.
+const SHARDS: usize = 16;
+
+fn shard_of(project: i64, ip: IpAddr) -> usize {
+    let ip_bits = match ip {
+        IpAddr::V4(a) => u64::from(u32::from(a)),
+        IpAddr::V6(a) => {
+            let b = u128::from(a);
+            (b as u64) ^ ((b >> 64) as u64)
+        }
+    };
+    // Only spreads load; the buckets themselves are keyed with the default (SipHash) map.
+    ((ip_bits ^ (project as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xFF51_AFD7_ED55_8CCD) >> 32) as usize % SHARDS
+}
+
 pub struct Proxy {
     table: RwLock<Table>,
-    buckets: Mutex<HashMap<(i64, IpAddr), Bucket>>,
+    buckets: [Mutex<HashMap<(i64, IpAddr), Bucket>>; SHARDS],
     client: Client<HttpConnector, Body>,
     forwarded_proto: &'static str,
+    /// Requests for a host no project serves (404) or with no Host at all (400): there is no
+    /// project to count them against.
+    unrouted: AtomicU64,
 }
 
 impl Proxy {
@@ -146,9 +244,10 @@ impl Proxy {
             .build(http);
         Arc::new(Self {
             table: RwLock::default(),
-            buckets: Mutex::default(),
+            buckets: std::array::from_fn(|_| Mutex::default()),
             client,
             forwarded_proto,
+            unrouted: AtomicU64::new(0),
         })
     }
 
@@ -162,7 +261,11 @@ impl Proxy {
 
     /// Replace the whole host -> project map (hosts must already be normalized).
     pub fn set_hosts(&self, hosts: HashMap<String, i64>) {
-        self.table_mut().hosts = hosts;
+        let mut t = self.table_mut();
+        for &project in hosts.values() {
+            t.routes.entry(project).or_insert_with(Route::new);
+        }
+        t.hosts = hosts.into_iter().collect();
     }
 
     /// Atomically point a project at `up` (or at nothing). Returns the previous upstream so
@@ -174,22 +277,39 @@ impl Proxy {
         limit: Option<RateLimit>,
     ) -> Option<Arc<Upstream>> {
         let mut t = self.table_mut();
-        match limit {
-            Some(l) if up.is_some() => t.limits.insert(project, l),
-            _ => t.limits.remove(&project),
-        };
-        match up {
-            Some(up) => t.upstreams.insert(project, up),
-            None => t.upstreams.remove(&project),
-        }
+        let route = t.routes.entry(project).or_insert_with(Route::new);
+        route.limit = if up.is_some() { limit } else { None };
+        std::mem::replace(&mut route.upstream, up)
     }
 
+    /// Forget a project entirely (it was deleted), counters included. Returns its upstream.
     pub fn remove_project(&self, project: i64) -> Option<Arc<Upstream>> {
-        self.set_upstream(project, None, None)
+        self.table_mut().routes.remove(&project).and_then(|r| r.upstream)
     }
 
     pub fn upstream_of(&self, project: i64) -> Option<Arc<Upstream>> {
-        self.table().upstreams.get(&project).cloned()
+        self.table().routes.get(&project).and_then(|r| r.upstream.clone())
+    }
+
+    /// Current counters for every project that has a route (the dashboard pseudo-project is
+    /// left out), for the sampler to diff against its previous reading.
+    pub fn snapshots(&self) -> Vec<(i64, Snapshot)> {
+        self.table()
+            .routes
+            .iter()
+            .filter(|(id, _)| **id != DASHBOARD)
+            .map(|(id, r)| (*id, r.stats.snapshot()))
+            .collect()
+    }
+
+    /// A project's live counters, if it has a route.
+    pub fn stats_of(&self, project: i64) -> Option<Arc<ProjectStats>> {
+        self.table().routes.get(&project).map(|r| r.stats.clone())
+    }
+
+    /// Requests that matched no project (unknown host, or no Host header).
+    pub fn unrouted(&self) -> u64 {
+        self.unrouted.load(Ordering::Relaxed)
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -211,10 +331,14 @@ impl Proxy {
     }
 
     /// Token bucket per (project, client IP). `Err` carries how long until a token is free.
+    #[cfg(test)]
     fn check_rate(&self, project: i64, ip: IpAddr, limit: RateLimit) -> Result<(), Duration> {
-        let now = Instant::now();
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if buckets.len() > BUCKET_EVICT_ABOVE {
+        self.check_rate_at(project, ip, limit, Instant::now())
+    }
+
+    fn check_rate_at(&self, project: i64, ip: IpAddr, limit: RateLimit, now: Instant) -> Result<(), Duration> {
+        let mut buckets = self.buckets[shard_of(project, ip)].lock().unwrap_or_else(|e| e.into_inner());
+        if buckets.len() > BUCKET_EVICT_ABOVE / SHARDS {
             buckets.retain(|_, b| now.duration_since(b.last) < BUCKET_IDLE);
         }
         let burst = f64::from(limit.burst);
@@ -234,24 +358,37 @@ impl Proxy {
     }
 
     async fn forward(&self, peer: SocketAddr, mut req: Request) -> Response {
-        let Some(host) = request_host(&req) else {
-            return text(StatusCode::BAD_REQUEST, "missing Host header");
+        let started = Instant::now();
+        let micros = |since: Instant| since.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        // The host is matched out of a stack buffer: no allocation on the request path.
+        let mut host_buf = [0u8; 256];
+        let Some(host) = raw_host(&req).and_then(|raw| normalize_into(raw, &mut host_buf)) else {
+            self.unrouted.fetch_add(1, Ordering::Relaxed);
+            return text(StatusCode::BAD_REQUEST, "missing or invalid Host header");
         };
-        let (project, upstream, limit) = {
+        let (project, upstream, limit, stats) = {
             let t = self.table();
-            let Some(&project) = t.hosts.get(&host) else {
+            let Some(&project) = t.hosts.get(host) else {
+                self.unrouted.fetch_add(1, Ordering::Relaxed);
                 return text(StatusCode::NOT_FOUND, "no project is served on this host");
             };
-            let Some(upstream) = t.upstreams.get(&project).cloned() else {
+            let Some(route) = t.routes.get(&project) else {
+                self.unrouted.fetch_add(1, Ordering::Relaxed);
+                return text(StatusCode::NOT_FOUND, "no project is served on this host");
+            };
+            let Some(upstream) = route.upstream.clone() else {
+                route.stats.record(503, 0);
                 return text(StatusCode::SERVICE_UNAVAILABLE, "this project has no live release");
             };
-            (project, upstream, t.limits.get(&project).copied())
+            (project, upstream, route.limit, route.stats.clone())
         };
 
         // The peer address, never X-Forwarded-For: a client could put anything in that header.
         let client_ip = peer.ip().to_canonical();
         if let Some(limit) = limit {
-            if let Err(wait) = self.check_rate(project, client_ip, limit) {
+            if let Err(wait) = self.check_rate_at(project, client_ip, limit, started) {
+                stats.record(429, micros(started));
+                stats.record_limited();
                 let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
                 let mut res = text(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
                 res.headers_mut().insert(RETRY_AFTER, HeaderValue::from(secs));
@@ -264,25 +401,24 @@ impl Proxy {
         let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
 
         let (parts, body) = req.into_parts();
-        let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-        let Ok(uri) = format!("http://127.0.0.1:{}{}", upstream.port, path).parse::<Uri>() else {
+        let Some(uri) = upstream_uri(&upstream, parts.uri.path_and_query()) else {
             return text(StatusCode::BAD_REQUEST, "invalid request target");
         };
         let mut headers = parts.headers;
         let original_host = headers.get(HOST).cloned();
         strip_hop_by_hop(&mut headers, upgrade);
-        for name in ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded"] {
+        for name in [&X_FORWARDED_FOR, &X_FORWARDED_HOST, &X_FORWARDED_PROTO, &FORWARDED] {
             headers.remove(name);
         }
-        headers.insert("x-forwarded-for", header_value(&client_ip.to_string()));
-        headers.insert("x-forwarded-proto", HeaderValue::from_static(self.forwarded_proto));
+        headers.insert(X_FORWARDED_FOR, ip_header_value(client_ip));
+        headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static(self.forwarded_proto));
         match original_host {
             Some(h) => {
-                headers.insert("x-forwarded-host", h);
+                headers.insert(X_FORWARDED_HOST, h);
             }
             None => {
-                headers.insert(HOST, header_value(&host));
-                headers.insert("x-forwarded-host", header_value(&host));
+                headers.insert(HOST, header_value(host));
+                headers.insert(X_FORWARDED_HOST, header_value(host));
             }
         }
 
@@ -294,13 +430,22 @@ impl Proxy {
 
         let response = match tokio::time::timeout(RESPONSE_TIMEOUT, self.client.request(out)).await
         {
-            Err(_) => return text(StatusCode::GATEWAY_TIMEOUT, "upstream timed out"),
+            Err(_) => {
+                stats.record(504, micros(started));
+                stats.record_upstream_error();
+                return text(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+            }
             Ok(Err(e)) => {
                 tracing::debug!(port = upstream.port, "upstream error: {e}");
+                stats.record(502, micros(started));
+                stats.record_upstream_error();
                 return text(StatusCode::BAD_GATEWAY, "upstream unavailable");
             }
             Ok(Ok(r)) => r,
         };
+        // Latency is time until the response starts (headers), the usual definition: it does
+        // not grow with the size of a download or the speed of the client.
+        stats.record(response.status().as_u16(), micros(started));
 
         if let Some(client_upgrade) = client_upgrade {
             if response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -323,7 +468,7 @@ impl Proxy {
 
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers, false);
-        Response::from_parts(parts, Body::new(GuardedBody { inner: body, _guard: guard }))
+        Response::from_parts(parts, Body::new(GuardedBody { inner: body, _guard: guard, stats }))
     }
 }
 
@@ -343,26 +488,61 @@ fn header_value(s: &str) -> HeaderValue {
     HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static("invalid"))
 }
 
-/// Lowercase, drop any port and trailing dot. Bracketed IPv6 literals keep their brackets.
-pub fn normalize_host(raw: &str) -> String {
-    let host = raw.trim().to_ascii_lowercase();
-    let host = if host.starts_with('[') {
-        host.split_once(']').map_or(host.as_str(), |(h, _)| &host[..h.len() + 1]).to_string()
+/// Lower-case `raw` into `buf`, dropping any port and trailing dot, and return it as a `&str`
+/// borrowed from `buf`. Bracketed IPv6 literals keep their brackets. `None` for an empty or
+/// over-long (> 256 bytes) host. No allocation.
+fn normalize_into<'a>(raw: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
+    let bytes = raw.trim().as_bytes();
+    let end = if bytes.first() == Some(&b'[') {
+        bytes.iter().position(|&b| b == b']').map(|i| i + 1)?
     } else {
-        host.split(':').next().unwrap_or("").to_string()
+        bytes.iter().position(|&b| b == b':').unwrap_or(bytes.len())
     };
-    host.trim_end_matches('.').to_string()
+    let mut host = &bytes[..end];
+    while host.last() == Some(&b'.') {
+        host = &host[..host.len() - 1];
+    }
+    if host.is_empty() || host.len() > buf.len() {
+        return None;
+    }
+    for (dst, src) in buf.iter_mut().zip(host) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..host.len()]).ok()
 }
 
-fn request_host(req: &Request) -> Option<String> {
-    let raw = req
-        .headers()
+/// Lowercase, drop any port and trailing dot. Bracketed IPv6 literals keep their brackets.
+pub fn normalize_host(raw: &str) -> String {
+    let mut buf = [0u8; 256];
+    normalize_into(raw, &mut buf).map(str::to_string).unwrap_or_default()
+}
+
+fn raw_host(req: &Request) -> Option<&str> {
+    req.headers()
         .get(HOST)
         .and_then(|h| h.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.to_string()))?;
-    let host = normalize_host(&raw);
-    (!host.is_empty()).then_some(host)
+        .or_else(|| req.uri().authority().map(|a| a.as_str()))
+}
+
+/// `http://127.0.0.1:<port><path?query>` from parts: the authority was parsed once when the
+/// upstream was created and the path is a cheap reference-counted clone, so no URL string is
+/// built or parsed per request.
+fn upstream_uri(up: &Upstream, path_and_query: Option<&PathAndQuery>) -> Option<Uri> {
+    let mut parts = UriParts::default();
+    parts.scheme = Some(Scheme::HTTP);
+    parts.authority = Some(up.authority.clone());
+    parts.path_and_query = Some(path_and_query.cloned().unwrap_or_else(|| PathAndQuery::from_static("/")));
+    Uri::from_parts(parts).ok()
+}
+
+/// The client address as a header value, formatted straight into a stack buffer.
+fn ip_header_value(ip: IpAddr) -> HeaderValue {
+    use std::io::Write;
+    let mut buf = [0u8; 46];
+    let mut cursor = &mut buf[..];
+    let _ = write!(cursor, "{ip}");
+    let written = 46 - cursor.len();
+    HeaderValue::from_bytes(&buf[..written]).unwrap_or_else(|_| HeaderValue::from_static("invalid"))
 }
 
 fn is_upgrade(headers: &HeaderMap) -> bool {
@@ -378,36 +558,26 @@ fn is_upgrade(headers: &HeaderMap) -> bool {
 /// Remove headers that describe one hop, including any the `Connection` header names. For an
 /// upgrade the `Connection: upgrade` / `Upgrade` pair is put back, since it is the point.
 fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
-    const HOP: [&str; 9] = [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ];
-    let upgrade = headers.get(UPGRADE).cloned();
-    let named: Vec<HeaderName> = headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
-        .collect();
-    for name in HOP {
-        headers.remove(name);
-    }
-    for name in named {
-        headers.remove(name);
-    }
-    if keep_upgrade {
-        if let Some(upgrade) = upgrade {
-            headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
-            headers.insert(UPGRADE, upgrade);
+    let upgrade = if keep_upgrade { headers.get(UPGRADE).cloned() } else { None };
+    // Headers named by `Connection` are hop-by-hop too. Rare, so the common case allocates nothing.
+    if headers.contains_key(CONNECTION) {
+        let named: Vec<HeaderName> = headers
+            .get_all(CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
+            .collect();
+        for name in named {
+            headers.remove(name);
         }
+    }
+    for name in HOP_BY_HOP.iter() {
+        headers.remove(name);
+    }
+    if let Some(upgrade) = upgrade {
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(UPGRADE, upgrade);
     }
 }
 

@@ -13,6 +13,10 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# Full LTO and one codegen unit: slower to build, but a smaller, faster binary. `panic` stays at
+# the default (unwind) on purpose: a panic in one request or background task is contained by its
+# task instead of aborting the whole server.
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true

@@ -10,6 +10,7 @@ pub mod poller;
 pub mod previews;
 pub mod routes;
 pub mod state;
+pub mod ui;
 pub mod views;
 
 use anyhow::{Context, Result};

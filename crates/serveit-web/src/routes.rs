@@ -2,7 +2,7 @@ use crate::logs::{self, read_chunk};
 use crate::alerts::{self, AlertSettings};
 use crate::{deploy, hooks, previews};
 use crate::state::AppState;
-use crate::views::{self, AlertsPage, PreviewRow, ProjectPage, ProjectRow, ResourceView, SystemPage, UptimeView};
+use crate::views::{self, AlertsPage, DashboardPage, PreviewRow, ProjectPage, ProjectRow, ResourceView, Summary, SystemPage, UptimeView};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::request::Parts;
@@ -15,9 +15,9 @@ use axum::{Form, Json, Router};
 use futures_util::Stream;
 use maud::Markup;
 use serde::Deserialize;
-use serveit_core::models::{Project, User, status};
+use serveit_core::models::{Project, RequestTotals, User, status};
 use serveit_core::{auth, config, util};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::fs::File;
@@ -62,6 +62,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/deploys/{id}", get(api_deploy))
         .route("/projects/{id}/logs", get(app_log_page))
         .route("/projects/{id}/logs/stream", get(app_log_stream))
+        .route("/static/app.css", get(app_css))
+        .route("/api/v1/proxy/stats", get(api_proxy_stats))
         .route("/system", get(system_page))
         .route("/api/v1/system/metrics", get(api_system_metrics))
         .route("/api/v1/projects/{id}/metrics", get(api_project_metrics))
@@ -325,24 +327,60 @@ fn host_of(headers: &HeaderMap) -> String {
 }
 
 async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, headers: HeaderMap) -> Res {
-    let mut rows = Vec::new();
-    for project in state.db.list_top_level_projects()? {
-        let current = match project.current_deploy_id {
-            Some(id) => state.db.get_deploy(id)?,
-            None => None,
-        };
-        let latest = state.db.list_deploys(project.id, 1)?.into_iter().next();
-        let domains = state.db.project_domains(project.id)?;
-        let previews = state.db.previews_of(project.id)?.len();
-        let last_check = state.db.recent_checks(project.id, 1)?.into_iter().next();
-        rows.push(ProjectRow { project, current, latest, domains, previews, last_check });
+    let since = util::now() - CHART_WINDOW_SECS;
+    // A fixed number of queries however many projects there are (no per-project round trips).
+    let projects = state.db.list_top_level_projects()?;
+    let mut latest = state.db.latest_deploy_per_project()?;
+    let current_ids: Vec<i64> = projects.iter().filter_map(|p| p.current_deploy_id).collect();
+    let mut current = state.db.deploys_by_ids(&current_ids)?;
+    let mut domains = state.db.domains_by_project()?;
+    let preview_counts = state.db.preview_counts()?;
+    let mut checks = state.db.last_checks()?;
+    let mut totals: HashMap<String, RequestTotals> =
+        state.db.request_totals(since)?.into_iter().map(|t| (t.scope.clone(), t)).collect();
+
+    // Headline numbers cover every project, previews included.
+    let mut summary = Summary::default();
+    for t in totals.values() {
+        summary.req += t.req;
+        summary.s5xx += t.s5xx;
+        summary.limited += t.limited;
+        summary.bytes_out += t.bytes_out;
+        summary.span_s = summary.span_s.max(t.span_s);
     }
-    Ok(html(views::dashboard(
-        &user.username,
-        &rows,
-        &host_of(&headers),
-        state.opts.proxy_bind.map(|a| a.port()),
-    )))
+    let mut rows = Vec::with_capacity(projects.len());
+    for project in projects {
+        let current = project.current_deploy_id.and_then(|id| current.remove(&id));
+        let last_check = checks.remove(&project.id);
+        if current.as_ref().is_some_and(|d| d.status == status::LIVE) {
+            summary.apps_total += 1;
+            match &last_check {
+                Some(c) if c.ok => summary.apps_up += 1,
+                Some(_) => summary.apps_down += 1,
+                None => {}
+            }
+        }
+        rows.push(ProjectRow {
+            current,
+            latest: latest.remove(&project.id),
+            domains: domains.remove(&project.id).unwrap_or_default(),
+            previews: preview_counts.get(&project.id).copied().unwrap_or(0),
+            last_check,
+            totals: totals.remove(&format!("p:{}", project.id)),
+            project,
+        });
+    }
+    let traffic = state.db.traffic_series(since)?;
+    Ok(html(views::dashboard(&DashboardPage {
+        user: &user.username,
+        rows: &rows,
+        host: &host_of(&headers),
+        proxy_port: state.opts.proxy_bind.map(|a| a.port()),
+        summary: &summary,
+        traffic: &traffic,
+        window: (since, util::now()),
+        gap_secs: chart_gap(&state),
+    })))
 }
 
 async fn new_project_page(AuthUser(user): AuthUser) -> Res {
@@ -430,12 +468,41 @@ fn render_project(
     };
     let (start, end) = (util::now() - CHART_WINDOW_SECS, util::now());
     let samples = state.db.metrics_since(&format!("p:{}", p.id), start)?;
+    // Per-minute rates use the interval each sample covers, so 1- and 15-minute rows agree.
+    let rate = |count: fn(&serveit_core::models::MetricPoint) -> Option<i64>| -> Vec<(i64, f64)> {
+        samples
+            .iter()
+            .filter_map(|m| {
+                let span = m.span_s.filter(|s| *s > 0.0)?;
+                Some((m.ts, count(m)? as f64 / span * 60.0))
+            })
+            .collect()
+    };
     let resources = ResourceView {
         cpu: samples.iter().filter_map(|m| Some((m.ts, m.cpu?))).collect(),
         mem_mb: samples.iter().filter_map(|m| Some((m.ts, m.mem_bytes? as f64 / 1_048_576.0))).collect(),
+        rpm: rate(|m| m.req),
+        err_rpm: rate(|m| m.s5xx),
+        limited_rpm: rate(|m| m.limited),
+        p50_ms: samples.iter().filter_map(|m| Some((m.ts, m.p50_ms?))).collect(),
+        p95_ms: samples.iter().filter_map(|m| Some((m.ts, m.p95_ms?))).collect(),
+        kbps: samples
+            .iter()
+            .filter_map(|m| {
+                let span = m.span_s.filter(|s| *s > 0.0)?;
+                Some((m.ts, m.bytes_out? as f64 / span / 1024.0))
+            })
+            .collect(),
         window: (start, end),
         gap_secs: chart_gap(state),
     };
+    let totals = state.db.request_totals_of(&format!("p:{}", p.id), start)?;
+    let rate_limit = p
+        .current_deploy_id
+        .and_then(|id| state.db.get_deploy(id).ok().flatten())
+        .and_then(|d| d.plan)
+        .and_then(|plan| serde_json::from_str::<serveit_core::models::Plan>(&plan).ok())
+        .and_then(|plan| plan.rate_limit);
     let scheme = if state.opts.secure_cookies { "https" } else { "http" };
     let raw_host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost");
     let hook_url = format!("{scheme}://{raw_host}/hooks/github/{}", p.id);
@@ -454,6 +521,8 @@ fn render_project(
         poll_secs: state.opts.poll_interval.map(|d| d.as_secs()),
         uptime: &uptime,
         resources: &resources,
+        totals: totals.as_ref(),
+        rate_limit,
     }))
 }
 
@@ -642,6 +711,39 @@ async fn app_log_stream(
 
 const CHART_WINDOW_SECS: i64 = 24 * 3600;
 
+/// The stylesheet: public, and cached for a year (its URL carries a content hash).
+async fn app_css() -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        crate::ui::CSS,
+    )
+        .into_response()
+}
+
+/// Live request counters straight from the proxy's memory (not the sampled history), so a test
+/// or an operator can compare them with what was actually sent.
+async fn api_proxy_stats(State(state): State<AppState>, _u: AuthUser) -> Res<Json<serde_json::Value>> {
+    let names: HashMap<i64, String> = state.db.list_projects()?.into_iter().map(|p| (p.id, p.name)).collect();
+    let projects: Vec<_> = state
+        .proxy
+        .snapshots()
+        .into_iter()
+        .map(|(id, s)| {
+            serde_json::json!({
+                "project_id": id, "name": names.get(&id),
+                "requests": s.requests, "s2xx": s.s2xx, "s3xx": s.s3xx, "s4xx": s.s4xx, "s5xx": s.s5xx,
+                "limited": s.limited, "upstream_errors": s.upstream_errors, "bytes_out": s.bytes_out,
+                "p50_ms": s.quantile_ms(0.50), "p95_ms": s.quantile_ms(0.95), "p99_ms": s.quantile_ms(0.99),
+                "inflight": state.proxy.upstream_of(id).map(|u| u.inflight()),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "unrouted": state.proxy.unrouted(), "projects": projects })))
+}
+
 /// A hole longer than this between samples breaks a chart line: three sampling intervals, but
 /// never less than the 15-minute spacing of rolled-up history.
 fn chart_gap(state: &AppState) -> i64 {
@@ -651,15 +753,19 @@ fn chart_gap(state: &AppState) -> i64 {
 async fn system_page(State(state): State<AppState>, AuthUser(user): AuthUser) -> Res {
     let (start, end) = (util::now() - CHART_WINDOW_SECS, util::now());
     let host = state.db.metrics_since("host", start)?;
+    let own = state.db.metrics_since("serveit", start)?;
     let firing = with_names(&state, state.db.firing_alerts()?.into_iter().filter(|a| a.scope == "host").collect());
     Ok(html(views::system(&SystemPage {
         user: &user.username,
         load: host.iter().filter_map(|m| Some((m.ts, m.load_pct?))).collect(),
         mem: host.iter().filter_map(|m| Some((m.ts, m.mem_pct?))).collect(),
         disk: host.iter().filter_map(|m| Some((m.ts, m.disk_pct?))).collect(),
+        own_mem_mb: own.iter().filter_map(|m| Some((m.ts, m.mem_bytes? as f64 / 1_048_576.0))).collect(),
+        own_cpu: own.iter().filter_map(|m| Some((m.ts, m.cpu?))).collect(),
         window: (start, end),
         gap_secs: chart_gap(&state),
         firing: &firing,
+        unrouted: state.proxy.unrouted(),
     })))
 }
 

@@ -70,6 +70,9 @@ pub struct SystemdRunner {
     exe: PathBuf,
     /// Previous (time, cumulative `usage_usec`) per instance, to turn readings into rates.
     last_cpu: std::sync::Mutex<std::collections::HashMap<i64, (std::time::Instant, u64)>>,
+    /// Each instance's cgroup directory, found once with `systemctl show` and reused, so
+    /// sampling does not spawn a process per app per tick.
+    cgroups: std::sync::Mutex<std::collections::HashMap<i64, PathBuf>>,
 }
 
 pub fn unit_name(instance: i64) -> String {
@@ -113,7 +116,7 @@ impl SystemdRunner {
         }
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711))
             .with_context(|| format!("setting permissions on {}", root.display()))?;
-        Ok(Self { root, exe: std::env::current_exe()?, last_cpu: Default::default() })
+        Ok(Self { root, exe: std::env::current_exe()?, last_cpu: Default::default(), cgroups: Default::default() })
     }
 
     fn project_dir(&self, project: i64) -> PathBuf {
@@ -290,13 +293,21 @@ impl Runner for SystemdRunner {
 
     async fn stats(&self, instance: i64) -> Option<crate::InstanceStats> {
         // The unit's cgroup covers every process it started, children included.
-        let unit = format!("{}.service", unit_name(instance));
-        let out = ctl("systemctl", &["show", "-p", "ControlGroup", "--value", &unit]).await.ok()?;
-        let cgroup = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if cgroup.is_empty() {
-            return None;
-        }
-        let dir = PathBuf::from("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+        let cached = self.cgroups.lock().unwrap().get(&instance).cloned();
+        let dir = match cached {
+            Some(dir) => dir,
+            None => {
+                let unit = format!("{}.service", unit_name(instance));
+                let out = ctl("systemctl", &["show", "-p", "ControlGroup", "--value", &unit]).await.ok()?;
+                let cgroup = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if cgroup.is_empty() {
+                    return None;
+                }
+                let dir = PathBuf::from("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+                self.cgroups.lock().unwrap().insert(instance, dir.clone());
+                dir
+            }
+        };
         let mem_bytes: u64 = std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse().ok()?;
         let usec = crate::stats::parse_cpu_stat(&std::fs::read_to_string(dir.join("cpu.stat")).ok()?)?;
         let now = std::time::Instant::now();
@@ -309,6 +320,7 @@ impl Runner for SystemdRunner {
 
     async fn stop(&self, instance: i64, _grace: Duration) {
         self.last_cpu.lock().unwrap().remove(&instance);
+        self.cgroups.lock().unwrap().remove(&instance);
         // `TimeoutStopSec` set at start bounds how long systemd waits before SIGKILL.
         let unit = format!("{}.service", unit_name(instance));
         let _ = ctl("systemctl", &["stop", &unit]).await;

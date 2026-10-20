@@ -98,7 +98,8 @@ impl AppState {
 pub fn test_state() -> AppState {
     AppState::new(
         Db::open_in_memory().unwrap(),
-        Paths::new("/nonexistent"),
+        // A directory that exists, so the host sampler can measure its disk.
+        Paths::new(std::env::temp_dir()),
         Arc::new(serveit_run::DevRunner::new()),
         Proxy::new("http"),
         Opts {

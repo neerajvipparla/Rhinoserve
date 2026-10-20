@@ -262,7 +262,78 @@ fn removing_a_project_clears_its_route_and_limit() {
     assert!(proxy.upstream_of(7).is_some());
     assert_eq!(proxy.remove_project(7).unwrap().port, 1234);
     assert!(proxy.upstream_of(7).is_none());
-    assert!(proxy.table().limits.is_empty());
+    assert!(!proxy.table().routes.contains_key(&7), "the route, limit and counters are all gone");
+}
+
+fn snap_of(proxy: &Arc<Proxy>, project: i64) -> Snapshot {
+    proxy.snapshots().into_iter().find(|(id, _)| *id == project).expect("project has counters").1
+}
+
+#[tokio::test]
+async fn counts_every_outcome_against_the_right_project() {
+    let proxy = Proxy::new("http");
+    let addr = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("a.test", 1), ("b.test", 2), ("idle.test", 3), ("dead.test", 4)]));
+    let (pa, pb) = (spawn_app("a").await, spawn_app("b").await);
+    proxy.set_upstream(1, Some(Upstream::new(10, pa)), Some(RateLimit { requests_per_second: 1, burst: 3 }));
+    proxy.set_upstream(2, Some(Upstream::new(20, pb)), None);
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    proxy.set_upstream(4, Some(Upstream::new(40, closed)), None);
+
+    // Project 1: a burst of 3 allowed, then 2 limited. Project 2: 4 plain requests.
+    for _ in 0..5 {
+        fetch(addr, "a.test", "GET", "/", "", b"").await;
+    }
+    for _ in 0..4 {
+        assert_eq!(fetch(addr, "b.test", "GET", "/", "", b"").await.0, 200);
+    }
+    assert_eq!(fetch(addr, "idle.test", "GET", "/", "", b"").await.0, 503);
+    assert_eq!(fetch(addr, "dead.test", "GET", "/", "", b"").await.0, 502);
+    assert_eq!(fetch(addr, "nobody.test", "GET", "/", "", b"").await.0, 404);
+    assert_eq!(fetch(addr, "also-nobody.test", "GET", "/x", "", b"").await.0, 404);
+
+    let (a, b, idle, dead) = (snap_of(&proxy, 1), snap_of(&proxy, 2), snap_of(&proxy, 3), snap_of(&proxy, 4));
+    assert_eq!((a.requests, a.s2xx, a.s4xx, a.limited), (5, 3, 2, 2), "3 served, 2 rate limited: {a:?}");
+    assert_eq!((b.requests, b.s2xx, b.s4xx, b.s5xx, b.limited), (4, 4, 0, 0, 0), "project 2 is untouched by project 1's limit");
+    assert_eq!((idle.requests, idle.s5xx), (1, 1), "a 503 for a project with no live release is its own error");
+    assert_eq!((dead.requests, dead.s5xx, dead.upstream_errors), (1, 1, 1), "a 502 is counted as an upstream error");
+    assert_eq!(proxy.unrouted(), 2, "unknown hosts belong to no project");
+    assert_eq!(b.latency.iter().sum::<u64>(), 4, "each request recorded one latency");
+    assert!(b.quantile_ms(0.95).is_some());
+    assert!(b.bytes_out >= 4 * "app b".len() as u64, "bytes served are counted: {}", b.bytes_out);
+}
+
+#[tokio::test]
+async fn counters_survive_a_redeploy_swap_and_bytes_match_what_clients_got() {
+    let proxy = Proxy::new("http");
+    let addr = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("app.test", 1)]));
+    proxy.set_upstream(1, Some(Upstream::new(1, spawn_app("old").await)), None);
+    let mut received = 0;
+    for _ in 0..3 {
+        received += fetch(addr, "app.test", "GET", "/", "", b"").await.2.len() as u64;
+    }
+    let before = snap_of(&proxy, 1);
+    assert_eq!((before.requests, before.bytes_out), (3, received));
+
+    // A new release replaces the upstream: the totals must keep counting, not restart.
+    proxy.set_upstream(1, Some(Upstream::new(2, spawn_app("new").await)), None);
+    received += fetch(addr, "app.test", "GET", "/", "", b"").await.2.len() as u64;
+    let after = snap_of(&proxy, 1);
+    assert_eq!(after.requests, 4, "the swap did not reset the counters");
+    assert_eq!(after.bytes_out, received, "bytes counted equal bytes received");
+    // The sampler's view: the difference since its previous reading.
+    let delta = after.since(&before);
+    assert_eq!((delta.requests, delta.s2xx), (1, 1));
+
+    // Deleting the project drops its counters; the dashboard pseudo-project is never reported.
+    proxy.set_upstream(DASHBOARD, Some(Upstream::new(0, 1234)), None);
+    assert!(proxy.snapshots().iter().all(|(id, _)| *id != DASHBOARD));
+    proxy.remove_project(1);
+    assert!(proxy.snapshots().is_empty());
 }
 
 #[test]
@@ -272,4 +343,102 @@ fn normalizes_hosts() {
     assert_eq!(normalize_host("example.com."), "example.com");
     assert_eq!(normalize_host("[::1]:8080"), "[::1]");
     assert_eq!(normalize_host(""), "");
+}
+
+#[test]
+fn host_matching_edge_cases_without_allocation() {
+    let n = |raw: &str| {
+        let mut buf = [0u8; 256];
+        normalize_into(raw, &mut buf).map(str::to_string)
+    };
+    assert_eq!(n("Example.COM:8080").as_deref(), Some("example.com"));
+    assert_eq!(n("  api.test.  ").as_deref(), Some("api.test"));
+    assert_eq!(n("[::1]:80").as_deref(), Some("[::1]"));
+    assert_eq!(n("[2001:DB8::1]").as_deref(), Some("[2001:db8::1]"));
+    assert_eq!(n("[::1").as_deref(), None, "an unterminated IPv6 literal is rejected, not guessed");
+    assert_eq!(n("").as_deref(), None);
+    assert_eq!(n(":8080").as_deref(), None, "a port with no host");
+    assert_eq!(n("...").as_deref(), None);
+    assert_eq!(n(&"a".repeat(256)).as_deref().map(str::len), Some(256), "exactly the buffer size fits");
+    assert_eq!(n(&"a".repeat(257)), None, "longer than any hostname: refused, never truncated into a match");
+    // Non-ASCII bytes are not lowercased and simply fail to match any route.
+    assert!(n("EXÄMPLE.test").is_some());
+    // The public String form agrees.
+    assert_eq!(normalize_host("A.B.Test:1"), "a.b.test");
+    assert_eq!(normalize_host(&"x".repeat(300)), "");
+}
+
+#[test]
+fn the_upstream_uri_keeps_path_and_query_and_defaults_to_root() {
+    let up = Upstream::new(1, 4321);
+    let uri = |pq: Option<&str>| {
+        let pq = pq.map(|s| s.parse::<PathAndQuery>().unwrap());
+        upstream_uri(&up, pq.as_ref()).unwrap().to_string()
+    };
+    assert_eq!(uri(Some("/a/b?x=1&y=%20z")), "http://127.0.0.1:4321/a/b?x=1&y=%20z");
+    assert_eq!(uri(Some("/")), "http://127.0.0.1:4321/");
+    assert_eq!(uri(Some("/?")), "http://127.0.0.1:4321/?");
+    assert_eq!(uri(None), "http://127.0.0.1:4321/", "no path (e.g. OPTIONS *) goes to the root");
+    assert_eq!(Upstream::new(2, 1).authority.as_str(), "127.0.0.1:1");
+}
+
+#[test]
+fn client_address_headers_are_exact() {
+    for ip in ["203.0.113.9", "10.0.0.1", "::1", "2001:db8::ff", "::ffff:192.0.2.1", "255.255.255.255"] {
+        let addr: IpAddr = ip.parse().unwrap();
+        assert_eq!(ip_header_value(addr).to_str().unwrap(), addr.to_string());
+    }
+    // The longest textual IPv6 form still fits the 46-byte buffer.
+    let longest: IpAddr = "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255".parse().unwrap();
+    assert_eq!(ip_header_value(longest).to_str().unwrap(), longest.to_string());
+}
+
+#[test]
+fn rate_limit_shards_spread_clients_and_never_mix_them_up() {
+    let mut hits = [0usize; SHARDS];
+    for project in 1..=4 {
+        for host in 0..=250u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + host * 7919));
+            let s = shard_of(project, ip);
+            assert!(s < SHARDS);
+            assert_eq!(s, shard_of(project, ip), "a client always lands on the same shard");
+            hits[s] += 1;
+        }
+    }
+    let (min, max) = (hits.iter().min().unwrap(), hits.iter().max().unwrap());
+    assert!(*min > 0 && *max < 3 * (1004 / SHARDS), "clients spread over the shards: {hits:?}");
+    // Two clients on different shards (or the same) never share tokens.
+    let proxy = Proxy::new("http");
+    let limit = RateLimit { requests_per_second: 1, burst: 1 };
+    let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+    assert!(proxy.check_rate(1, a, limit).is_ok());
+    assert!(proxy.check_rate(1, a, limit).is_err());
+    assert!(proxy.check_rate(1, b, limit).is_ok(), "the other client is untouched");
+    let v6: IpAddr = "2001:db8::1".parse().unwrap();
+    assert!(proxy.check_rate(1, v6, limit).is_ok());
+}
+
+#[tokio::test]
+async fn hop_by_hop_headers_are_stripped_in_both_directions_and_upgrades_survive() {
+    use axum::http::HeaderMap;
+    let mut h = HeaderMap::new();
+    h.insert("connection", "keep-alive, x-secret-hop".parse().unwrap());
+    h.insert("x-secret-hop", "1".parse().unwrap());
+    h.insert("keep-alive", "timeout=5".parse().unwrap());
+    h.insert("te", "trailers".parse().unwrap());
+    h.insert("transfer-encoding", "chunked".parse().unwrap());
+    h.insert("x-app-header", "kept".parse().unwrap());
+    strip_hop_by_hop(&mut h, false);
+    assert!(h.keys().map(|k| k.as_str()).eq(["x-app-header"]), "{h:?}");
+
+    let mut up = HeaderMap::new();
+    up.insert("connection", "Upgrade".parse().unwrap());
+    up.insert("upgrade", "websocket".parse().unwrap());
+    strip_hop_by_hop(&mut up, true);
+    assert_eq!((up["connection"].to_str().unwrap(), up["upgrade"].to_str().unwrap()), ("upgrade", "websocket"));
+    // The fast path (no Connection header at all) allocates nothing and changes nothing else.
+    let mut plain = HeaderMap::new();
+    plain.insert("x-a", "1".parse().unwrap());
+    strip_hop_by_hop(&mut plain, false);
+    assert_eq!(plain.len(), 1);
 }

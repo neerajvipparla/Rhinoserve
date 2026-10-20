@@ -6,7 +6,9 @@ use crate::logs;
 use crate::state::AppState;
 use serveit_core::models::{Alert, MetricPoint, Plan, Project};
 use serveit_core::util::now;
+use serveit_proxy::Snapshot;
 use serveit_run::health;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
@@ -34,61 +36,130 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     let interval = state.opts.monitor_interval;
     tracing::info!("housekeeping every {}s", interval.as_secs_f64());
     let mut last_audit_prune: Option<Instant> = None;
+    let mut sampler = Sampler::new();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
             _ = stop.wait_for(|s| *s) => return,
         }
         housekeeping(&state, &mut last_audit_prune).await;
-        sample_metrics(&state).await;
+        sample_metrics(&state, &mut sampler).await;
     }
 }
 
-/// Record what each live app and the host are using right now.
-async fn sample_metrics(state: &AppState) {
-    let ts = now();
+/// State carried between sampling ticks: the proxy counters at the previous tick, so each tick
+/// records what happened since, and when that tick was.
+struct Sampler {
+    prev: HashMap<i64, Snapshot>,
+    last: Instant,
+    /// serveit's own cumulative CPU seconds at the previous tick.
+    own_cpu: Option<(Instant, f64)>,
+}
+
+impl Sampler {
+    fn new() -> Self {
+        Self { prev: HashMap::new(), last: Instant::now(), own_cpu: None }
+    }
+}
+
+/// The request-side columns of a metrics row: counts since the last tick, and latency
+/// percentiles of just those requests.
+fn request_columns(point: &mut MetricPoint, delta: &Snapshot, span_s: f64) {
+    let n = |v: u64| i64::try_from(v).ok();
+    point.req = n(delta.requests);
+    point.s2xx = n(delta.s2xx);
+    point.s3xx = n(delta.s3xx);
+    point.s4xx = n(delta.s4xx);
+    point.s5xx = n(delta.s5xx);
+    point.limited = n(delta.limited);
+    point.bytes_out = n(delta.bytes_out);
+    point.span_s = Some(span_s);
+    point.p50_ms = delta.quantile_ms(0.50);
+    point.p95_ms = delta.quantile_ms(0.95);
+}
+
+/// Record what each live app and the host are using, and how many requests each served, since
+/// the previous tick. One row per project holding every figure, written in one transaction.
+async fn sample_metrics(state: &AppState, sampler: &mut Sampler) {
+    sample_metrics_at(state, sampler, now()).await;
+}
+
+/// `ts` is a parameter so tests can place ticks on distinct seconds. In production consecutive
+/// ticks are at least `monitor_interval` (>= 1s) apart, so each gets its own timestamp.
+async fn sample_metrics_at(state: &AppState, sampler: &mut Sampler, ts: i64) {
+    let span_s = sampler.last.elapsed().as_secs_f64().max(0.001);
+    sampler.last = Instant::now();
+    let counters: HashMap<i64, Snapshot> = state.proxy.snapshots().into_iter().collect();
+    let empty = Snapshot::default();
+    let mut batch: Vec<(String, MetricPoint)> = Vec::new();
+
     match state.db.list_projects() {
         Ok(projects) => {
             for project in projects {
-                let Some(deploy) = project.current_deploy_id else { continue };
-                // Same rule as the uptime checks: only what the proxy is serving.
-                if state.proxy.upstream_of(project.id).is_none() {
+                // Resources only for what the proxy is serving (same rule as the uptime checks)...
+                let stats = match project.current_deploy_id {
+                    Some(deploy) if state.proxy.upstream_of(project.id).is_some() => state.runner.stats(deploy).await,
+                    _ => None,
+                };
+                // ...but request counts for any project with counters: a project answering 503s has
+                // no upstream and must still show them, and a static site has no process stats.
+                let delta = counters.get(&project.id).map(|now| now.since(sampler.prev.get(&project.id).unwrap_or(&empty)));
+                if stats.is_none() && delta.as_ref().is_none_or(|d| d.requests == 0) {
                     continue;
                 }
-                if let Some(stats) = state.runner.stats(deploy).await {
-                    let point = MetricPoint {
-                        ts,
-                        cpu: stats.cpu_percent,
-                        mem_bytes: i64::try_from(stats.mem_bytes).ok(),
-                        ..Default::default()
-                    };
-                    if let Err(e) = state.db.record_metric(&format!("p:{}", project.id), &point) {
-                        tracing::error!("recording metrics for {}: {e:#}", project.name);
-                    }
+                let mut point = MetricPoint { ts, ..Default::default() };
+                if let Some(st) = stats {
+                    point.cpu = st.cpu_percent;
+                    point.mem_bytes = i64::try_from(st.mem_bytes).ok();
                 }
+                request_columns(&mut point, &delta.unwrap_or_default(), span_s);
+                batch.push((format!("p:{}", project.id), point));
             }
         }
         Err(e) => tracing::error!("listing projects for metrics: {e:#}"),
     }
+    // Replaced wholesale: counters of deleted projects drop out instead of accumulating.
+    sampler.prev = counters;
+
+    // serveit's own footprint, so the System page can show what the dashboard itself costs.
+    if let Some((cpu_secs, rss)) = serveit_run::stats::self_stats() {
+        let tick = Instant::now();
+        let cpu = sampler
+            .own_cpu
+            .and_then(|(then, prev)| serveit_run::stats::cpu_percent(prev, cpu_secs, tick.duration_since(then).as_secs_f64()));
+        sampler.own_cpu = Some((tick, cpu_secs));
+        batch.push((
+            "serveit".to_string(),
+            MetricPoint { ts, cpu, mem_bytes: i64::try_from(rss).ok(), ..Default::default() },
+        ));
+    }
 
     let root = state.paths.root().to_path_buf();
     let host = tokio::task::spawn_blocking(move || serveit_run::stats::host_sample(&root)).await.ok().flatten();
+    let have_host = host.is_some();
     if let Some(h) = host {
-        let point = MetricPoint {
-            ts,
-            load_pct: Some(h.load_pct),
-            mem_pct: h.mem_used_pct,
-            disk_pct: Some(h.disk_used_pct),
-            ..Default::default()
-        };
-        match state.db.record_metric("host", &point) {
-            Ok(()) => {
-                if let Err(e) = evaluate_host(state) {
-                    tracing::error!("evaluating host alerts: {e:#}");
-                }
+        batch.push((
+            "host".to_string(),
+            MetricPoint {
+                ts,
+                load_pct: Some(h.load_pct),
+                mem_pct: h.mem_used_pct,
+                disk_pct: Some(h.disk_used_pct),
+                ..Default::default()
+            },
+        ));
+    }
+    if batch.is_empty() {
+        return;
+    }
+    match state.db.record_metrics(&batch) {
+        Ok(()) if have_host => {
+            if let Err(e) = evaluate_host(state) {
+                tracing::error!("evaluating host alerts: {e:#}");
             }
-            Err(e) => tracing::error!("recording host metrics: {e:#}"),
         }
+        Ok(()) => {}
+        Err(e) => tracing::error!("recording metrics: {e:#}"),
     }
 }
 
@@ -346,6 +417,65 @@ mod tests {
         assert_eq!(state.db.recent_alerts(10).unwrap()[0].state, "resolved");
         // No memory figure on this "machine": nothing about memory ever fires.
         assert!(state.db.recent_alerts(10).unwrap().iter().all(|a| a.kind == "disk_high"));
+    }
+
+    fn point_of(state: &AppState, project: i64) -> Vec<MetricPoint> {
+        state.db.metrics_since(&format!("p:{project}"), 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_sampler_records_per_tick_request_deltas_for_every_kind_of_project() {
+        let state = test_state();
+        let served = state.db.create_project("served", "/r", "main").unwrap();
+        let broken = state.db.create_project("no-release", "/r", "main").unwrap();
+        let quiet = state.db.create_project("quiet", "/r", "main").unwrap();
+        state.proxy.set_hosts([("a.test".to_string(), served), ("b.test".to_string(), broken), ("c.test".to_string(), quiet)].into());
+        state.proxy.set_upstream(served, Some(serveit_proxy::Upstream::new(1, 1)), None);
+        // `broken` has a route but no upstream: it answers 503s. `quiet` has nothing at all.
+        let (s, b) = (state.proxy.stats_of(served).unwrap(), state.proxy.stats_of(broken).unwrap());
+        for _ in 0..5 {
+            s.record(200, 2_000);
+        }
+        s.record(500, 90_000);
+        s.add_bytes_out(600);
+        for _ in 0..3 {
+            b.record(503, 0);
+        }
+
+        let mut sampler = Sampler::new();
+        sample_metrics_at(&state, &mut sampler, 1_000).await;
+        let first = &point_of(&state, served)[0];
+        assert_eq!((first.req, first.s2xx, first.s5xx, first.bytes_out), (Some(6), Some(5), Some(1), Some(600)));
+        assert!(first.span_s.unwrap() > 0.0 && first.p95_ms.unwrap() >= 90.0, "{first:?}");
+        assert_eq!(first.cpu, None, "no process stats here, so no CPU: and the row was still written");
+        let unserved = &point_of(&state, broken)[0];
+        assert_eq!((unserved.req, unserved.s5xx), (Some(3), Some(3)), "503s from a project with no upstream are counted");
+        assert!(point_of(&state, quiet).is_empty(), "nothing to say about a project with no traffic and no process");
+
+        // The next tick records only what happened since, not the running total.
+        for _ in 0..4 {
+            s.record(200, 1_000);
+        }
+        sampler.last -= Duration::from_secs(60);
+        sample_metrics_at(&state, &mut sampler, 1_060).await;
+        let second = point_of(&state, served);
+        assert_eq!(second.len(), 2);
+        let last = second.last().unwrap();
+        assert_eq!((last.req, last.s5xx), (Some(4), Some(0)), "a delta of 4, not 10");
+        assert!((59.0..=61.0).contains(&last.span_s.unwrap()), "{last:?}");
+        assert!(last.p95_ms.unwrap() < 5.0, "latency percentiles cover only this tick's requests");
+
+        // A project with counters but no new traffic and no process records nothing more.
+        let before = point_of(&state, broken).len();
+        sample_metrics_at(&state, &mut sampler, 1_120).await;
+        assert_eq!(point_of(&state, broken).len(), before, "no traffic, no row");
+
+        // A deleted project's counters leave the sampler's memory.
+        state.proxy.remove_project(served);
+        sample_metrics_at(&state, &mut sampler, 1_180).await;
+        assert!(!sampler.prev.contains_key(&served));
+        // The host is sampled alongside, in the same transaction.
+        assert!(!state.db.metrics_since("host", 0).unwrap().is_empty());
     }
 
     #[test]

@@ -74,6 +74,35 @@ pub struct MetricPoint {
     pub load_pct: Option<f64>,
     pub mem_pct: Option<f64>,
     pub disk_pct: Option<f64>,
+    /// Requests in the interval this point covers, and their status classes.
+    pub req: Option<i64>,
+    pub s2xx: Option<i64>,
+    pub s3xx: Option<i64>,
+    pub s4xx: Option<i64>,
+    pub s5xx: Option<i64>,
+    /// 429s sent by the rate limiter (also counted in `s4xx`).
+    pub limited: Option<i64>,
+    pub bytes_out: Option<i64>,
+    /// Seconds the counts cover, so a rate is `req / span_s` whatever the sampling interval.
+    pub span_s: Option<f64>,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+}
+
+/// A project's request totals over a window, for the dashboard.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct RequestTotals {
+    pub scope: String,
+    pub req: i64,
+    pub s2xx: i64,
+    pub s3xx: i64,
+    pub s4xx: i64,
+    pub s5xx: i64,
+    pub limited: i64,
+    pub bytes_out: i64,
+    pub span_s: f64,
+    /// The worst 1-minute p95 in the window.
+    pub worst_p95_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]

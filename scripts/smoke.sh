@@ -526,7 +526,7 @@ SSE=$!
 sleep 1
 via node.localhost "/say?x=hello-from-test" >/dev/null
 sleep 2; wait "$SSE" 2>/dev/null || true
-grep -q 'starting on port' "$WORK/sse-live.txt" && pass "a viewer first sees the app's recent output" || fail "no initial tail: $(head -c 300 "$WORK/sse-live.txt")"
+grep -q 'starting.* on port' "$WORK/sse-live.txt" && pass "a viewer first sees the app's recent output" || fail "no initial tail: $(head -c 300 "$WORK/sse-live.txt")"
 grep -q 'SAY x=hello-from-test' "$WORK/sse-live.txt" && pass "a line logged after the viewer connected arrives live" || fail "live line missing"
 api "/projects/$NID/deploys/$D2/app-log" | has 'SAY x=hello-from-test' && pass "the raw log has it too" || fail "raw log missing the line"
 out=$(page "/projects/$NID/logs"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'EventSource' && echo "$out" | has 'deploy #' && pass "the logs page renders" || fail "logs page wrong"
@@ -674,7 +674,7 @@ sleep 5
 freeze
 wait_event alert.firing node-app 45 && pass "freezing the app's whole process group raises exactly the down alert" || { thaw; fail "no down alert after the app froze"; }
 [ "$(api /api/v1/alerts | json "len([a for a in d['firing'] if a['kind']=='down' and a['project_id']==$NID])")" = 1 ] && pass "it is listed as firing through the API" || { thaw; fail "firing alert missing from the API"; }
-out=$(page "/projects/$NID"); echo "$out" | has 'badge b-failed">down' && pass "the project page shows it as down" || { thaw; fail "project page does not show down"; }
+out=$(page "/projects/$NID"); echo "$out" | has 'data-health="down"' && pass "the project page shows it as down" || { thaw; fail "project page does not show down"; }
 out=$(page /); echo "$out" | has 'dot down' && pass "and so does the dashboard" || { thaw; fail "dashboard does not show down"; }
 sleep 8
 [ "$(events alert.firing node-app)" = 1 ] && pass "several more failed checks do not fire it again" || { thaw; fail "the down alert fired more than once"; }

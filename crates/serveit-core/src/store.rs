@@ -1,7 +1,7 @@
 //! Queries. All of them are plain functions on [`Db`] so callers never see SQL.
 
 use crate::db::Db;
-use crate::models::{Alert, AuditEntry, Check, Deploy, MetricPoint, Project, User, status};
+use crate::models::{Alert, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, User, status};
 use crate::util::now;
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, Row, params};
@@ -381,27 +381,45 @@ impl Db {
     // ---- metrics ----
 
     pub fn record_metric(&self, scope: &str, point: &MetricPoint) -> Result<()> {
+        self.record_metrics(&[(scope.to_string(), point.clone())])
+    }
+
+    /// Write many samples in one transaction: a sampling tick is one commit, not one per
+    /// project. A scope's whole row is written at once, so resource figures and request
+    /// counts for the same instant can never overwrite each other's columns.
+    pub fn record_metrics(&self, points: &[(String, MetricPoint)]) -> Result<()> {
         self.with(|c| {
-            c.execute(
-                "INSERT OR REPLACE INTO metrics_1m (scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![scope, point.ts, point.cpu, point.mem_bytes, point.load_pct, point.mem_pct, point.disk_pct],
-            )?;
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO metrics_1m
+                       (scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct,
+                        req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p50_ms, p95_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                )?;
+                for (scope, p) in points {
+                    stmt.execute(params![
+                        scope, p.ts, p.cpu, p.mem_bytes, p.load_pct, p.mem_pct, p.disk_pct,
+                        p.req, p.s2xx, p.s3xx, p.s4xx, p.s5xx, p.limited, p.bytes_out, p.span_s, p.p50_ms, p.p95_ms
+                    ])?;
+                }
+            }
+            tx.commit()?;
             Ok(())
         })
     }
 
     /// Oldest first: 15-minute averages for the older stretch, then raw samples.
     pub fn metrics_since(&self, scope: &str, since_ts: i64) -> Result<Vec<MetricPoint>> {
+        const COLS: &str = "ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct,
+                            req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p50_ms, p95_ms";
         self.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct FROM metrics_15m
-                   WHERE scope = ?1 AND ts >= ?2
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {COLS} FROM metrics_15m WHERE scope = ?1 AND ts >= ?2
                  UNION ALL
-                 SELECT ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct FROM metrics_1m
-                   WHERE scope = ?1 AND ts >= ?2
-                 ORDER BY ts",
-            )?;
+                 SELECT {COLS} FROM metrics_1m WHERE scope = ?1 AND ts >= ?2
+                 ORDER BY ts"
+            ))?;
             Ok(stmt
                 .query_map(params![scope, since_ts], |r| {
                     Ok(MetricPoint {
@@ -411,6 +429,82 @@ impl Db {
                         load_pct: r.get(3)?,
                         mem_pct: r.get(4)?,
                         disk_pct: r.get(5)?,
+                        req: r.get(6)?,
+                        s2xx: r.get(7)?,
+                        s3xx: r.get(8)?,
+                        s4xx: r.get(9)?,
+                        s5xx: r.get(10)?,
+                        limited: r.get(11)?,
+                        bytes_out: r.get(12)?,
+                        span_s: r.get(13)?,
+                        p50_ms: r.get(14)?,
+                        p95_ms: r.get(15)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Requests per minute and 5xx per minute across all projects, per timestamp, for the
+    /// dashboard's traffic chart. One query; rates use the span each row covers, so 1-minute and
+    /// 15-minute rows are comparable.
+    pub fn traffic_series(&self, since_ts: i64) -> Result<Vec<(i64, f64, f64)>> {
+        self.with(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT ts, SUM(req), SUM(s5xx), MAX(span_s)
+                 FROM (SELECT ts, req, s5xx, span_s FROM metrics_15m WHERE ts >= ?1 AND scope LIKE 'p:%'
+                       UNION ALL
+                       SELECT ts, req, s5xx, span_s FROM metrics_1m WHERE ts >= ?1 AND scope LIKE 'p:%')
+                 WHERE req IS NOT NULL AND span_s > 0
+                 GROUP BY ts ORDER BY ts",
+            )?;
+            Ok(stmt
+                .query_map([since_ts], |r| {
+                    let span: f64 = r.get(3)?;
+                    let (req, errs): (i64, Option<i64>) = (r.get(1)?, r.get(2)?);
+                    Ok((r.get(0)?, req as f64 / span * 60.0, errs.unwrap_or(0) as f64 / span * 60.0))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// One project's request totals since `since_ts` (a primary-key range scan).
+    pub fn request_totals_of(&self, scope: &str, since_ts: i64) -> Result<Option<RequestTotals>> {
+        Ok(self.request_totals_in(since_ts, Some(scope))?.into_iter().next())
+    }
+
+    /// Every project's request totals since `since_ts`, in one pass over both tables (not one
+    /// query per project).
+    pub fn request_totals(&self, since_ts: i64) -> Result<Vec<RequestTotals>> {
+        self.request_totals_in(since_ts, None)
+    }
+
+    fn request_totals_in(&self, since_ts: i64, scope: Option<&str>) -> Result<Vec<RequestTotals>> {
+        self.with(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT scope, SUM(req), SUM(s2xx), SUM(s3xx), SUM(s4xx), SUM(s5xx), SUM(limited),
+                        SUM(bytes_out), SUM(span_s), MAX(p95_ms)
+                 FROM (SELECT scope, req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p95_ms
+                         FROM metrics_15m WHERE ts >= ?1 AND scope LIKE 'p:%' AND (?2 IS NULL OR scope = ?2)
+                       UNION ALL
+                       SELECT scope, req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p95_ms
+                         FROM metrics_1m WHERE ts >= ?1 AND scope LIKE 'p:%' AND (?2 IS NULL OR scope = ?2))
+                 GROUP BY scope",
+            )?;
+            Ok(stmt
+                .query_map(params![since_ts, scope], |r| {
+                    let n = |i: usize| -> rusqlite::Result<i64> { Ok(r.get::<_, Option<i64>>(i)?.unwrap_or(0)) };
+                    Ok(RequestTotals {
+                        scope: r.get(0)?,
+                        req: n(1)?,
+                        s2xx: n(2)?,
+                        s3xx: n(3)?,
+                        s4xx: n(4)?,
+                        s5xx: n(5)?,
+                        limited: n(6)?,
+                        bytes_out: n(7)?,
+                        span_s: r.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
+                        worst_p95_ms: r.get(9)?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?)
@@ -435,9 +529,13 @@ impl Db {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute(
-                "INSERT OR REPLACE INTO metrics_15m (scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct)
+                "INSERT OR REPLACE INTO metrics_15m
+                   (scope, ts, cpu, mem_bytes, load_pct, mem_pct, disk_pct,
+                    req, s2xx, s3xx, s4xx, s5xx, limited, bytes_out, span_s, p50_ms, p95_ms)
                  SELECT scope, (ts / ?1) * ?1, AVG(cpu), CAST(AVG(mem_bytes) AS INTEGER),
-                        AVG(load_pct), AVG(mem_pct), AVG(disk_pct)
+                        AVG(load_pct), AVG(mem_pct), AVG(disk_pct),
+                        SUM(req), SUM(s2xx), SUM(s3xx), SUM(s4xx), SUM(s5xx), SUM(limited),
+                        SUM(bytes_out), SUM(span_s), AVG(p50_ms), MAX(p95_ms)
                  FROM metrics_1m WHERE ts < ?2 GROUP BY scope, (ts / ?1) * ?1",
                 params![BUCKET, cutoff],
             )?;
@@ -458,6 +556,75 @@ impl Db {
             c.execute("DELETE FROM metrics_1m WHERE scope = ?1", [scope])?;
             c.execute("DELETE FROM metrics_15m WHERE scope = ?1", [scope])?;
             Ok(())
+        })
+    }
+
+    // ---- bulk reads for the dashboard (a fixed number of queries however many projects) ----
+
+    /// The newest uptime check of every project that has one.
+    pub fn last_checks(&self) -> Result<std::collections::HashMap<i64, Check>> {
+        self.with(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT c.project_id, c.ts, c.ok, c.status, c.latency_ms
+                 FROM checks c
+                 JOIN (SELECT project_id, MAX(ts) AS mts FROM checks GROUP BY project_id) m
+                   ON c.project_id = m.project_id AND c.ts = m.mts",
+            )?;
+            Ok(stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        Check { ts: r.get(1)?, ok: r.get::<_, i64>(2)? != 0, status: r.get(3)?, latency_ms: r.get(4)? },
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Each project's most recent deploy.
+    pub fn latest_deploy_per_project(&self) -> Result<std::collections::HashMap<i64, Deploy>> {
+        self.with(|c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {DEPLOY_COLS} FROM deploys WHERE id IN (SELECT MAX(id) FROM deploys GROUP BY project_id)"
+            ))?;
+            Ok(stmt
+                .query_map([], deploy_row)?
+                .map(|d| d.map(|d| (d.project_id, d)))
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn deploys_by_ids(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, Deploy>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        self.with(|c| {
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut stmt = c.prepare(&format!("SELECT {DEPLOY_COLS} FROM deploys WHERE id IN ({marks})"))?;
+            Ok(stmt
+                .query_map(rusqlite::params_from_iter(ids.iter()), deploy_row)?
+                .map(|d| d.map(|d| (d.id, d)))
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn domains_by_project(&self) -> Result<std::collections::HashMap<i64, Vec<String>>> {
+        let mut out: std::collections::HashMap<i64, Vec<String>> = Default::default();
+        for (domain, project) in self.all_domains()? {
+            out.entry(project).or_default().push(domain);
+        }
+        out.values_mut().for_each(|d| d.sort());
+        Ok(out)
+    }
+
+    pub fn preview_counts(&self) -> Result<std::collections::HashMap<i64, usize>> {
+        self.with(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT parent_id, COUNT(*) FROM projects WHERE parent_id IS NOT NULL GROUP BY parent_id",
+            )?;
+            Ok(stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize)))?
+                .collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -1054,6 +1221,97 @@ mod tests {
         assert_eq!(db.prune_metrics(t0 + 901).unwrap(), 2, "old 15-minute rows can be pruned");
         db.delete_metrics("p:1").unwrap();
         assert!(db.metrics_since("p:1", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn request_counters_roll_up_as_sums_and_worst_p95_and_totals_come_from_one_query() {
+        let db = Db::open_in_memory().unwrap();
+        let t0 = 1_000_000_i64 / 900 * 900;
+        let req = |ts: i64, req: i64, errs: i64, limited: i64, p50: f64, p95: f64| MetricPoint {
+            ts, req: Some(req), s2xx: Some(req - errs - limited), s4xx: Some(limited), s5xx: Some(errs),
+            limited: Some(limited), bytes_out: Some(req * 100), span_s: Some(60.0), p50_ms: Some(p50), p95_ms: Some(p95),
+            ..Default::default()
+        };
+        db.record_metrics(&[
+            ("p:1".into(), req(t0, 100, 2, 10, 4.0, 20.0)),
+            ("p:2".into(), req(t0, 50, 0, 0, 2.0, 9.0)),
+        ]).unwrap();
+        db.record_metrics(&[("p:1".into(), req(t0 + 60, 300, 6, 0, 6.0, 80.0))]).unwrap();
+        db.record_metric("host", &MetricPoint { ts: t0, load_pct: Some(1.0), ..Default::default() }).unwrap();
+
+        // Totals from raw rows, in one query, and only for projects.
+        let totals = db.request_totals(0).unwrap();
+        assert_eq!(totals.len(), 2, "the host scope is not a project: {totals:?}");
+        let p1 = totals.iter().find(|t| t.scope == "p:1").unwrap();
+        assert_eq!((p1.req, p1.s5xx, p1.limited, p1.bytes_out, p1.span_s, p1.worst_p95_ms), (400, 8, 10, 40_000, 120.0, Some(80.0)));
+
+        // After a rollup the totals are the same: counts are sums, so nothing is lost or doubled.
+        db.rollup_metrics(t0 + 2 * 86_400, 86_400).unwrap();
+        let rolled = db.metrics_since("p:1", 0).unwrap();
+        assert_eq!(rolled.len(), 1);
+        assert_eq!((rolled[0].req, rolled[0].s5xx, rolled[0].span_s), (Some(400), Some(8), Some(120.0)));
+        assert_eq!(rolled[0].p95_ms, Some(80.0), "p95 of a bucket is the worst p95 inside it, never an average");
+        assert_eq!(rolled[0].p50_ms, Some(5.0), "p50 is averaged");
+        assert_eq!(db.request_totals(0).unwrap().iter().find(|t| t.scope == "p:1").unwrap(), p1);
+        // The window applies: nothing is that recent.
+        assert!(db.request_totals(t0 + 10 * 86_400).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bulk_dashboard_queries_agree_with_the_per_project_ones() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.create_project("a", "/r", "main").unwrap();
+        let b = db.create_project("b", "/r", "main").unwrap();
+        let prev = db.create_preview(a, "a-x", "/r", "x").unwrap();
+        db.set_project_domains(a, &["z.example.com".into(), "a.example.com".into()]).unwrap();
+        let d1 = db.create_deploy(a, "main", "manual").unwrap();
+        let d2 = db.create_deploy(a, "main", "manual").unwrap();
+        let d3 = db.create_deploy(b, "main", "manual").unwrap();
+        db.record_check(a, true, Some(200), Some(3)).unwrap();
+        db.record_check(a, false, None, None).unwrap();
+        db.record_check(b, true, Some(200), Some(1)).unwrap();
+
+        let latest = db.latest_deploy_per_project().unwrap();
+        assert_eq!((latest[&a].id, latest[&b].id), (d2, d3), "the newest deploy of each project, not the first");
+        assert_eq!(latest.len(), 2);
+        assert_eq!(db.deploys_by_ids(&[d1, d3]).unwrap().len(), 2);
+        assert!(db.deploys_by_ids(&[]).unwrap().is_empty());
+        assert_eq!(db.domains_by_project().unwrap()[&a], vec!["a.example.com", "z.example.com"]);
+        assert_eq!(db.preview_counts().unwrap()[&a], 1);
+        assert!(!db.preview_counts().unwrap().contains_key(&b) && prev > 0);
+        let checks = db.last_checks().unwrap();
+        assert_eq!(checks.len(), 2);
+        assert!(checks[&b].ok);
+
+        // Traffic: two projects at the same tick add up; per-minute rates use each row's span.
+        let row = |ts: i64, req: i64, s5: i64| MetricPoint { ts, req: Some(req), s5xx: Some(s5), span_s: Some(30.0), ..Default::default() };
+        db.record_metrics(&[("p:1".into(), row(100, 30, 3)), ("p:2".into(), row(100, 60, 0))]).unwrap();
+        db.record_metrics(&[("p:1".into(), row(130, 15, 0))]).unwrap();
+        let series = db.traffic_series(0).unwrap();
+        assert_eq!(series.len(), 2);
+        assert_eq!((series[0].0, series[0].1, series[0].2), (100, 180.0, 6.0), "(30+60) in 30s = 180/min, 3 errors in 30s = 6/min");
+        assert_eq!(series[1].1, 30.0);
+        assert!(db.traffic_series(1_000).unwrap().is_empty());
+        // One project's totals use the same data as the all-project query.
+        let one = db.request_totals_of("p:1", 0).unwrap().unwrap();
+        assert_eq!(one, db.request_totals(0).unwrap().into_iter().find(|t| t.scope == "p:1").unwrap());
+        assert_eq!((one.req, one.s5xx), (45, 3));
+        assert!(db.request_totals_of("p:9", 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn one_row_per_scope_per_tick_keeps_every_column() {
+        // The failure this guards against: two inserts for the same (scope, ts), the second
+        // replacing the first and wiping its columns.
+        let db = Db::open_in_memory().unwrap();
+        let both = MetricPoint { ts: 500, cpu: Some(12.0), mem_bytes: Some(1000), req: Some(7), s2xx: Some(7), ..Default::default() };
+        db.record_metrics(&[("p:1".into(), both)]).unwrap();
+        let got = db.metrics_since("p:1", 0).unwrap();
+        assert_eq!((got[0].cpu, got[0].mem_bytes, got[0].req), (Some(12.0), Some(1000), Some(7)), "resources and requests together");
+        // A project with no process stats (a static site in dev mode) still gets a request row.
+        db.record_metrics(&[("p:2".into(), MetricPoint { ts: 500, req: Some(3), ..Default::default() })]).unwrap();
+        let got = db.metrics_since("p:2", 0).unwrap();
+        assert_eq!((got[0].cpu, got[0].req), (None, Some(3)));
     }
 
     #[test]

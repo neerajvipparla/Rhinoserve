@@ -402,14 +402,53 @@ Where the code differs from, or narrows, the design above:
     in the data break the line. JSON: `/api/v1/projects/{id}/metrics`, `/api/v1/system/metrics`.
   - **Dev-mode caveat:** on Linux, `ps` reports CPU time to whole seconds, so dev-mode CPU there is
     coarse; systemd mode is exact.
+  - **Request metrics:** the proxy counts every request it handles, per project, with lock-free
+    atomics (no lock, allocation or syscall on the request path): total, 2xx/3xx/4xx/5xx, rate
+    limited (429), upstream errors (502/504), bytes served, and a log-linear latency histogram
+    (4 buckets per octave, so a reported p95 is within 25% of the truth). Counters are keyed by
+    project, so they survive redeploys and swaps. Requests that match no route are counted
+    separately ("unrouted"). The sampler reads the counters every tick, stores the delta (with the
+    interval's length, so rates are exact) as `p:<id>`, `host` and `serveit` rows, and rolls them up
+    with SUM for counts and MAX for p95. The dashboard shows totals and a traffic chart; the project
+    page shows requests/min, error rate, rate-limited count, p50/p95 and throughput;
+    `/system` shows serveit's own CPU and memory. JSON: `/api/v1/proxy/stats`.
+  - **Dashboard UI:** server-rendered with maud and one embedded stylesheet (`ui.css`, served
+    cached as `/static/app.css?v=<hash>`). It follows the Rust/UI (shadcn) design language: its
+    oklch tokens, cards, badges, tables and buttons, light and dark by `prefers-color-scheme`.
+    Rust/UI's own components are Leptos/WASM, which would add a client runtime to a single static
+    binary, so only the design system is adopted. Charts are inline SVG; there is no JavaScript
+    apart from the live log/deploy streams.
+  - **Footprint:** release builds use fat LTO, one codegen unit and stripped symbols. SQLite runs
+    WAL with `synchronous=NORMAL`; the sampler writes one batched transaction per tick; the
+    dashboard uses bulk queries instead of one per project; cgroup paths are cached. Static sites
+    are served from a bounded in-memory cache (files up to 512 KiB, 32 MiB and 2048 entries per
+    release; never evicts because a release is immutable; only 200s for plain GETs, never ranges,
+    HEAD or errors; conditional requests get a 304). A release's server is a separate process, so
+    the cache disappears with it.
+  - **Measured** (`scripts/bench.sh`, 64 connections, a laptop, release build; compare runs only on
+    the same machine): idle 5 MB RSS and 0.0% CPU with two apps deployed (27.8 MB / 0.0% before
+    this work). Proxying to a very fast app: 94k req/s, p50 0.67 ms, 46 µs of serveit CPU per
+    request (the app alone does 189k req/s; this is the proxy's cost). Static site through the proxy:
+    90k req/s at 58 µs/request (was 39k at 175). Dashboard: 20k renders/s (was 10k). The project page
+    got slower to render (99 to 125 µs of CPU) because it now draws request charts; it still does
+    13k/s.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
-- **Verification:** `cargo test --workspace` (94 unit tests); `scripts/smoke.sh` (184 end-to-end
+- **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`
+  (real systemd, Linux). Asserted on any machine: no request dropped or misrouted under 64
+  keep-alive connections; the proxy's counters equal what was sent and bytes served; the rate limit
+  admits `burst + rate x time` within 6% (measured 1199 against an expected 1200) with every
+  rejection a 429 carrying `Retry-After`; a forged `X-Forwarded-For` does not evade it; unlimited
+  projects are unaffected; per-client isolation (Linux, via a second loopback address); a
+  zero-downtime redeploy under load (27,000 requests, none failed, old release stopped); 100
+  concurrent slow requests and 800 simultaneous connections; a dead upstream gives a fast 502 while
+  other projects keep serving; dashboard pages stay correct under load; memory does not grow over
+  1.3 million further requests; idle CPU under 2%. Throughput is printed, not asserted.
+- **Verification:** `cargo test --workspace` (122 unit tests); `scripts/smoke.sh` (184 end-to-end
   checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
   script against the real systemd runner inside a throwaway privileged Debian container (needs
-  Docker on the machine running the test; serveit itself never uses it). That run last passed with
-  141 checks at milestone 4; the milestone 5 additions (cgroup stats, the Linux-only memory alert)
-  had not yet run under real systemd when this was written. The script covers login, static and Node
+  Docker on the machine running the test; serveit itself never uses it). Last results: 184 checks in dev mode, 212 under real
+  systemd, and the 43-check load test under real systemd (`TESTS="smoke load"`), all passing. The script covers login, static and Node
   deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
   the swap, a failed deploy keeping the old release, rollback, upgrade tunnelling, 429/404/503/400,
   untrusted-repo symlinks, signed webhooks (wrong secret, missing header, tampered body, wrong
