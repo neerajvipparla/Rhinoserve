@@ -62,6 +62,27 @@ enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Print a Caddyfile that puts HTTPS (Let's Encrypt certificates) in front of serveit.
+    CaddyConfig {
+        /// serveit's dashboard address (`serve --bind`); Caddy asks it which domains are valid.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        dashboard: String,
+        /// serveit's proxy address (`serve --proxy-bind`); Caddy forwards requests here.
+        #[arg(long, default_value = "127.0.0.1:8081")]
+        upstream: String,
+        /// Contact address for Let's Encrypt expiry notices.
+        #[arg(long)]
+        email: Option<String>,
+        /// Use Caddy's own private CA instead of Let's Encrypt (testing, private networks).
+        #[arg(long)]
+        internal: bool,
+        /// Caddy's HTTP port, if not 80.
+        #[arg(long)]
+        http_port: Option<u16>,
+        /// Caddy's HTTPS port, if not 443.
+        #[arg(long)]
+        https_port: Option<u16>,
+    },
     /// Inspect or move serveit's database.
     Db {
         #[command(subcommand)]
@@ -107,6 +128,11 @@ enum Command {
         /// new-project form, so you need not type absolute paths. Defaults to your home directory.
         #[arg(long, env = "SERVEIT_REPOS_DIR")]
         repos_dir: Option<PathBuf>,
+        /// A TLS terminator (Caddy, nginx) runs on this machine in front of serveit: believe the
+        /// X-Forwarded-For and X-Forwarded-Proto it sends, but only on connections from this machine.
+        /// Without it every visitor looks like 127.0.0.1 (one shared rate limit) and apps are told "http".
+        #[arg(long)]
+        trust_local_proxy: bool,
         /// Do not suggest local repositories on the new-project form.
         #[arg(long, conflicts_with = "repos_dir")]
         no_repos_dir: bool,
@@ -123,6 +149,18 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Command::CaddyConfig { dashboard, upstream, email, internal, http_port, https_port } = &cli.command {
+        let options = serveit_web::caddy::CaddyOptions {
+            dashboard: dashboard.clone(),
+            upstream: upstream.clone(),
+            email: email.clone(),
+            internal: *internal,
+            http_port: *http_port,
+            https_port: *https_port,
+        };
+        print!("{}", serveit_web::caddy::caddyfile(&options).map_err(anyhow::Error::msg)?);
+        return Ok(());
+    }
     if let Command::StaticServer { dir, port, spa } = &cli.command {
         // No data dir, no database: this runs as an unprivileged project user.
         return serveit_run::staticsite::serve(dir, *port, *spa)
@@ -154,8 +192,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
-        Command::StaticServer { .. } => unreachable!("handled above"),
-        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval, repos_dir, no_repos_dir } => {
+        Command::StaticServer { .. } | Command::CaddyConfig { .. } => unreachable!("handled above"),
+        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval, repos_dir, trust_local_proxy, no_repos_dir } => {
             // An explicit directory must exist; the home default is used only if it can be read.
             let repos_dir = match repos_dir {
                 Some(d) => Some(d.canonicalize().with_context(|| format!("--repos-dir {}", d.display()))?),
@@ -177,11 +215,16 @@ async fn main() -> Result<()> {
                 }
                 Arc::new(SystemdRunner::new(paths.root().to_path_buf())?)
             };
+            let proxy = Proxy::new("http");
+            if trust_local_proxy {
+                proxy.trust_local_forwarding(true);
+                tracing::info!("trusting X-Forwarded-For and X-Forwarded-Proto from connections on this machine");
+            }
             let state = AppState::new(
                 db,
                 paths,
                 runner,
-                Proxy::new("http"),
+                proxy,
                 Opts {
                     secure_cookies,
                     proxy_bind,

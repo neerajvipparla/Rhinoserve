@@ -1,6 +1,7 @@
 //! The dashboard, JSON API and deploy pipeline.
 
 pub mod alerts;
+pub mod caddy;
 pub mod charts;
 pub mod deploy;
 pub mod doppler;
