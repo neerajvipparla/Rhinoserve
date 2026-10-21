@@ -1,0 +1,287 @@
+# serveit
+
+**Docker-free deploys and a dashboard for your backends, in one Rust binary.**
+
+Point serveit at a git repo, push, and the app is built on your server, health-checked, and swapped
+in with zero downtime. No containers, no Kubernetes, no external services: just `git`, systemd and
+a SQLite file (or your own PostgreSQL).
+
+- **Push to deploy.** GitHub (or Gitea) webhooks, with a polling fallback for repos that cannot send them.
+- **Zero-downtime swaps.** The new release must pass a health gate before the proxy switches to it. The old one drains, then stops. A failed build leaves the live release untouched.
+- **Branch previews.** Any other branch gets its own URL, with its own variables, and is cleaned up when the branch is deleted.
+- **Built-in reverse proxy.** Host routing, WebSocket tunnelling, per-project rate limiting and fixed public ports.
+- **Observability included.** Live logs, CPU/memory and request charts, per-route latency, uptime checks, alerts and an audit log.
+- **Sandboxed apps.** Under systemd, each project runs as its own unprivileged user in a hardened unit.
+- **Small.** Idle, it measured about 5 MB of memory and 0% CPU with two apps deployed (laptop, release build, [`scripts/bench.sh`](scripts/bench.sh)).
+
+> **Status: pre-1.0, milestones 1 to 5 of [the roadmap](#roadmap) are done.** Read this before exposing it to the internet:
+>
+> - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of serveit, and only then pass `--secure-cookies`.
+> - **Secrets are stored in plaintext** in serveit's database (project variables, webhook secrets, Doppler tokens). Encryption at rest is milestone 6.
+> - **Apps may bind `0.0.0.0`**, so block their ports at your firewall; only the proxy's ports need to be public.
+> - Only public repos and repos reachable with an SSH key in the agent work. There are no per-project deploy keys yet.
+
+## How a deploy works
+
+```mermaid
+flowchart LR
+    A[git push] --> B[webhook or poll]
+    B --> C[clone + build<br/>as the project's user]
+    C --> D[start new release<br/>on a fresh port]
+    D --> E{health gate:<br/>3 passes in 60s}
+    E -- pass --> F[atomic route swap]
+    F --> G[drain old release<br/>up to 30s, then stop]
+    E -- fail --> H[stop new release<br/>old one keeps serving]
+```
+
+Deploys move through `queued → cloning → building → starting → live | failed`. The live release plus
+the two newest others are kept on disk, and **rollback** to a kept release is the same health-gated
+swap with no rebuild.
+
+## Requirements
+
+| | |
+|---|---|
+| To build | Rust 1.85+ |
+| To run | `git`, and `curl` (alert and Doppler delivery shell out to it) |
+| Dev mode (`--dev`) | macOS or Linux. Apps run as plain child processes. |
+| Production mode | Linux with systemd, running as root. Without `--dev`, `serve` refuses to start otherwise. |
+| Your apps | Their toolchains (`node`, `go`, `cargo`, ...) must be on the system `PATH` |
+
+## Quickstart (local, dev mode)
+
+```sh
+git clone https://github.com/neerajvipparla/serveit.git
+cd serveit
+cargo build --release
+
+# Create the admin user (password: 8+ characters). Data lives in ./.serveit in dev mode.
+printf 'correct-horse\n' | target/release/serveit --dev init --username admin --password-stdin
+
+# Run the dashboard on :8080 and the app proxy on :8081
+target/release/serveit --dev serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:8081
+```
+
+Open <http://127.0.0.1:8080>, sign in, and choose **New project**. Give it a repo URL or a local git
+folder (the form suggests repos found under your home directory) and a production branch. serveit
+detects the stack, builds, and routes the project's hostname through the proxy.
+
+Omit the password flags to be prompted interactively. `curl 127.0.0.1:8080/healthz` answers `ok`.
+
+## Running on a server
+
+```sh
+sudo ./serveit init --username admin
+sudo ./serveit serve \
+  --bind 127.0.0.1:8080 \
+  --proxy-bind 0.0.0.0:80 \
+  --dashboard-host serveit.example.com
+```
+
+- Data goes in `/srv/serveit` unless you set `--data-dir`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`.
+- `--dashboard-host` serves the dashboard through the proxy on that hostname.
+- For previews, point a wildcard DNS record at the server. Add each project's domains in the dashboard.
+- There is no `serveit install` command yet. Run `serve` under whatever supervises your processes. An unshipped, example-only systemd unit:
+
+  ```ini
+  [Unit]
+  Description=serveit
+  After=network-online.target
+
+  [Service]
+  ExecStart=/usr/local/bin/serveit serve --bind 127.0.0.1:8080 --proxy-bind 0.0.0.0:80 --dashboard-host serveit.example.com
+  Restart=on-failure
+  KillMode=process
+
+  [Install]
+  WantedBy=multi-user.target
+  ```
+
+  Apps run in their own transient units, so they keep running while serveit restarts. On startup serveit adopts the ones that are still healthy.
+
+## Deploying an app
+
+serveit picks the first match, in this order:
+
+| Found in repo | Stack | Default build | Default start |
+|---|---|---|---|
+| `Cargo.toml` | Rust | `cargo build --release` | `./target/release/<package name>` |
+| `go.mod` | Go | `go build -o app .` | `./app` |
+| `package.json` | Node | `pnpm`, `yarn` or `npm ci` by lockfile (else `npm install`), then the `build` script if there is one | the `start` script, else `main`, else `index.js` |
+| `index.html` | Static site | none | served by serveit |
+
+Your app must listen on **`$PORT`**. serveit assigns a fresh port per release, so a redeploy never
+changes what the proxy exposes.
+
+Nothing detected, or the guess is wrong? Either add a `serveit.toml` to the repo, or fill in the
+**Build and start commands** card on the project page (dashboard values replace anything from
+`serveit.toml` or detection; blank fields leave detection in charge).
+
+```toml
+[app]
+start  = "./target/release/api"   # default: detected
+health = "/healthz"               # must answer 2xx/3xx. Default: any answer to GET / except 502-504
+
+[app.rate_limit]
+requests_per_second = 50          # per client IP, per project
+burst               = 100         # default: 2x requests_per_second
+
+[build]
+install  = "npm ci"               # default: detected from the lockfile
+commands = ["npm run build"]
+
+[static]
+dir = "dist"                      # serve a static site from this directory
+spa = true                        # fall back to index.html for unknown paths
+```
+
+These are the only supported keys. Unknown or not-yet-built keys log a warning in the build log.
+Domains are managed in the dashboard, not in `serveit.toml`.
+
+## Features
+
+**Auto-deploy.** Add `POST /hooks/github/<project id>` as a webhook with the secret shown on the
+project page (JSON content type, `push` events). The `X-Hub-Signature-256` HMAC is verified in
+constant time before the body is parsed. Polling (`--poll-interval`) covers repos that cannot send
+webhooks, and a webhook plus a poll for the same push make one deploy.
+
+**Branch previews.** With previews on, a push to any other branch creates a child project served at
+`<branch-slug>-<project>.<base-domain>`; you can also create one by hand. Previews get only the
+project's *preview variables* unless you opt in to inheriting production's. The limit is 3 by
+default (max 20) and the least recently active one is evicted. A preview is deleted when its branch is.
+
+**Proxy.** Routes by `Host`, streams request and response bodies, tunnels WebSockets, sets
+`X-Forwarded-*` from the TCP peer (never from client headers), and answers 404 (unknown host), 503
+(no live release), 502/504 (upstream failed) and 429 (rate limited, with `Retry-After`).
+
+**Public ports.** A project can claim a fixed port on the proxy (project page > *Public port*), so
+a cloud security group can name one stable port and the app is reachable by IP. The port is bound
+before the setting is saved, so a busy port is refused and the old one stays open. It is plain HTTP.
+
+**Doppler.** Paste a Doppler service token on the project page and serveit fetches that config's
+secrets on every deploy. If Doppler is down, a *new deploy fails* rather than shipping stale
+secrets, while restarts and rollbacks fall back to the last good copy.
+
+**Logs, metrics and uptime.** App logs stream live over SSE and rotate by size. Under systemd, CPU
+and memory come from the app's cgroup. The proxy counts requests, errors, bytes and p50/p95 latency
+per project and per route pattern (`GET /orders/:id`) without locking. Uptime is checked every
+minute through the same path the proxy uses.
+
+**Alerts.** Down, high CPU, high memory, high disk and failed deploys, delivered as an
+HMAC-SHA256-signed JSON POST (`X-Serveit-Signature-256`) whose body works for both Slack and
+Discord. There is no email yet.
+
+**Audit log.** Logins, deploys, rollbacks, settings and automatic actions are recorded with who and
+from where. Secrets and variable values never are.
+
+**Stop and Cancel.** Stop a running project, or cancel a deploy in progress, from the dashboard.
+
+**JSON API.** Read-mostly endpoints under `/api/v1` (`projects`, `deploys`, `metrics`, `uptime`,
+`alerts`, `audit`, `proxy/stats`), authenticated by the dashboard session cookie. API tokens
+don't exist yet.
+
+## Configuration
+
+Global options go before or after the subcommand. Every one can be set with an environment variable.
+
+| Flag | Environment variable | Default | What it does |
+|---|---|---|---|
+| `--dev` | | off | Plain child processes instead of systemd; data in `./.serveit` |
+| `--data-dir` | `SERVEIT_DATA_DIR` | `./.serveit` with `--dev`, else `/srv/serveit` | Database, repos, releases, logs |
+| `--database-url` | `SERVEIT_DATABASE_URL` | SQLite file | Keep serveit's data in PostgreSQL |
+| `--database-url-file` | `SERVEIT_DATABASE_URL_FILE` | | Read the URL from the first line of a file |
+
+`serveit serve` also takes:
+
+| Flag | Environment variable | Default | What it does |
+|---|---|---|---|
+| `--bind` | `SERVEIT_BIND` | `127.0.0.1:8080` | Dashboard address |
+| `--proxy-bind` | `SERVEIT_PROXY_BIND` | off | Run the app proxy here, e.g. `0.0.0.0:80` |
+| `--dashboard-host` | `SERVEIT_DASHBOARD_HOST` | | Also serve the dashboard through the proxy on this host (needs `--proxy-bind`) |
+| `--secure-cookies` | | off | Mark the session cookie `Secure` (HTTPS only) |
+| `--poll-interval` | `SERVEIT_POLL_INTERVAL` | `60` | Seconds between `git ls-remote` checks of auto-deploy projects (0 = never) |
+| `--check-interval` | `SERVEIT_CHECK_INTERVAL` | `60` | Seconds between uptime checks (0 = never) |
+| `--monitor-interval` | `SERVEIT_MONITOR_INTERVAL` | `60` | Seconds between housekeeping and metric samples |
+| `--log-max-mb` | `SERVEIT_LOG_MAX_MB` | `10` | Rotate an app's log past this size |
+| `--repos-dir` | `SERVEIT_REPOS_DIR` | your home directory | Where the new-project form looks for git repos |
+| `--no-repos-dir` | | off | Don't suggest local repos |
+
+`SERVEIT_DOPPLER_API` overrides the Doppler API URL (for tests and gateways).
+
+## Database
+
+serveit keeps its own state (users, projects, deploys, metrics, audit) in **SQLite** by default.
+Repositories, releases and logs always stay on the server's disk. To use **PostgreSQL** (Supabase,
+Neon, RDS, or your own), set the URL:
+
+```sh
+printf 'postgresql://user:password@host:5432/postgres\n' > /etc/serveit/db-url && chmod 600 /etc/serveit/db-url
+serveit --database-url-file /etc/serveit/db-url db check
+serveit --database-url-file /etc/serveit/db-url db import-sqlite   # copy an existing SQLite database in
+```
+
+- Prefer the file or the environment variable over `--database-url`: arguments are visible in `ps`.
+- Remote hosts default to `sslmode=require` (encrypted, certificate not verified). For a verified connection use `?sslmode=verify-full`, plus `&sslrootcert=/path/ca.crt` for a private CA.
+- **Supabase:** use the direct connection or the session pooler (port 5432). The transaction pooler (6543) does not work, because serveit relies on prepared statements and a session-level lock.
+- One serveit per database (or per schema). A second `serve` refuses to start.
+- Keep serveit and the database in the same region: every dashboard page runs queries.
+- `db import-sqlite` needs an empty destination, runs in one transaction and leaves the SQLite file untouched.
+
+Schema changes are numbered SQL files applied automatically at startup. See
+[`crates/serveit-core/migrations/README.md`](crates/serveit-core/migrations/README.md).
+
+## Security model
+
+Under systemd, serveit creates one system user per project (`sv-<project id>`). Builds and the app
+both run as it, from a cleared environment, in a transient unit with `NoNewPrivileges`,
+`ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, kernel and cgroup
+protections, a syscall filter, `TasksMax`, and the cloud metadata address (`169.254.169.254`)
+blocked. Variables reach the app through a root-owned `0600` env file, never a command line.
+Repository files like `serveit.toml` are read without following symlinks.
+
+The dashboard uses argon2id passwords, `HttpOnly; SameSite=Lax` sessions (only a hash is stored),
+an `Origin` check on every non-GET request, and a lockout after five failed logins per user.
+
+Not done yet: TLS, encrypted secrets, TOTP, API tokens, per-app memory/CPU limits, and opening the
+OS firewall. Dev mode has none of the isolation: apps run as you.
+
+## Development
+
+| Crate | Job |
+|---|---|
+| [`serveit`](crates/serveit) | The binary: CLI and server entry point |
+| [`serveit-core`](crates/serveit-core) | Config, models, the store (SQLite and PostgreSQL), migrations |
+| [`serveit-build`](crates/serveit-build) | Stack detection and build plans |
+| [`serveit-run`](crates/serveit-run) | The systemd runner, the dev supervisor, health checks, static sites |
+| [`serveit-proxy`](crates/serveit-proxy) | Host router, rate limiting, request metrics |
+| [`serveit-web`](crates/serveit-web) | Dashboard, JSON API, webhooks, deploy engine, monitor, alerts |
+| [`serveit-bench`](crates/serveit-bench) | HTTP load generator and stand-in app used by the benchmark scripts |
+
+```sh
+cargo test --workspace           # unit tests; runs on SQLite
+scripts/smoke.sh                 # end to end in dev mode (needs git, curl, node, npm, python3, lsof)
+scripts/loadtest.sh              # proxy, rate limit and resource behaviour under load
+scripts/bench.sh [label]         # throughput and resource numbers
+scripts/test-systemd.sh          # the smoke test against real systemd, in a throwaway Docker container
+scripts/test-postgres.sh         # the whole suite against PostgreSQL, in throwaway Docker containers
+```
+
+Docker is used only by the last two test scripts. serveit itself never uses it.
+
+The dashboard is server-rendered ([maud](https://maud.lambda.xyz)) with one embedded stylesheet and
+no JavaScript beyond the live log streams, so there is no Node build step.
+
+For the full design, trade-offs and measured numbers, read [`docs/DESIGN.md`](docs/DESIGN.md).
+Its "As built" section records where the code differs from the original design.
+
+## Roadmap
+
+1. ✅ Skeleton: workspace, migrations, `init`, login, dashboard
+2. ✅ Deploy MVP: projects, clone, detect and build, dev runner
+3. ✅ Serve: proxy, health-gated swap, drain, rollback, domains, rate limiting, systemd runner
+4. ✅ Triggers: webhooks, polling, auto-deploy, branch previews
+5. ✅ Observability: logs, metrics, uptime, alerts, audit log
+6. **Next:** TLS (ACME), encrypted variables, `serveit install`, API tokens, TOTP
+7. Later: workers and cron, Python stack, multi-server agent mode, managed services
+
+serveit is modeled on [Ox](https://deploywithox.com) and Coolify.
