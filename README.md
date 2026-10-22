@@ -81,6 +81,7 @@ sudo ./serveit serve \
 - Data goes in `/srv/serveit` unless you set `--data-dir`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`.
 - `--dashboard-host` serves the dashboard through the proxy on that hostname.
 - For previews, point a wildcard DNS record at the server. Add each project's domains in the dashboard.
+- For HTTPS, use the dashboard's *HTTPS* page instead of putting anything in front of serveit yourself (see Features). It moves serveit's proxy off ports 80 and 443 on its own.
 - There is no `serveit install` command yet. Run `serve` under whatever supervises your processes. An unshipped, example-only systemd unit:
 
   ```ini
@@ -157,6 +158,17 @@ default (max 20) and the least recently active one is evicted. A preview is dele
 **Public ports.** A project can claim a fixed port on the proxy (project page > *Public port*), so
 a cloud security group can name one stable port and the app is reachable by IP. The port is bound
 before the setting is saved, so a busy port is refused and the old one stays open. It is plain HTTP.
+
+**HTTPS, from the dashboard.** The *HTTPS* page installs and runs Caddy for you, so nobody has to
+SSH in: pick how visitors reach the server (straight to it, behind Cloudflare, or a private CA for
+testing), click *Turn on HTTPS*, and serveit downloads Caddy (checked against its published
+SHA-512), moves its own proxy to `127.0.0.1:8081`, starts Caddy on ports 80 and 443 as its own
+systemd service, and gets a certificate the first time each domain is visited, but only for names
+serveit serves. If anything fails it puts everything back and says why; the choice survives
+restarts. It needs a Linux server with systemd and serveit running as root, and ports 80 and 443
+free. A *Check* button per domain looks up its DNS, makes a real request to it and explains what
+it found, for example a Cloudflare setting that answers before the request reaches your server.
+Already run your own Caddy? `serveit caddy-config [--cloudflare]` prints a ready-to-use Caddyfile.
 
 **Doppler.** Paste a Doppler service token on the project page and serveit fetches that config's
 secrets on every deploy. If Doppler is down, a *new deploy fails* rather than shipping stale

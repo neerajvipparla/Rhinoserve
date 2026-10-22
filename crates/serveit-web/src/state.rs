@@ -14,6 +14,12 @@ pub struct Opts {
     pub secure_cookies: bool,
     /// Where the proxy listens, if enabled. Used to show public URLs on project pages.
     pub proxy_bind: Option<std::net::SocketAddr>,
+    /// Where the dashboard listens (`--bind`): Caddy's permission check is sent to its port.
+    pub dashboard_bind: std::net::SocketAddr,
+    /// `--trust-local-proxy`: believe forwarding headers from this machine even without managed HTTPS.
+    pub trust_local_proxy: bool,
+    /// `--dev`: Caddy runs as a child process on high ports instead of a systemd service.
+    pub dev_mode: bool,
     /// Serve the dashboard itself on this hostname through the proxy (normalized).
     pub dashboard_host: Option<String>,
     /// How often to check auto-deploy projects' remotes for new commits. `None` disables polling.
@@ -47,6 +53,10 @@ pub struct Inner {
     pub(crate) login_failures: Mutex<HashMap<String, (u32, Instant)>>,
     /// Fixed public ports the proxy listens on for individual projects.
     pub public_ports: crate::ports::PublicPorts,
+    /// serveit's own proxy listener, which can be moved (HTTPS) while running.
+    pub proxy_ctl: crate::https::ProxyControl,
+    /// HTTPS through a Caddy that serveit installs and runs.
+    pub https: crate::https::Https,
 }
 
 #[derive(Clone)]
@@ -54,6 +64,25 @@ pub struct AppState(Arc<Inner>);
 
 impl AppState {
     pub fn new(db: Db, paths: Paths, runner: Arc<dyn Runner>, proxy: Arc<Proxy>, opts: Opts) -> Self {
+        let host = crate::https::Host::for_mode(opts.dev_mode, paths.root());
+        // The loopback port serveit's proxy uses while Caddy is in front. Overridable for tests and
+        // for the rare machine where 8081 is taken.
+        let internal = std::env::var("SERVEIT_HTTPS_INTERNAL_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::https::INTERNAL_PROXY_PORT);
+        Self::new_with_host(db, paths, runner, proxy, opts, host, internal)
+    }
+
+    /// Like [`new`](Self::new), choosing where Caddy runs and the port serveit's proxy uses while
+    /// Caddy is in front (tests use a fake host and port 0).
+    pub fn new_with_host(
+        db: Db,
+        paths: Paths,
+        runner: Arc<dyn Runner>,
+        proxy: Arc<Proxy>,
+        opts: Opts,
+        host: crate::https::Host,
+        internal_port: u16,
+    ) -> Self {
+        let https = crate::https::Https::new(host, paths.root(), internal_port);
         Self(Arc::new(Inner {
             db,
             paths,
@@ -66,7 +95,19 @@ impl AppState {
             unauth_audit: Mutex::new((Instant::now(), 0)),
             login_failures: Mutex::default(),
             public_ports: Default::default(),
+            proxy_ctl: Default::default(),
+            https,
         }))
+    }
+
+    /// How visitors reach the apps: through Caddy over HTTPS when that is on, otherwise straight to
+    /// the proxy on `--proxy-bind`. `None` when the proxy is off.
+    pub fn public_addr(&self) -> Option<crate::views::PublicAddr> {
+        if self.https.active() {
+            Some(crate::views::PublicAddr { port: self.https.host.ports().1, https: true })
+        } else {
+            self.opts.proxy_bind.map(|a| crate::views::PublicAddr { port: a.port(), https: false })
+        }
     }
 
     /// Record who did what. Never pass variable values, secrets or webhook URLs as `detail`.
@@ -114,14 +155,25 @@ pub fn test_state_with_proxy(addr: std::net::SocketAddr) -> AppState {
     test_state_with(Some(addr))
 }
 
+/// Like [`test_state`], with a specific Caddy host (a fake) and an ephemeral internal proxy port.
+#[cfg(test)]
+pub fn test_state_with_host(host: crate::https::Host) -> AppState {
+    build_test_state(None, host)
+}
+
 #[cfg(test)]
 fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
+    build_test_state(proxy_bind, crate::https::Host::Fake(Default::default()))
+}
+
+#[cfg(test)]
+fn build_test_state(proxy_bind: Option<std::net::SocketAddr>, host: crate::https::Host) -> AppState {
     // A directory of its own that exists, so the host sampler can measure its disk and tests
     // that write files (project ids repeat from 1) cannot see each other's.
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!("serveit-test-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();
-    AppState::new(
+    AppState::new_with_host(
         Db::open_test().unwrap(),
         Paths::new(dir),
         Arc::new(serveit_run::DevRunner::new()),
@@ -129,6 +181,9 @@ fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
         Opts {
             secure_cookies: false,
             proxy_bind,
+            dashboard_bind: "127.0.0.1:18080".parse().unwrap(),
+            trust_local_proxy: false,
+            dev_mode: true,
             dashboard_host: None,
             poll_interval: None,
             monitor_interval: std::time::Duration::from_secs(60),
@@ -136,6 +191,8 @@ fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
             check_interval: None,
             repos_dir: None,
         },
+        host,
+        0,
     )
 }
 

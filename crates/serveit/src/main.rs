@@ -82,6 +82,10 @@ enum Command {
         /// Caddy's HTTPS port, if not 443.
         #[arg(long)]
         https_port: Option<u16>,
+        /// Cloudflare is in front: trust its address ranges (downloaded now) for the visitor's
+        /// address, and do not redirect HTTP to HTTPS here.
+        #[arg(long)]
+        cloudflare: bool,
     },
     /// Inspect or move serveit's database.
     Db {
@@ -149,7 +153,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    if let Command::CaddyConfig { dashboard, upstream, email, internal, http_port, https_port } = &cli.command {
+    if let Command::CaddyConfig { dashboard, upstream, email, internal, http_port, https_port, cloudflare } = &cli.command {
         let options = serveit_web::caddy::CaddyOptions {
             dashboard: dashboard.clone(),
             upstream: upstream.clone(),
@@ -157,6 +161,8 @@ async fn main() -> Result<()> {
             internal: *internal,
             http_port: *http_port,
             https_port: *https_port,
+            cloudflare: if *cloudflare { Some(serveit_web::domaincheck::fetch_cloudflare_ranges().await?) } else { None },
+            ..Default::default()
         };
         print!("{}", serveit_web::caddy::caddyfile(&options).map_err(anyhow::Error::msg)?);
         return Ok(());
@@ -216,10 +222,6 @@ async fn main() -> Result<()> {
                 Arc::new(SystemdRunner::new(paths.root().to_path_buf())?)
             };
             let proxy = Proxy::new("http");
-            if trust_local_proxy {
-                proxy.trust_local_forwarding(true);
-                tracing::info!("trusting X-Forwarded-For and X-Forwarded-Proto from connections on this machine");
-            }
             let state = AppState::new(
                 db,
                 paths,
@@ -228,6 +230,9 @@ async fn main() -> Result<()> {
                 Opts {
                     secure_cookies,
                     proxy_bind,
+                    dashboard_bind: bind,
+                    trust_local_proxy,
+                    dev_mode: cli.dev,
                     dashboard_host,
                     poll_interval: (poll_interval > 0).then(|| std::time::Duration::from_secs(poll_interval)),
                     monitor_interval: std::time::Duration::from_secs(monitor_interval),

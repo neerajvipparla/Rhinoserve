@@ -610,6 +610,61 @@ Where the code differs from, or narrows, the design above:
     the only differences are the issuer and the challenge, which Caddy handles.
   - **Not built:** serveit installing or supervising Caddy, wildcard certificates (need DNS-01 and a
     DNS provider), and built-in ACME (see the TLS section above).
+- **HTTPS from the dashboard:** the *HTTPS* page (`/https`) turns the Caddy integration above into
+  one click, so a customer never has to SSH in. "Turn on HTTPS" runs these steps in a background job
+  whose log the page shows: (1) get Caddy: on a server, download `caddy_<version>_linux_<arch>.tar.gz`
+  from Caddy's GitHub release, verify its SHA-512 against the release's published checksum file (a
+  mismatch is refused), unpack to `/opt/serveit/caddy`; version pinned in `CADDY_VERSION` (the one the
+  tests run against); (2) build the Caddyfile (`caddy.rs`, same generator as `serveit caddy-config`) and
+  have Caddy validate it; (3) **move serveit's own proxy** from `--proxy-bind` to
+  `127.0.0.1:8081` *while running* (`ProxyControl`: the listener is closed and the socket confirmed
+  released before the new one binds), and believe `X-Forwarded-For`/`-Proto` from loopback; (4) check
+  ports 80 and 443 are free (a program holding one is named), then start Caddy as `serveit-caddy.service`
+  and wait until it answers; (5) save `https.enabled/mode/email` in the settings table. Any failure
+  stops Caddy and puts the proxy back where it was; nothing is remembered. "Turn off" stops Caddy and
+  restores the proxy and the previous header trust. On startup, if HTTPS is on, the proxy binds to
+  loopback straight away (never briefly on a public port) and Caddy is re-applied from the database,
+  so a restart needs no human; if loopback is taken it falls back to `--proxy-bind` rather than
+  serving nothing.
+  - **Modes.** *Let's Encrypt* (visitors connect directly), *Cloudflare* (proxied DNS: Cloudflare's
+    published ranges are downloaded, the last good copy is kept in settings for when Cloudflare cannot
+    be reached, the visitor address comes from `CF-Connecting-IP` believed only from those ranges,
+    and there is no origin HTTP-to-HTTPS redirect, which would loop under Flexible SSL), and
+    *Internal* (Caddy's private CA, for tests and private networks).
+  - **The service.** `DynamicUser=yes` (no account to manage), `AmbientCapabilities` and bounding set
+    limited to `CAP_NET_BIND_SERVICE`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
+    `PrivateTmp`, its own `StateDirectory` for certificates, config in `/etc/serveit/caddy/Caddyfile`
+    (outside the root-only data directory, which a dynamic user could not read). It reloads rather than
+    restarts when only the configuration changed. The unit was accepted by `systemd-analyze verify`
+    (systemd 255).
+  - **Not hijacking a hand-made setup.** If a `caddy.service` that serveit did not create is running,
+    the page says so and refuses to continue (and `serveit caddy-config` is the way to feed that Caddy).
+    The page also explains why it cannot manage Caddy on a machine that is not Linux, not systemd, or
+    where serveit is not root. In `--dev` mode Caddy is a child process on high ports
+    (`SERVEIT_CADDY_BIN`, `SERVEIT_DEV_CADDY_PORTS=http:https`), so the whole flow runs on a laptop.
+  - **Domain check** (`domaincheck.rs`, the *Check* button; only names serveit serves, so it cannot be
+    used to scan elsewhere). Looks up DNS (this server / Cloudflare / elsewhere / not found, using this
+    machine's public address and Cloudflare's ranges), then makes a real HTTP and HTTPS request for
+    `/.well-known/serveit-check/<one-time token>`, which only this serveit's proxy answers (a
+    prefix compare per request, before routing). The token coming back proves the whole chain; when
+    something else answers, its status and headers are turned into plain-language findings: DNS
+    pointing elsewhere or missing, ports closed, certificate not ready, Cloudflare 52x errors with
+    the matching fix, another web server on 443, and Cloudflare's own "Page not found" page caused by
+    a Workers custom domain with Preview enabled (which we hit for real).
+  - **Tests.** Unit tests for settings, email validation, release URLs/checksums (including real lines
+    from Caddy's published checksum file), the unit file, CIDR matching, DNS classification, probe parsing,
+    every diagnosis, the proxy token endpoint, the Cloudflare Caddyfile, and the enable/disable/failure/
+    restart flows against a recording fake Caddy and a real listener move (including a regression test for
+    the old port staying open under a multi-threaded runtime). `scripts/test-https-ui.sh` drives the real
+    forms with a **real Caddy**: 33 checks including turning it on, a certificate issued on demand, the app
+    seeing https and the visitor's address, no certificate for an unserved name, the dashboard over HTTPS
+    with a Secure cookie, surviving a serveit restart, turning it off, and a port conflict rolling
+    everything back with the proxy still serving.
+  - **Not tested here.** The systemd installer (download to `/opt/serveit`, writing the unit, `systemctl`)
+    has not run on a real Linux server from this change: it is covered by unit tests of its pieces, the
+    real checksum format, and `systemd-analyze verify`, but its first real run is the first real test.
+    Let's Encrypt itself was exercised earlier by hand on a live domain; Cloudflare mode's address handling
+    is covered by unit tests and a hand-built equivalent running in production.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
 - **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`

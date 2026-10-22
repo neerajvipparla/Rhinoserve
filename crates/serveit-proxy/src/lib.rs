@@ -88,6 +88,9 @@ impl Hasher for FxHasher {
 
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
+/// Requests for `<CHECK_PATH><token>` are answered by the proxy itself while that token is registered.
+pub const CHECK_PATH: &str = "/.well-known/serveit-check/";
+
 /// Pseudo project id for the dashboard itself, so it can be reached on its own hostname.
 pub const DASHBOARD: i64 = 0;
 
@@ -262,6 +265,8 @@ pub struct Proxy {
     /// Believe `X-Forwarded-For` / `-Proto` on connections that come from this machine (a TLS
     /// terminator such as Caddy or nginx in front of us). Never from any other address.
     trust_local_forwarding: AtomicBool,
+    /// Tokens of domain checks in progress (see [`CHECK_PATH`]).
+    check_tokens: Mutex<std::collections::HashSet<String>>,
     /// Requests for a host no project serves (404) or with no Host at all (400): there is no
     /// project to count them against.
     unrouted: AtomicU64,
@@ -283,6 +288,7 @@ impl Proxy {
             client,
             forwarded_proto,
             trust_local_forwarding: AtomicBool::new(false),
+            check_tokens: Mutex::default(),
             unrouted: AtomicU64::new(0),
         })
     }
@@ -294,6 +300,31 @@ impl Proxy {
     /// exactly as before: a stranger could put anything in them.
     pub fn trust_local_forwarding(&self, on: bool) {
         self.trust_local_forwarding.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_trusting_local_forwarding(&self) -> bool {
+        self.trust_local_forwarding.load(Ordering::Relaxed)
+    }
+
+    /// Start answering `GET /.well-known/serveit-check/<token>` on every host with the token, so a
+    /// domain check can tell whether a request for a domain really reaches this server.
+    pub fn register_check(&self, token: &str) {
+        self.check_tokens.lock().unwrap_or_else(|e| e.into_inner()).insert(token.to_string());
+    }
+
+    pub fn unregister_check(&self, token: &str) {
+        self.check_tokens.lock().unwrap_or_else(|e| e.into_inner()).remove(token);
+    }
+
+    fn check_answer(&self, path: &str) -> Option<Response> {
+        let token = path.strip_prefix(CHECK_PATH)?;
+        if !self.check_tokens.lock().unwrap_or_else(|e| e.into_inner()).contains(token) {
+            return None;
+        }
+        let mut res = text(StatusCode::OK, token);
+        res.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+        res.headers_mut().insert("x-serveit-check", HeaderValue::from_static("ok"));
+        Some(res)
     }
 
     /// Does some project (or the dashboard) answer to this host name? Used to decide whether a
@@ -449,6 +480,12 @@ impl Proxy {
 
     /// `fixed` is the project a public-port listener belongs to; `None` routes by Host header.
     async fn forward(&self, peer: SocketAddr, mut req: Request, fixed: Option<i64>) -> Response {
+        // A domain check in progress: answer it before any routing (one prefix compare per request).
+        if req.uri().path().starts_with(CHECK_PATH) {
+            if let Some(res) = self.check_answer(req.uri().path()) {
+                return res;
+            }
+        }
         let started = Instant::now();
         let micros = |since: Instant| since.elapsed().as_micros().min(u64::MAX as u128) as u64;
         // The host is matched out of a stack buffer: no allocation on the request path.

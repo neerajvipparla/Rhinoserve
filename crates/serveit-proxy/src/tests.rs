@@ -490,6 +490,32 @@ async fn forwarding_headers_are_believed_only_from_this_machine_and_only_when_en
     assert!(body.contains("xff=127.0.0.1") && body.contains("xfp=http"), "{body}");
 }
 
+#[tokio::test]
+async fn a_registered_check_token_is_answered_on_any_host_and_only_while_registered() {
+    let proxy = Proxy::new("http");
+    proxy.set_hosts(hosts(&[("a.test", 1)]));
+    proxy.set_upstream(1, Some(Upstream::new(10, spawn_app("a").await)), None);
+    let ask = |host: &'static str, path: &'static str| {
+        let proxy = proxy.clone();
+        async move {
+            let req = Request::builder().uri(path).header("host", host).body(Body::empty()).unwrap();
+            let res = proxy.forward("127.0.0.1:1".parse().unwrap(), req, None).await;
+            let (code, ok) = (res.status().as_u16(), res.headers().get("x-serveit-check").is_some());
+            (code, ok, String::from_utf8(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
+        }
+    };
+    // Not registered: an ordinary request (404 for an unknown host, the app's answer for a known one).
+    assert_eq!(ask("nobody.test", "/.well-known/serveit-check/abc123").await.0, 404);
+    proxy.register_check("abc123");
+    let (code, marked, body) = ask("nobody.test", "/.well-known/serveit-check/abc123").await;
+    assert_eq!((code, marked, body.trim()), (200, true, "abc123"), "answered even for a host no project serves");
+    assert_eq!(ask("a.test", "/.well-known/serveit-check/abc123").await.2.trim(), "abc123");
+    assert_eq!(ask("a.test", "/.well-known/serveit-check/other").await.0, 404, "only the registered token");
+    assert_eq!(ask("a.test", "/.well-known/serveit-check/").await.0, 404);
+    proxy.unregister_check("abc123");
+    assert_eq!(ask("a.test", "/.well-known/serveit-check/abc123").await.0, 404, "gone once unregistered");
+}
+
 #[test]
 fn knows_host_matches_what_the_router_serves() {
     let proxy = Proxy::new("http");

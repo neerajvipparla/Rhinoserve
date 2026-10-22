@@ -1468,6 +1468,7 @@ dependencies = [
  "serveit-core",
  "serveit-proxy",
  "serveit-run",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

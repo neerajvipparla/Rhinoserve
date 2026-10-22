@@ -23,6 +23,7 @@ pub enum Nav {
     Alerts,
     System,
     Audit,
+    Https,
 }
 
 /// Inline icons (24x24, stroke), a handful of Lucide-style paths. Tiny and cacheable with the page.
@@ -44,6 +45,7 @@ pub fn icon(name: &str) -> Markup {
         "check" => r#"<path d="M20 6 9 17l-5-5"/>"#,
         "terminal" => r#"<path d="m4 17 6-6-6-6M12 19h8"/>"#,
         "out" => r#"<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>"#,
+        "lock" => r#"<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#,
         _ => "",
     };
     html! {
@@ -82,6 +84,7 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
                                 (link("/", "Projects", "box", Nav::Projects))
                                 (link("/alerts", "Alerts", "bell", Nav::Alerts))
                                 (link("/system", "System", "activity", Nav::System))
+                                (link("/https", "HTTPS", "lock", Nav::Https))
                                 (link("/audit", "Audit", "scroll", Nav::Audit))
                             }
                         }

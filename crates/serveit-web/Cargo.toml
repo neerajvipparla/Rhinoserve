@@ -16,6 +16,7 @@ serveit-build = { version = "0.1.0", path = "../serveit-build" }
 serveit-core = { version = "0.1.0", path = "../serveit-core" }
 serveit-proxy = { version = "0.1.0", path = "../serveit-proxy" }
 serveit-run = { version = "0.1.0", path = "../serveit-run" }
+sha2 = "0.10"
 tokio = { version = "1.54.0", features = ["full"] }
 tracing = "0.1.44"
 

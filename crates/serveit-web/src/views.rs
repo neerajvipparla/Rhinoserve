@@ -17,8 +17,16 @@ pub fn app_url(host: &str, port: u16) -> String {
     format!("http://{host}:{port}")
 }
 
-fn public_url(domain: &str, proxy_port: u16) -> String {
-    if proxy_port == 80 { format!("http://{domain}") } else { format!("http://{domain}:{proxy_port}") }
+/// How visitors reach the apps: through the proxy over HTTP, or through Caddy over HTTPS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicAddr {
+    pub port: u16,
+    pub https: bool,
+}
+
+fn public_url(domain: &str, a: PublicAddr) -> String {
+    let (scheme, default) = if a.https { ("https", 443) } else { ("http", 80) };
+    if a.port == default { format!("{scheme}://{domain}") } else { format!("{scheme}://{domain}:{}", a.port) }
 }
 
 fn ext_link(href: &str) -> Markup {
@@ -80,7 +88,7 @@ pub struct DashboardPage<'a> {
     pub user: &'a str,
     pub rows: &'a [ProjectRow],
     pub host: &'a str,
-    pub proxy_port: Option<u16>,
+    pub proxy_port: Option<PublicAddr>,
     pub summary: &'a Summary,
     /// (timestamp, requests per minute, 5xx per minute) across all projects.
     pub traffic: &'a [(i64, f64, f64)],
@@ -243,7 +251,7 @@ pub struct ProjectPage<'a> {
     pub rollbackable: &'a HashSet<i64>,
     pub host: &'a str,
     /// Port the proxy listens on, if it is enabled.
-    pub proxy_port: Option<u16>,
+    pub proxy_port: Option<PublicAddr>,
     pub error: Option<&'a str>,
     /// For a preview: the project it belongs to.
     pub parent: Option<&'a Project>,
@@ -367,6 +375,9 @@ pub fn project(v: &ProjectPage) -> Markup {
                     textarea name="domains" spellcheck="false" placeholder="api.example.com" { (v.domains.join("\n")) }
                     @if v.proxy_port.is_none() {
                         p.help { "The proxy is off. Start serveit with " code { "--proxy-bind 0.0.0.0:80" } " to serve these." }
+                    }
+                    @if !v.domains.is_empty() {
+                        p.help { "Want HTTPS for these? " a href="/https" { "Set it up and check each domain" } "." }
                     }
                     div.field { button.btn type="submit" { "Save domains" } }
                 }

@@ -75,6 +75,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/projects/{id}/metrics", get(api_project_metrics))
         .route("/api/v1/projects/{id}/routes", get(api_project_routes))
         .route("/alerts", get(alerts_page))
+        .route("/https", get(crate::https_ui::page_get))
+        .route("/https/enable", post(crate::https_ui::enable))
+        .route("/https/disable", post(crate::https_ui::disable))
+        .route("/https/check", post(crate::https_ui::check))
+        .route("/api/v1/https", get(crate::https_ui::api_status))
         .route("/alerts/settings", post(save_alert_settings))
         .route("/alerts/test", post(send_test_alert))
         .route("/alerts/secret", post(regenerate_alert_secret))
@@ -126,13 +131,13 @@ impl IntoResponse for AppError {
     }
 }
 
-type Res<T = Response> = Result<T, AppError>;
+pub(crate) type Res<T = Response> = Result<T, AppError>;
 
-fn html(m: Markup) -> Response {
+pub(crate) fn html(m: Markup) -> Response {
     Html(m.into_string()).into_response()
 }
 
-fn html_status(code: StatusCode, m: Markup) -> Response {
+pub(crate) fn html_status(code: StatusCode, m: Markup) -> Response {
     (code, Html(m.into_string())).into_response()
 }
 
@@ -382,7 +387,7 @@ async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, head
         user: &user.username,
         rows: &rows,
         host: &host_of(&headers),
-        proxy_port: state.opts.proxy_bind.map(|a| a.port()),
+        proxy_port: state.public_addr(),
         summary: &summary,
         traffic: &traffic,
         window: (since, util::now()),
@@ -577,7 +582,7 @@ fn render_project_in(
         domains: &domains,
         rollbackable: &rollbackable,
         host: &host_of(headers),
-        proxy_port: state.opts.proxy_bind.map(|a| a.port()),
+        proxy_port: state.public_addr(),
         error,
         parent: parent.as_ref(),
         previews: &preview_rows,
