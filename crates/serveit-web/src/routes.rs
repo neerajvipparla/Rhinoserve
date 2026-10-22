@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/api/v1/caddy/ask", get(crate::caddy::ask))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/projects/new", get(new_project_page))

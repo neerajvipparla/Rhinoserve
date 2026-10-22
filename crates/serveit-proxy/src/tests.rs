@@ -434,6 +434,74 @@ async fn a_public_port_serves_its_project_for_any_host_and_survives_a_swap() {
     assert!(TcpStream::connect(port1).await.is_err(), "the port is closed once its listener stops");
 }
 
+/// Call the proxy as if `peer` had connected, and return what the app saw.
+async fn seen_by_app(proxy: &Arc<Proxy>, peer: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    seen_by_app_on(proxy, "free.test", peer, headers).await
+}
+
+async fn seen_by_app_on(proxy: &Arc<Proxy>, host: &str, peer: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    let mut req = Request::builder().uri("/hdrs").header("host", host);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let res = proxy.forward(peer.parse().unwrap(), req.body(Body::empty()).unwrap(), None).await;
+    let status = res.status().as_u16();
+    (status, String::from_utf8(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn forwarding_headers_are_believed_only_from_this_machine_and_only_when_enabled() {
+    let proxy = Proxy::new("http");
+    proxy.set_hosts(hosts(&[("limited.test", 1), ("free.test", 2)]));
+    proxy.set_upstream(1, Some(Upstream::new(10, spawn_app("a").await)), Some(RateLimit { requests_per_second: 1, burst: 1 }));
+    proxy.set_upstream(2, Some(Upstream::new(20, spawn_app("b").await)), None);
+    let spoof = [("x-forwarded-for", "9.9.9.9, 1.2.3.4"), ("x-forwarded-proto", "https")];
+
+    // Off (the default): nothing in those headers is believed, even from this machine.
+    let (_, body) = seen_by_app(&proxy, "127.0.0.1:5000", &spoof).await;
+    assert!(body.contains("xff=127.0.0.1") && body.contains("xfp=http"), "{body}");
+
+    // On: a reverse proxy on this machine (Caddy, nginx) is believed. The last entry is the one it added.
+    proxy.trust_local_forwarding(true);
+    let (_, body) = seen_by_app(&proxy, "127.0.0.1:5001", &[("x-forwarded-for", "9.9.9.9, 1.2.3.5"), ("x-forwarded-proto", "https")]).await;
+    assert!(body.contains("xff=1.2.3.5") && body.contains("xfp=https"), "{body}");
+    let (_, body) = seen_by_app(&proxy, "[::1]:5002", &[("x-forwarded-for", "2001:db8::7"), ("x-forwarded-proto", "HTTPS")]).await;
+    assert!(body.contains("xff=2001:db8::7") && body.contains("xfp=https"), "IPv6 loopback and header case: {body}");
+
+    // From any other address they are ignored: a stranger could write anything.
+    let (_, body) = seen_by_app(&proxy, "203.0.113.9:5003", &spoof).await;
+    assert!(body.contains("xff=203.0.113.9") && body.contains("xfp=http"), "{body}");
+
+    // Junk falls back to what the connection says.
+    let (_, body) = seen_by_app(&proxy, "127.0.0.1:5004", &[("x-forwarded-for", "not-an-ip"), ("x-forwarded-proto", "gopher")]).await;
+    assert!(body.contains("xff=127.0.0.1") && body.contains("xfp=http"), "{body}");
+
+    // Rate limits follow the real visitor: two visitors behind one proxy have separate buckets
+    // (burst 1), and the same visitor twice is limited. Without this every visitor would share one.
+    let mut codes = Vec::new();
+    for visitor in ["1.1.1.1", "2.2.2.2", "1.1.1.1"] {
+        codes.push(seen_by_app_on(&proxy, "limited.test", "127.0.0.1:5005", &[("x-forwarded-for", visitor)]).await.0);
+    }
+    assert_eq!(codes, vec![200, 200, 429], "per-visitor limits behind a trusted proxy");
+
+    // Turned off again, the same headers are inert.
+    proxy.trust_local_forwarding(false);
+    let (_, body) = seen_by_app(&proxy, "127.0.0.1:5006", &[("x-forwarded-for", "7.7.7.7"), ("x-forwarded-proto", "https")]).await;
+    assert!(body.contains("xff=127.0.0.1") && body.contains("xfp=http"), "{body}");
+}
+
+#[test]
+fn knows_host_matches_what_the_router_serves() {
+    let proxy = Proxy::new("http");
+    proxy.set_hosts(hosts(&[("app.example.com", 1), ("dash.example.com", DASHBOARD)]));
+    for yes in ["app.example.com", "APP.Example.COM", "app.example.com.", "app.example.com:443", "dash.example.com"] {
+        assert!(proxy.knows_host(yes), "{yes}");
+    }
+    for no in ["", "example.com", "evil.app.example.com", "app.example.com.evil.test", "[::1]", &"a".repeat(300)] {
+        assert!(!proxy.knows_host(no), "{no}");
+    }
+}
+
 #[tokio::test]
 async fn counters_survive_a_redeploy_swap_and_bytes_match_what_clients_got() {
     let proxy = Proxy::new("http");

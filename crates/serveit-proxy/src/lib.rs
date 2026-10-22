@@ -32,7 +32,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -259,6 +259,9 @@ pub struct Proxy {
     buckets: [Mutex<HashMap<(i64, IpAddr), Bucket>>; SHARDS],
     client: Client<HttpConnector, Body>,
     forwarded_proto: &'static str,
+    /// Believe `X-Forwarded-For` / `-Proto` on connections that come from this machine (a TLS
+    /// terminator such as Caddy or nginx in front of us). Never from any other address.
+    trust_local_forwarding: AtomicBool,
     /// Requests for a host no project serves (404) or with no Host at all (400): there is no
     /// project to count them against.
     unrouted: AtomicU64,
@@ -279,8 +282,25 @@ impl Proxy {
             buckets: std::array::from_fn(|_| Mutex::default()),
             client,
             forwarded_proto,
+            trust_local_forwarding: AtomicBool::new(false),
             unrouted: AtomicU64::new(0),
         })
+    }
+
+    /// Turn on trusting `X-Forwarded-For` and `X-Forwarded-Proto`, but only on connections whose
+    /// own address is loopback (a reverse proxy on this machine). The client address is then the
+    /// real visitor's, so per-client rate limits and the app's view of the client are right, and
+    /// apps are told the scheme the visitor used. From any other address the headers are ignored
+    /// exactly as before: a stranger could put anything in them.
+    pub fn trust_local_forwarding(&self, on: bool) {
+        self.trust_local_forwarding.store(on, Ordering::Relaxed);
+    }
+
+    /// Does some project (or the dashboard) answer to this host name? Used to decide whether a
+    /// certificate may be issued for it.
+    pub fn knows_host(&self, host: &str) -> bool {
+        let mut buf = [0u8; 256];
+        normalize_into(host, &mut buf).is_some_and(|h| self.table().hosts.contains_key(h))
     }
 
     fn table(&self) -> std::sync::RwLockReadGuard<'_, Table> {
@@ -471,8 +491,27 @@ impl Proxy {
             (project, upstream, route.limit, stats)
         };
 
-        // The peer address, never X-Forwarded-For: a client could put anything in that header.
-        let client_ip = peer.ip().to_canonical();
+        // The peer address, never X-Forwarded-For: a client could put anything in that header...
+        let mut client_ip = peer.ip().to_canonical();
+        let mut proto = self.forwarded_proto;
+        // ...except from a reverse proxy on this very machine, when the operator said so.
+        if client_ip.is_loopback() && self.trust_local_forwarding.load(Ordering::Relaxed) {
+            let h = req.headers();
+            // The last entry is the one our own proxy appended: the address it saw.
+            if let Some(ip) = h
+                .get(&X_FORWARDED_FOR)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit(',').next())
+                .and_then(|v| v.trim().parse::<IpAddr>().ok())
+            {
+                client_ip = ip.to_canonical();
+            }
+            match h.get(&X_FORWARDED_PROTO).and_then(|v| v.to_str().ok()).map(str::trim) {
+                Some(p) if p.eq_ignore_ascii_case("https") => proto = "https",
+                Some(p) if p.eq_ignore_ascii_case("http") => proto = "http",
+                _ => {}
+            }
+        }
         if let Some(limit) = limit {
             if let Err(wait) = self.check_rate_at(project, client_ip, limit, started) {
                 stats.record(429, micros(started));
@@ -499,7 +538,7 @@ impl Proxy {
             headers.remove(name);
         }
         headers.insert(X_FORWARDED_FOR, ip_header_value(client_ip));
-        headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static(self.forwarded_proto));
+        headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static(proto));
         match original_host {
             Some(h) => {
                 headers.insert(X_FORWARDED_HOST, h);

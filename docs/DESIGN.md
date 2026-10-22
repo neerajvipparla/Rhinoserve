@@ -570,6 +570,46 @@ Where the code differs from, or narrows, the design above:
     revert on failure, audit. `scripts/smoke.sh` (19 checks): reached by IP and port, redeploy under
     load with no failed request, restored after a restart, closed on delete. Not run on PostgreSQL
     for this change.
+- **HTTPS with Caddy:** serveit does not terminate TLS itself. Caddy does, in front of it, and
+  serveit makes that safe and hands-off. Caddy owns ports 80 and 443, requests a Let's Encrypt
+  certificate the first time a visitor reaches a domain (on-demand TLS), renews it, and forwards
+  decrypted requests to serveit's proxy on loopback.
+  - **One static Caddyfile.** `serveit caddy-config [--email you@x.com] [--dashboard 127.0.0.1:8080]
+    [--upstream 127.0.0.1:8081]` prints it (`--internal` uses Caddy's private CA, for tests and private
+    networks; `--http-port/--https-port` for non-standard ports). Because certificates are on demand
+    there is nothing to regenerate or reload when a project's domains change.
+  - **Permission check.** Before requesting any certificate Caddy calls
+    `GET /api/v1/caddy/ask?domain=...` on the dashboard listener. serveit answers 200 only for a
+    host name its proxy actually serves (a project domain, a preview host, or `--dashboard-host`)
+    and only to a caller on this machine (decided with the same loopback rule the dashboard uses
+    for client addresses); everything else is a bare 404. So nobody can make Caddy burn Let's Encrypt
+    rate limits by pointing random domains at your IP, and a removed domain stops being approved.
+  - **Real visitor and real scheme.** `serveit serve --trust-local-proxy` makes the proxy believe
+    `X-Forwarded-For` (the last entry, the one Caddy added) and `X-Forwarded-Proto`, but only on
+    connections that come from loopback; from any other address, and when the flag is off, they are
+    ignored exactly as before. Without it every visitor looks like 127.0.0.1, which collapses
+    per-client rate limits into one shared bucket and tells apps the request was plain HTTP. Caddy
+    overwrites both headers from what it observed, so a visitor cannot forge them (tested).
+  - **Deployment shape.** `serveit serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:8081
+    --trust-local-proxy --dashboard-host dash.example.com [--secure-cookies]`, Caddy on 80 and 443
+    with the printed Caddyfile (`caddy run --config Caddyfile`, or the packaged systemd service).
+    Only 80 and 443 need to be open in the cloud firewall; serveit's own ports stay on loopback.
+    DNS for each domain must point at the machine (Let's Encrypt's HTTP/TLS challenge), and serveit
+    must be reachable by Caddy at the addresses in the Caddyfile.
+  - **Public ports** (`Public port` card) are plain HTTP on the proxy's IP and are not covered by
+    Caddy's certificates; reach a project over HTTPS by its domain instead.
+  - **Tests.** Proxy unit tests for trusted forwarding (loopback only, IPv6, case, junk, per-visitor
+    rate limits, off by default) and `knows_host`; web unit tests for the Caddyfile (options, refuses
+    values that could rewrite the file) and the permission check. `scripts/test-caddy.sh` runs a
+    **real Caddy** (`CADDY_BIN=...`, certificates from Caddy's private CA, high ports, own data
+    directory, never touching the system trust store) in front of a real serveit and a deployed
+    app: 22 checks including HTTPS to the app, X-Forwarded-Proto/For correct and unforgeable, an
+    on-demand certificate, HTTP-to-HTTPS redirect keeping path and query, no certificate for an
+    unserved name, a domain added or removed in serveit with no change to Caddy, and the dashboard
+    over HTTPS with a Secure cookie. Not tested against Let's Encrypt itself (needs a public domain);
+    the only differences are the issuer and the challenge, which Caddy handles.
+  - **Not built:** serveit installing or supervising Caddy, wildcard certificates (need DNS-01 and a
+    DNS provider), and built-in ACME (see the TLS section above).
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
 - **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`
