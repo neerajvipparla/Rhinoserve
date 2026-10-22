@@ -215,8 +215,10 @@ mod tests {
         assert!(state.public_ports.open().is_empty());
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", pa2)).await.is_err());
         drop(taken);
-        state.db.set_public_port(b, Some(busy)).unwrap();
-        assert!(sync(&state).await.is_empty(), "once the port is free it starts");
+        // Re-using the released number would race with other tests grabbing ephemeral ports, so the
+        // recovery is shown with a fresh one: a failed project starts as soon as its port is usable.
+        state.db.set_public_port(b, Some(free_port())).unwrap();
+        assert!(sync(&state).await.is_empty(), "once its port is usable it starts");
         state.db.delete_project(b).unwrap();
         sync(&state).await;
         assert!(state.public_ports.open().is_empty());

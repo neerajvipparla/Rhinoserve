@@ -1,0 +1,424 @@
+//! The HTTPS page: turn HTTPS on or off, see what is running, and check each domain.
+//! The work itself is in [`crate::https`] and [`crate::domaincheck`].
+
+use crate::domaincheck::{self, Dns, Finding, Level, Probe};
+use crate::https::{self, Mode, View};
+use crate::routes::{AppError, AuthUser, ClientIp, Res, html, html_status};
+use crate::state::AppState;
+use crate::ui::{Nav, alert, badge, card, card_flush, icon, page, page_head};
+use axum::Form;
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect};
+use maud::{Markup, html};
+use serde::Deserialize;
+use serveit_core::models::User;
+use std::net::IpAddr;
+
+/// One domain's check.
+pub struct CheckResult {
+    pub domain: String,
+    pub dns: Dns,
+    pub https: Probe,
+    pub findings: Vec<Finding>,
+}
+
+/// (domain, what it belongs to) for every name serveit serves.
+fn known_domains(state: &AppState) -> Result<Vec<(String, String)>, AppError> {
+    let names: std::collections::HashMap<i64, String> = state.db.list_projects()?.into_iter().map(|p| (p.id, p.name)).collect();
+    let mut out: Vec<(String, String)> = state
+        .db
+        .all_domains()?
+        .into_iter()
+        .map(|(d, id)| (d, names.get(&id).cloned().unwrap_or_default()))
+        .collect();
+    if let Some(host) = &state.opts.dashboard_host {
+        out.push((host.clone(), "the dashboard".into()));
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+pub async fn run_check(state: &AppState, domain: &str) -> CheckResult {
+    let token = serveit_core::auth::new_token();
+    state.proxy.register_check(&token);
+    let ranges = https::known_cloudflare_ranges(state).await;
+    let (ips, mine) = tokio::join!(domaincheck::resolve(domain), domaincheck::public_ip());
+    let dns = domaincheck::classify(&ips, &domaincheck::cidrs(&ranges), mine);
+    let (https_probe, http_probe) = tokio::join!(domaincheck::probe(domain, "https", &token), domaincheck::probe(domain, "http", &token));
+    state.proxy.unregister_check(&token);
+    let findings = domaincheck::diagnose(domain, &dns, &https_probe, &http_probe, state.https.active(), mine);
+    CheckResult { domain: domain.to_string(), dns, https: https_probe, findings }
+}
+
+// ---- handlers ----
+
+pub async fn page_get(State(state): State<AppState>, AuthUser(user): AuthUser) -> Res {
+    Ok(html(render(&state, &user, None, None, None).await?))
+}
+
+async fn render(state: &AppState, user: &User, error: Option<&str>, note: Option<&str>, check: Option<&CheckResult>) -> Result<Markup, AppError> {
+    let v = state.https.view(state).await;
+    let domains = known_domains(state)?;
+    let refresh = v.running_job;
+    Ok(view(&PageData {
+        user: &user.username,
+        v: &v,
+        domains: &domains,
+        check,
+        error,
+        note,
+        internal: state.proxy_ctl.addr().map(|a| a.to_string()),
+        refresh,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct EnableForm {
+    mode: String,
+    #[serde(default)]
+    email: String,
+}
+
+pub async fn enable(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<EnableForm>) -> Res {
+    let refuse = |msg: String| {
+        let (state, user) = (state.clone(), user.clone());
+        async move {
+            let page = render(&state, &user, Some(&msg), None, None).await?;
+            Ok::<_, AppError>(html_status(StatusCode::BAD_REQUEST, page))
+        }
+    };
+    let Some(mode) = Mode::parse(&f.mode) else {
+        return refuse("choose how visitors reach this server".into()).await;
+    };
+    let email = Some(f.email.trim().to_string()).filter(|e| !e.is_empty());
+    if let Err(e) = https::start_enable(&state, mode, email) {
+        return refuse(e).await;
+    }
+    state.audit(&user.username, &ip, "https.enable", "https", &format!("mode {}", mode.as_str()));
+    Ok(Redirect::to("/https").into_response())
+}
+
+pub async fn disable(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
+    if let Err(e) = https::start_disable(&state) {
+        let page = render(&state, &user, Some(&e), None, None).await?;
+        return Ok(html_status(StatusCode::BAD_REQUEST, page));
+    }
+    state.audit(&user.username, &ip, "https.disable", "https", "");
+    Ok(Redirect::to("/https").into_response())
+}
+
+#[derive(Deserialize)]
+pub struct CheckForm {
+    domain: String,
+}
+
+pub async fn check(State(state): State<AppState>, AuthUser(user): AuthUser, Form(f): Form<CheckForm>) -> Res {
+    let domain = f.domain.trim().to_ascii_lowercase();
+    // Only names serveit serves: this is a check of this server, not a way to make it fetch anything.
+    if !known_domains(&state)?.iter().any(|(d, _)| *d == domain) {
+        let page = render(&state, &user, Some("that is not one of this server's domains"), None, None).await?;
+        return Ok(html_status(StatusCode::BAD_REQUEST, page));
+    }
+    let result = run_check(&state, &domain).await;
+    Ok(html(render(&state, &user, None, None, Some(&result)).await?))
+}
+
+pub async fn api_status(State(state): State<AppState>, AuthUser(_): AuthUser) -> Json<serde_json::Value> {
+    let v = state.https.view(&state).await;
+    Json(serde_json::json!({
+        "enabled": v.settings.enabled,
+        "active": v.active,
+        "mode": v.settings.mode.as_str(),
+        "email": v.settings.email,
+        "caddy": { "installed": v.host.installed, "running": v.host.running, "can_manage": v.host.can_manage, "blocker": v.host.blocker },
+        "ports": { "http": v.ports.0, "https": v.ports.1 },
+        "proxy": state.proxy_ctl.addr().map(|a| a.to_string()),
+        "job": {
+            "running": v.running_job,
+            "ok": v.last.as_ref().and_then(|r| r.as_ref().ok().cloned()),
+            "error": v.last.as_ref().and_then(|r| r.as_ref().err().cloned()),
+        },
+        "log": v.log,
+    }))
+}
+
+// ---- the page ----
+
+pub struct PageData<'a> {
+    pub user: &'a str,
+    pub v: &'a View,
+    pub domains: &'a [(String, String)],
+    pub check: Option<&'a CheckResult>,
+    pub error: Option<&'a str>,
+    pub note: Option<&'a str>,
+    /// Where serveit's own proxy listens now.
+    pub internal: Option<String>,
+    pub refresh: bool,
+}
+
+fn level_badge(l: Level) -> Markup {
+    match l {
+        Level::Ok => badge("success", "ok"),
+        Level::Info => badge("outline", "note"),
+        Level::Warn => badge("warning", "check"),
+        Level::Error => badge("destructive", "problem"),
+    }
+}
+
+fn dns_text(d: &Dns) -> String {
+    match d {
+        Dns::NotFound => "does not resolve".into(),
+        Dns::ThisServer => "points at this server".into(),
+        Dns::Cloudflare => "goes through Cloudflare".into(),
+        Dns::Elsewhere(ips) => format!("points at {}", ips.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+pub fn view(d: &PageData) -> Markup {
+    let v = d.v;
+    let (http_port, https_port) = v.ports;
+    page("HTTPS", Some(d.user), Nav::Https, d.refresh, html! {
+        (page_head("HTTPS", Some("Certificates and secure connections for your domains, handled for you."), html! {}))
+        div.stack {
+            @if let Some(e) = d.error { (alert("destructive", e)) }
+            @if let Some(n) = d.note { (alert("success", n)) }
+            @if v.running_job {
+                (alert("success", "Working on it… this page refreshes by itself."))
+            } @else if let Some(last) = &v.last {
+                @match last {
+                    Ok(msg) => { (alert("success", msg)) }
+                    Err(msg) => { (alert("destructive", &format!("That did not work: {msg}"))) }
+                }
+            }
+
+            (card(Some("Status"), None, html! {
+                dl.kv {
+                    dt { "HTTPS" }
+                    dd { @if v.active { (badge("success", "on")) " " span.muted { (v.settings.mode.label()) } } @else { (badge("outline", "off")) } }
+                    dt { "Caddy" }
+                    dd {
+                        @match (&v.host.installed, v.host.running) {
+                            (Some(ver), true) => { (badge("success", "running")) " " span.muted { (ver) } }
+                            (Some(ver), false) => { (badge("outline", "installed")) " " span.muted { (ver) } }
+                            (None, _) => { (badge("outline", "not installed")) " " span.muted { "serveit downloads it when you turn HTTPS on" } }
+                        }
+                    }
+                    dt { "Visitors connect to" }
+                    dd { @if v.active { code { "ports " (http_port) " and " (https_port) } " (Caddy)" } @else { span.muted { "serveit's proxy directly" } } }
+                    @if v.active {
+                        dt { "serveit's proxy" }
+                        dd { code { (d.internal.clone().unwrap_or_else(|| "?".into())) } " " span.muted { "(only reachable from this machine)" } }
+                    }
+                }
+            }))
+
+            @if v.active {
+                (card(Some("Turn off HTTPS"), Some("Visitors go back to reaching serveit's proxy directly, as before. Certificates are kept."), html! {
+                    form method="post" action="/https/disable" onsubmit="return confirm('Turn HTTPS off? Sites will be served over plain HTTP again.')" {
+                        button.btn.destructive type="submit" disabled[v.running_job] { "Turn off HTTPS" }
+                    }
+                }))
+            } @else {
+                (card(Some("Turn on HTTPS"), Some("serveit installs Caddy, moves its own proxy out of the way, and gets a certificate for each domain the first time someone visits it."), html! {
+                    @if let Some(why) = &v.host.blocker {
+                        (alert("destructive", why))
+                    }
+                    form method="post" action="/https/enable" {
+                        div.field {
+                            label { "How do visitors reach this server?" }
+                            div.stack style="margin-top:8px" {
+                                @for (mode, text) in [
+                                    (Mode::LetsEncrypt, "Your DNS points straight at this server. Needs ports 80 and 443 open to the internet."),
+                                    (Mode::Cloudflare, "Your DNS record is proxied through Cloudflare (orange cloud). In Cloudflare, set SSL/TLS to Full or Full (strict)."),
+                                    (Mode::Internal, "Certificates from Caddy's own private authority. Browsers will not trust them until you do: for testing and private networks."),
+                                ] {
+                                    label style="display:flex;gap:10px;align-items:flex-start;cursor:pointer" {
+                                        input type="radio" name="mode" value=(mode.as_str()) checked[mode == Mode::LetsEncrypt] style="margin-top:4px;width:auto;height:auto";
+                                        span { strong { (mode.label()) } br; span.muted { (text) } }
+                                    }
+                                }
+                            }
+                        }
+                        div.field {
+                            label for="em" { "Email for certificate notices (optional)" }
+                            input.input #em type="email" name="email" placeholder="you@example.com" autocomplete="off" value=(v.settings.email.clone().unwrap_or_default());
+                            p.help { "Let's Encrypt writes to it only if a certificate is about to expire and cannot be renewed." }
+                        }
+                        div.field { button.btn type="submit" disabled[v.running_job || !v.host.can_manage] { (icon("check")) "Turn on HTTPS" } }
+                    }
+                    p.help {
+                        "Before you start: each domain's DNS must point at this server (or at Cloudflare), and ports "
+                        code { "80" } " and " code { "443" } " must be free on this machine and open in your firewall or cloud security group. "
+                        "serveit checks the ports first and puts everything back if anything fails."
+                    }
+                }))
+            }
+
+            (card_flush("Domains", html! {}, html! {
+                @if d.domains.is_empty() {
+                    div.empty { "No domains yet. Add one on a project's page, then check it here." }
+                } @else {
+                    div.table-wrap {
+                        table {
+                            thead { tr { th { "Domain" } th { "Belongs to" } th {} } }
+                            tbody {
+                                @for (domain, owner) in d.domains {
+                                    tr {
+                                        td { code { (domain) } }
+                                        td.muted { (owner) }
+                                        td.num {
+                                            form method="post" action="/https/check" {
+                                                input type="hidden" name="domain" value=(domain);
+                                                button.btn.outline.sm type="submit" { "Check" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p.help style="padding:12px 16px" { "A check looks up the domain's DNS and makes a real request to it from this server, then explains in plain words what it found." }
+                }
+            }))
+
+            @if let Some(c) = d.check {
+                (card(Some(&format!("Check: {}", c.domain)), Some(&format!("DNS: {}.", dns_text(&c.dns))), html! {
+                    div.stack {
+                        @for f in &c.findings {
+                            div.row style="align-items:flex-start" { (level_badge(f.level)) span style="flex:1;min-width:240px" { (f.text) } }
+                        }
+                    }
+                }))
+            }
+
+            @if !v.log.is_empty() {
+                (card(Some("Setup log"), None, html! {
+                    pre.mono style="white-space:pre-wrap;margin:0;font-size:12.5px;line-height:1.5" { (v.log.join("\n")) }
+                }))
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::https::{FakeHost, Host, Settings};
+    use crate::state::test_state_with_host;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn state() -> AppState {
+        test_state_with_host(Host::Fake(FakeHost { ports: (0, 0), ..Default::default() }))
+    }
+
+    fn user(state: &AppState) -> User {
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        state.db.user_for_session("tok").unwrap().unwrap()
+    }
+
+    async fn body(r: axum::response::Response) -> String {
+        String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_page_offers_to_turn_https_on_and_lists_the_domains() {
+        let s = state();
+        let u = user(&s);
+        let p = s.db.create_project("api", "/r", "main").unwrap();
+        s.db.set_project_domains(p, &["api.example.com".into()]).unwrap();
+        crate::deploy::sync_hosts(&s).unwrap();
+        let page = render(&s, &u, None, None, None).await.ok().unwrap().into_string();
+        for needle in ["Turn on HTTPS", "Encrypt, visitors connect directly", "Behind Cloudflare", "Private certificate authority", "api.example.com", "name=\"mode\"", "action=\"/https/enable\"", "Check"] {
+            assert!(page.contains(needle), "missing {needle}");
+        }
+        assert!(!page.contains("Turn off HTTPS"));
+    }
+
+    #[tokio::test]
+    async fn enabling_through_the_form_runs_the_job_audits_it_and_the_page_then_offers_to_turn_it_off() {
+        let s = state();
+        let u = user(&s);
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into()), Form(EnableForm { mode: "internal".into(), email: "ops@example.com".into() })).await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        for _ in 0..200 {
+            if !s.https.view(&s).await.running_job {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let page = render(&s, &u, None, None, None).await.ok().unwrap().into_string();
+        assert!(page.contains("Turn off HTTPS") && page.contains("HTTPS is on") && page.contains("Setup log"), "{page}");
+        assert_eq!(Settings::load(&s.db).mode, Mode::Internal);
+        let audit = s.db.recent_audit(10, None).unwrap();
+        assert!(audit.iter().any(|e| e.action == "https.enable" && e.detail == "mode internal"));
+        assert!(audit.iter().all(|e| !e.detail.contains("ops@")), "the email is not written to the audit log");
+
+        let Json(status) = api_status(State(s.clone()), AuthUser(u.clone())).await;
+        assert_eq!((status["active"].as_bool(), status["mode"].as_str(), status["job"]["running"].as_bool()), (Some(true), Some("internal"), Some(false)));
+        assert!(status["job"]["ok"].as_str().unwrap().contains("HTTPS is on"));
+
+        let r = disable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into())).await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn bad_input_and_a_blocked_host_are_explained_not_silently_ignored() {
+        let s = state();
+        let u = user(&s);
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "bogus".into(), email: String::new() })).await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("choose how visitors reach this server"));
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: "not an email".into() })).await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("does not look like an email"));
+        assert!(!Settings::load(&s.db).enabled);
+        assert!(s.db.recent_audit(10, None).unwrap().iter().all(|e| e.action != "https.enable"), "a refused request is not audited as done");
+
+        // A failing Caddy is reported on the page with the reason.
+        if let Host::Fake(f) = &s.https.host {
+            f.fail_apply.store(true, Relaxed);
+        }
+        enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: String::new() })).await.ok().unwrap();
+        for _ in 0..200 {
+            if !s.https.view(&s).await.running_job {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let page = render(&s, &u, None, None, None).await.ok().unwrap().into_string();
+        assert!(page.contains("That did not work") && page.contains("port 443 is in use") && page.contains("Turn on HTTPS"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn only_names_serveit_serves_can_be_checked() {
+        let s = state();
+        let u = user(&s);
+        let r = check(State(s.clone()), AuthUser(u), Form(CheckForm { domain: "evil.example.net".into() })).await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("not one of this server"));
+    }
+
+    #[test]
+    fn check_results_render_with_plain_language_findings() {
+        let v = View {
+            settings: Settings { enabled: true, mode: Mode::Cloudflare, email: None },
+            active: true,
+            host: crate::https::HostStatus { can_manage: true, blocker: None, installed: Some("v2.10.0".into()), running: true },
+            ports: (80, 443),
+            running_job: false,
+            last: None,
+            log: vec![],
+        };
+        let probe = Probe { outcome: domaincheck::Outcome::Other { status: 404 }, server: Some("cloudflare".into()), preview_error: true };
+        let findings = domaincheck::diagnose("api.example.com", &Dns::Cloudflare, &probe, &probe, true, None);
+        let c = CheckResult { domain: "api.example.com".into(), dns: Dns::Cloudflare, https: probe, findings };
+        let html = view(&PageData { user: "admin", v: &v, domains: &[("api.example.com".into(), "api".into())], check: Some(&c), error: None, note: None, internal: Some("127.0.0.1:8081".into()), refresh: false }).into_string();
+        for needle in ["Check: api.example.com", "goes through Cloudflare", "Preview enabled", "problem", "Turn off HTTPS", "127.0.0.1:8081", "ports 80 and 443"] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+    }
+}

@@ -3,9 +3,12 @@
 pub mod alerts;
 pub mod caddy;
 pub mod charts;
+pub mod domaincheck;
 pub mod deploy;
 pub mod doppler;
 pub mod hooks;
+pub mod https;
+pub mod https_ui;
 pub mod logs;
 pub mod monitor;
 pub mod poller;
@@ -43,16 +46,25 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         state.proxy.set_upstream(DASHBOARD, Some(Upstream::new(0, port)), None);
         tracing::info!("dashboard also served through the proxy on host {host}");
     }
-    let proxy_listener = match state.opts.proxy_bind {
-        Some(addr) => {
-            let l = TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding proxy on {addr}"))?;
-            tracing::info!("proxy listening on http://{addr}");
-            Some(l)
+    // Where the proxy listens: loopback if HTTPS through Caddy is on (Caddy has the public ports),
+    // otherwise `--proxy-bind`. It can move later, without a restart.
+    if state.opts.trust_local_proxy {
+        state.proxy.trust_local_forwarding(true);
+    }
+    let https_on = https::Settings::load(&state.db).enabled;
+    if let Some(addr) = https::startup_proxy_addr(&state) {
+        if let Err(e) = state.proxy_ctl.bind(state.proxy.clone(), Some(addr)).await {
+            match state.opts.proxy_bind.filter(|_| https_on) {
+                // HTTPS was on but its loopback port is taken: serve on --proxy-bind rather than not at all.
+                Some(fallback) => {
+                    tracing::error!("{e:#}; falling back to {fallback}");
+                    state.proxy_ctl.bind(state.proxy.clone(), Some(fallback)).await.with_context(|| format!("binding proxy on {fallback}"))?;
+                }
+                None => return Err(e.context(format!("binding proxy on {addr}"))),
+            }
         }
-        None => None,
-    };
+    }
+    https::startup(&state).await;
 
     // Projects with a fixed public port get their listeners now (failures are logged and shown on
     // the project page; they never stop serveit from starting).
@@ -61,9 +73,11 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
     }
 
     let (stop_tx, stop_rx) = watch::channel(false);
+    let shutting_down = state.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
         let _ = stop_tx.send(true);
+        shutting_down.proxy_ctl.shutdown();
     });
     if let Some(interval) = state.opts.poll_interval {
         tokio::spawn(poller::run(state.clone(), interval, stop_rx.clone()));
@@ -83,16 +97,14 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         stop_rx.clone(),
     );
     let proxy_server = async {
-        match proxy_listener {
-            Some(l) => {
-                with_deadline(
-                    state.proxy.clone().serve(l, stopped(stop_rx.clone())),
-                    stop_rx.clone(),
-                )
-                .await
-            }
-            None => Ok(()),
-        }
+        with_deadline(
+            async {
+                state.proxy_ctl.wait().await;
+                Ok(())
+            },
+            stop_rx.clone(),
+        )
+        .await
     };
     tokio::try_join!(dashboard_server, proxy_server)?;
 
