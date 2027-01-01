@@ -151,7 +151,9 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
             say("  did not delete all of the data, because of what went wrong");
         }
     } else if data.is_dir() {
-        // Programs, and copies of the database that the one in use has replaced. Others are kept.
+        // Only programs go. Who uninstalls to go back to an older version may need the copy of the
+        // database from before the last one.
+        remove_if_there(&data.join(service::PREVIOUS).join(service::SPARE))?;
         for name in [service::PREVIOUS, service::UPDATING, service::RESTORING, "download"].into_iter().filter(|name| data.join(name).exists()) {
             step(&format!("removed {}", data_dir.join(name).display()), service::retire(sys, &data, name));
         }

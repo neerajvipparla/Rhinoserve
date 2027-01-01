@@ -50,7 +50,7 @@ impl Data {
         self.names_database() || self.key_file.is_some()
     }
 
-    fn names_database(&self) -> bool {
+    pub fn names_database(&self) -> bool {
         self.dir.is_some() || self.url.is_some() || self.url_file.is_some()
     }
 

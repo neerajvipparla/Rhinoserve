@@ -236,6 +236,7 @@ async fn main() -> Result<()> {
     }
     let sys = sys::Sys::real();
     let mut data = install::Data { dir: cli.data_dir, url: cli.database_url, url_file: cli.database_url_file, key_file: cli.secret_key_file };
+    let another = data.names_database();
     match &cli.command {
         Command::Install(args) => return install::run(&sys, args, &data, &std::env::current_exe()?),
         Command::Update(args) => return update::run(&sys, args),
@@ -280,7 +281,8 @@ async fn main() -> Result<()> {
         Command::SetupLink { bind } => {
             let bind = match bind {
                 Some(bind) => bind,
-                None if cli.dev => sys::Settings::default().bind()?,
+                // Not the installed service's data, so not its address either.
+                None if cli.dev || another => sys::Settings::default().bind()?,
                 None => sys::Settings::load(&sys).context("run this as root (sudo)")?.unwrap_or_default().bind()?,
             };
             println!("{}", owner::setup_link(&db, bind)?);

@@ -400,6 +400,27 @@ mod tests {
         assert!(!s.exists("/srv/rhinoserve/previous"), "the program is not needed any more");
     }
 
+    /// Two more ways back to an older program than `update --rollback`. Version 1.1.0 lost something of
+    /// the owner's, and the copy in `previous`, which says it is a spare one, is the only one that has it.
+    #[test]
+    fn the_copy_survives_going_back_by_uninstalling_and_to_a_build_with_the_same_number() {
+        let lost = || {
+            let s = updated();
+            sql(&s.path(DB), "DELETE FROM users");
+            assert!(s.exists("/srv/rhinoserve/previous/spare"));
+            s
+        };
+        let s = lost();
+        crate::uninstall::run(&s.sys, &UNINSTALL).unwrap();
+        assert_eq!(set_aside(&s), ["owner"]);
+        drop(s);
+
+        let s = lost();
+        let other = s.program("1.1.0", db::schema_versions(), "# another build");
+        service::put_in_place(&s.sys, &Settings::default(), &other, &Release::of(&s.sys, &other).unwrap(), None).unwrap();
+        assert_eq!(set_aside(&s), ["owner"]);
+    }
+
     /// Three ways a database goes bad: nothing in it makes sense, one page in the middle is gone as
     /// after a bad sector, or the file is empty. The last two look fine from the outside.
     const DAMAGE: [fn(&Server); 3] = [
@@ -460,9 +481,6 @@ mod tests {
             crate::uninstall::run(&s.sys, &UNINSTALL).unwrap();
             assert_eq!(set_aside(&s), ["owner"]);
         }
-        let s = updated();
-        crate::uninstall::run(&s.sys, &UNINSTALL).unwrap();
-        assert!(set_aside(&s).is_empty() && names(&s, DB) == "owner", "a copy of a database that is fine is not kept");
     }
 
     /// After the move from serveit, `previous` has a database by its old name and no program.

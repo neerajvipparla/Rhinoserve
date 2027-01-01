@@ -167,7 +167,7 @@ const NEXT: &str = "next.db";
 /// database that grew out of this one. Without this mark, a kept database is never deleted. The mark is
 /// written last and going back removes it, so whatever is cut short, fails or is not thought of here
 /// costs disk space, not data.
-const SPARE: &str = "spare";
+pub const SPARE: &str = "spare";
 
 /// Is the database in `previous` one that exists nowhere else?
 pub fn previous_is_only_copy(data: &Path) -> bool {
@@ -471,7 +471,8 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
     let old = version_in(sys, &preparing);
     // The owner may go back because of what the version in use did to the data. So the copy from before
     // it is not a spare one, even if this is cut short: the mark goes before anything is replaced.
-    let older = |installed: Release| !matches!((order(&release.version), order(&installed.version)), (Ok(new), Ok(now)) if new >= now);
+    // Two builds can have the same number, so only a higher one is surely not a way back.
+    let older = |installed: Release| !matches!((order(&release.version), order(&installed.version)), (Ok(new), Ok(now)) if new > now);
     if database.is_some() || binary.starts_with(data.join(PREVIOUS)) || Release::of(sys, &bin).map_or(true, older) {
         remove_if_there(&data.join(PREVIOUS).join(SPARE))?;
     }
