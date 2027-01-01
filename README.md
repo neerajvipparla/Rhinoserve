@@ -45,7 +45,7 @@ swap with no rebuild.
 | To build | Rust 1.85+ |
 | To run | `git`, and `curl` (alert and Doppler delivery shell out to it) |
 | Dev mode (`--dev`) | macOS or Linux. Apps run as plain child processes. |
-| Production mode | Linux with systemd, running as root. Without `--dev`, `serve` refuses to start otherwise. |
+| Production mode | Linux with systemd and D-Bus, running as root. Without `--dev`, `serve` refuses to start otherwise. |
 | Your apps | Their toolchains (`node`, `go`, `cargo`, ...) must be on the system `PATH` |
 
 ## Quickstart (local, dev mode)
@@ -70,35 +70,35 @@ Omit the password flags to be prompted interactively. `curl 127.0.0.1:8080/healt
 
 ## Running on a server
 
+On a server with systemd and D-Bus (Ubuntu 24.04 and 26.04, Debian 12 and 13), as root:
+
 ```sh
-sudo ./rhinoserve init --username admin
-sudo ./rhinoserve serve \
-  --bind 127.0.0.1:8080 \
-  --proxy-bind 0.0.0.0:80 \
-  --dashboard-host rhinoserve.example.com
+sudo target/release/rhinoserve install   # from a build for Linux; asks about swap if the server has none
+sudo rhinoserve init --username admin
 ```
 
-- Data goes in `/srv/rhinoserve` unless you set `--data-dir`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`.
-- `--dashboard-host` serves the dashboard through the proxy on that hostname.
+`install` puts the program in `/usr/local/bin`, sets up a systemd service that starts with the server,
+and says what to do next. Run it again at any time: it repairs what is missing and leaves your data,
+your settings and a healthy service alone. Once there is a published release, this does the same
+without building anything:
+
+```sh
+curl -fsSL https://github.com/neerajvipparla/rhinoserve/releases/latest/download/install.sh | sudo sh
+```
+
+- The dashboard listens on `127.0.0.1:8080`, which only the server itself can reach. Open it through `ssh -L 8080:127.0.0.1:8080 <server>`, or serve it on a domain with `install --dashboard-host rhinoserve.example.com`. Apps are on port 80.
+- Settings are in `/etc/rhinoserve/rhinoserve.env` (see [Configuration](#configuration)). After a change, run `systemctl restart rhinoserve`. Apps run in units of their own, so they keep running.
+- Data goes in `/srv/rhinoserve` unless you give `rhinoserve --data-dir <folder> install`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`.
 - For previews, point a wildcard DNS record at the server. Add each project's domains in the dashboard.
 - For HTTPS, use the dashboard's *HTTPS* page instead of putting anything in front of Rhino Serve yourself (see Features). It moves Rhino Serve's proxy off ports 80 and 443 on its own.
-- There is no `rhinoserve install` command yet. Run `serve` under whatever supervises your processes. An unshipped, example-only systemd unit:
 
-  ```ini
-  [Unit]
-  Description=rhinoserve
-  After=network-online.target
-
-  [Service]
-  ExecStart=/usr/local/bin/rhinoserve serve --bind 127.0.0.1:8080 --proxy-bind 0.0.0.0:80 --dashboard-host rhinoserve.example.com
-  Restart=on-failure
-  KillMode=process
-
-  [Install]
-  WantedBy=multi-user.target
-  ```
-
-  Apps run in their own transient units, so they keep running while Rhino Serve restarts. On startup Rhino Serve adopts the ones that are still healthy.
+| To | Run as root |
+|---|---|
+| Update to the newest release | `rhinoserve update` (`--check` only looks). If the new version does not start, the old one comes back with its database. |
+| Go back to the version before | `rhinoserve update --rollback`. If that version needs the database from before, it asks first, and keeps the one in use now. |
+| Remove Rhino Serve and keep the data | `rhinoserve uninstall`. Installing it again picks up where you left off. |
+| Remove the data as well | `rhinoserve uninstall --delete-data` |
+| Move a server from serveit, the old name | `rhinoserve install --from-serveit`, with the new program. Apps are down for a short while. If it does not work, serveit comes back. |
 
 ## Deploying an app
 
@@ -293,7 +293,7 @@ Its "As built" section records where the code differs from the original design.
 3. ✅ Serve: proxy, health-gated swap, drain, rollback, domains, rate limiting, systemd runner
 4. ✅ Triggers: webhooks, polling, auto-deploy, branch previews
 5. ✅ Observability: logs, metrics, uptime, alerts, audit log
-6. **Next:** TLS (ACME), encrypted variables, `rhinoserve install`, API tokens, TOTP
+6. **Next:** TLS (ACME), encrypted variables, API tokens, TOTP
 7. Later: workers and cron, Python stack, multi-server agent mode, managed services
 
 Rhino Serve is modeled on [Ox](https://deploywithox.com) and Coolify.
