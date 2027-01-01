@@ -507,10 +507,10 @@ fn doppler_card(v: &ProjectPage) -> Markup {
             div.row style="margin-top:4px" {
                 form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="test"; button.btn.outline.sm type="submit" { "Test connection" } }
                 @if p.doppler_token.is_some() {
-                    form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="production"; button.btn.ghost.sm type="submit" { "Remove production token" } }
+                    form method="post" action=(format!("/projects/{}/doppler", p.id)) data-confirm=(format!("Remove the Doppler production token? From then on, the next deploy of {} runs without what Doppler gives it.", p.name)) onsubmit="return confirm(this.dataset.confirm)" { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="production"; button.btn.ghost.sm type="submit" { "Remove production token" } }
                 }
                 @if p.doppler_preview_token.is_some() {
-                    form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="preview"; button.btn.ghost.sm type="submit" { "Remove preview token" } }
+                    form method="post" action=(format!("/projects/{}/doppler", p.id)) data-confirm=(format!("Remove the Doppler preview token? From then on, the next previews of {} run without what Doppler gives them.", p.name)) onsubmit="return confirm(this.dataset.confirm)" { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="preview"; button.btn.ghost.sm type="submit" { "Remove preview token" } }
                 }
             }
         }

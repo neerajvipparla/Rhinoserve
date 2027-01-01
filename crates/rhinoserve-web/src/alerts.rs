@@ -137,19 +137,19 @@ fn payload(event: &Event, project_of_alert: Option<&str>) -> (&'static str, Valu
         })
     };
     match event {
-        Event::Firing(a) => with_text("alert.firing", format!("[rhinoserve] ALERT: {}", a.message), json!({ "alert": alert_json(a) })),
-        Event::Resolved(a) => with_text("alert.resolved", format!("[rhinoserve] RESOLVED: {}", a.message), json!({ "alert": alert_json(a) })),
+        Event::Firing(a) => with_text("alert.firing", format!("[Rhino Serve] ALERT: {}", a.message), json!({ "alert": alert_json(a) })),
+        Event::Resolved(a) => with_text("alert.resolved", format!("[Rhino Serve] RESOLVED: {}", a.message), json!({ "alert": alert_json(a) })),
         Event::DeployFailed { project, deploy_id, branch, source, error } => with_text(
             "deploy.failed",
-            format!("[rhinoserve] deploy #{deploy_id} of {project} ({branch}) failed: {error}"),
+            format!("[Rhino Serve] deploy #{deploy_id} of {project} ({branch}) failed: {error}"),
             json!({ "deploy": { "id": deploy_id, "project": project, "branch": branch, "source": source, "error": error } }),
         ),
         Event::DeployLive { project, deploy_id, branch, source, commit } => with_text(
             "deploy.live",
-            format!("[rhinoserve] {project} deploy #{deploy_id} ({branch}) is live"),
+            format!("[Rhino Serve] {project} deploy #{deploy_id} ({branch}) is live"),
             json!({ "deploy": { "id": deploy_id, "project": project, "branch": branch, "source": source, "commit": commit } }),
         ),
-        Event::Test => with_text("alert.test", "[rhinoserve] test notification: alert delivery works".into(), json!({})),
+        Event::Test => with_text("alert.test", "[Rhino Serve] test notification: alert delivery works".into(), json!({})),
     }
 }
 

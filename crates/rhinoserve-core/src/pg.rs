@@ -761,7 +761,7 @@ mod tests {
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
-            s.read(&mut buf).await.unwrap();
+            assert!(s.read(&mut buf).await.unwrap() > 0);
             s.write_all(&reply).await.unwrap();
             // Then says nothing more until the other side hangs up.
             while s.read(&mut buf).await.is_ok_and(|n| n > 0) {}
