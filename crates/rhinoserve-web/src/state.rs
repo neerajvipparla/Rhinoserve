@@ -49,6 +49,8 @@ pub struct Inner {
     /// One build at a time on the whole machine: two at once are what runs a small server out of
     /// memory. First come, first served.
     pub(crate) build_turn: Arc<tokio::sync::Semaphore>,
+    /// Held while tools are installed or cleared out, so neither happens twice or to the other.
+    pub(crate) tools_lock: tokio::sync::Mutex<()>,
     /// Serializes preview creation so two webhooks for one new branch make one preview.
     pub(crate) preview_lock: Mutex<()>,
     /// (window start, events) for audit entries anyone can cause without logging in.
@@ -100,6 +102,7 @@ impl AppState {
             project_locks: Mutex::default(),
             deploy_tasks: Mutex::default(),
             build_turn: Arc::new(tokio::sync::Semaphore::new(1)),
+            tools_lock: Default::default(),
             preview_lock: Mutex::default(),
             unauth_audit: Mutex::new((Instant::now(), 0)),
             passwords: Default::default(),

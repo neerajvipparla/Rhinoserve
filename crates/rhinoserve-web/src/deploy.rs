@@ -434,7 +434,8 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         cfg.apply_overrides(&overrides);
         append_log(log, &format!("using the project's own {} command(s) from its settings", overrides.set_fields().join(", ")));
     }
-    let plan = rhinoserve_build::detect(&release, &cfg)?;
+    let mut plan = rhinoserve_build::detect(&release, &cfg)?;
+    let tools = rhinoserve_build::wanted_tools(&release, &cfg, &plan)?;
     db.set_deploy_plan(deploy_id, &serde_json::to_string(&plan)?)?;
     append_log(log, &format!("detected {} ({})", plan.stack, describe(&plan)));
     if let (Some(setting), Some(file)) = (settings_of(state, &project)?.memory_limit_mb, plan.memory_mb)
@@ -447,7 +448,8 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         hand_over(&release, sb.uid, sb.gid)?;
     }
 
-    let mut build_env = env.clone();
+    crate::tools::provide(state, project_id, deploy_id, &mut plan, &tools, &env, log).await?;
+    let mut build_env = crate::tools::environment(state, &plan, &release, env.clone())?;
     build_env.push(("CI".into(), "1".into()));
     let memory_mb = state.runner.build_memory_mb();
     let node_heap_mb = node_heap_mb(&env, memory_mb);
@@ -526,6 +528,7 @@ async fn start_and_gate(
     let reservation = alloc_port()?;
     let port = reservation.port();
     let memory_mb = memory_limit(state, project, plan)?;
+    let env = crate::tools::environment(state, plan, &state.paths.release_dir(project.id, deploy_id), env)?;
     let started = state
         .runner
         .start(StartSpec {
@@ -690,13 +693,14 @@ fn describe(plan: &Plan) -> String {
 ///
 /// Needs the project's lock: a rollback could be starting one of the releases this deletes.
 async fn prune(state: &AppState, project_id: i64, _lock: &tokio::sync::MutexGuard<'_, ()>) {
-    let state = state.clone();
+    let (state, for_tools) = (state.clone(), state.clone());
     let _ = tokio::task::spawn_blocking(move || {
         if let Err(e) = prune_now(&state, project_id) {
             tracing::warn!("clearing out old files of project {project_id}: {e:#}");
         }
     })
     .await;
+    crate::tools::prune(&for_tools).await;
 }
 
 fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
@@ -781,6 +785,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     state.db.delete_project(project_id)?;
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
+    crate::tools::prune(state).await;
     // The project is gone either way; someone has to know that not everything of it is.
     if let Err(e) = removed {
         tracing::error!("project {project_id} was deleted, but not completely: {e:#}");
@@ -1155,6 +1160,19 @@ mod tests {
         assert!(state.db.get_deploy(queued).unwrap().is_none() && state.deploy_tasks.lock().unwrap().is_empty());
         assert!(!state.paths.project_dir(p).exists(), "and nothing writes there again: {:?}", state.db.recent_audit(1, None));
         assert_eq!(state.build_turn.available_permits(), 1, "the next project can build");
+    }
+
+    #[tokio::test]
+    async fn a_build_gets_the_version_the_repo_asks_for() {
+        let fake = crate::tools::tests::FakeMise::new();
+        let state = crate::state::test_state_with_runner(fake.clone());
+        let files = repo(&[("rhinoserve.toml", "[build]\ncommands = [\"node > version\"]\n"), ("index.html", "x"), (".nvmrc", "1.1.0")]);
+        let p = project(&state, "web", &files);
+        let d = trigger(&state, p, "test").await.unwrap();
+        assert_eq!(finished(&state, d).await.status, status::LIVE, "{}", log_of(&state, p, d));
+        assert_eq!(std::fs::read_to_string(state.paths.release_dir(p, d).join("version")).unwrap(), "fake 1.1.0\n");
+        let bin = fake.base().join("node-1.1.0/tool/bin");
+        assert!(deploy_row(&state, d).plan.unwrap().contains(&*bin.to_string_lossy()), "kept with the release, for its next start");
     }
 
     /// A runner whose apps run out of memory and whose clean-up fails, which records what it was asked.

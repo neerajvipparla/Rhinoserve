@@ -34,6 +34,11 @@ impl Want {
         }
     }
 
+    /// The range as the repository has it. For Go we add a `~` to what `go.mod` says.
+    pub fn asked(&self) -> &str {
+        if self.tool == "go" { self.range.trim_start_matches('~') } else { &self.range }
+    }
+
     /// The program to look for.
     pub fn program(&self) -> &'static str {
         if self.tool == "python" { "python3" } else { self.tool }
@@ -207,9 +212,12 @@ fn yarn_version(dir: &Path) -> Result<Want> {
         return Ok(Want { tool: "yarn", system: Some(v.clone()), range: v, named_in: Some(PACKAGE_MANAGER.into()) });
     }
     let range = if modern_yarn(dir)? {
-        // The format's number, under `__metadata:`. Yarn 4 refuses to change an older one in a build.
+        // The format's number, under `__metadata:`. In a build, Yarn refuses a file in an older format
+        // than its own, so this is the newest Yarn that writes the same one.
         match lock_version(dir, "yarn.lock", "version:")? {
-            Some(..=7) => "3",
+            Some(..=6) => "3",
+            Some(7 | 8) => ">=4 <4.14",
+            Some(9) => "~4.14",
             _ => "4",
         }
     } else {
@@ -326,7 +334,8 @@ mod tests {
         assert_eq!(pm(&[("pnpm-lock.yaml", "lockfileVersion: '6.0'\n")], ""), "pnpm 8");
         assert_eq!(pm(&[("pnpm-lock.yaml", "lockfileVersion: 5.4\n")], ""), "pnpm 7");
         assert_eq!(pm(&[("yarn.lock", "# yarn lockfile v1\n")], ""), "yarn 1");
-        assert_eq!(pm(&[("yarn.lock", "__metadata:\n  version: 8\n")], ""), "yarn 4");
+        assert_eq!(pm(&[("yarn.lock", "__metadata:\n  version: 10\n")], ""), "yarn 4");
+        assert_eq!(pm(&[("yarn.lock", "__metadata:\n  version: 8\n")], ""), "yarn >=4 <4.14");
         assert_eq!(pm(&[("yarn.lock", "__metadata:\n  version: 6\n")], ""), "yarn 3");
         assert_eq!(pm(&[("yarn.lock", "__metadata:\n  version: 8\n")], r#","packageManager":"yarn@4.5.0""#), "yarn 4.5.0");
         assert_eq!(pm(&[("package-lock.json", "{}")], pinned), "", "npm comes with Node.js");

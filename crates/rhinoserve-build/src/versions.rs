@@ -148,10 +148,10 @@ pub fn satisfies(tool: &str, range: &str, version: &str) -> bool {
 
 /// The one version to install for what the repository asks for.
 pub fn resolve(want: &Want, available: &[String]) -> Result<String> {
-    let (name, asked) = (want.name(), want.range.as_str());
+    let (name, asked) = (want.name(), want.asked());
     let by = want.named_in.as_deref().unwrap_or("Rhino Serve");
     // Also how a repo gets a version that is not finished yet: by naming it exactly.
-    let exact = asked.trim_start_matches(['v', '=']).trim();
+    let exact = want.range.trim_start_matches(['v', '=']).trim();
     if let Some(v) = available.iter().find(|v| *v == exact) {
         return Ok(v.clone());
     }
@@ -160,7 +160,7 @@ pub fn resolve(want: &Want, available: &[String]) -> Result<String> {
     if asked == LATEST {
         return Ok(newest.clone());
     }
-    let Some(groups) = parse(asked, want.tool == "python") else {
+    let Some(groups) = parse(&want.range, want.tool == "python") else {
         bail!("{by} asks for {name} `{asked}`, which Rhino Serve does not understand. Write a version number there, such as {newest}, then push again");
     };
     let fits = || finished().filter(|(v, _)| within(*v, &groups));
@@ -178,7 +178,7 @@ pub fn resolve(want: &Want, available: &[String]) -> Result<String> {
         .or_else(|| fits().max());
     let Some((_, version)) = pick else {
         // The same series helps most: whoever asks for 3.10.1 can have 3.10.22.
-        let asked_for = bound("", exact, false).map(|b| b.from);
+        let asked_for = bound("", asked, false).map(|b| b.from);
         let near = [2, 1].into_iter().find_map(|n| finished().filter(|(v, _)| asked_for.is_some_and(|a| a[..n] == v[..n])).max());
         let hint = near.map(|(_, v)| format!("The closest one is {v}, and the newest is {newest}")).unwrap_or_else(|| format!("The newest is {newest}"));
         bail!("{by} asks for {name} {asked}, and there is no such version to download. {hint}. Change it, then push again");

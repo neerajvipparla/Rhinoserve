@@ -269,7 +269,7 @@ pub fn unit_file(bin: &str, caddyfile: &str) -> String {
 
 // ---- files Caddy's own user has to reach ----
 
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).with_context(|| format!("setting permissions on {}", path.display()))
 }
 
@@ -277,7 +277,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 /// umask 077, so a folder it makes is closed to everyone but root, Caddy's own user included.
 /// Opening a folder uncovers what is in it. Something readable that was only private because the
 /// folder was closed (a database URL someone put in `/etc/rhinoserve`) is made private first.
-fn let_through(dir: &Path) -> Result<()> {
+pub(crate) fn let_through(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
     if mode & 0o001 == 0 {
