@@ -193,8 +193,8 @@ fn announce_deletion(sys: &Sys, settings: &Settings, data_dir: &Path, real_dir: 
     say("It also deletes, for good:");
     if !ours.is_empty() {
         say(format!("  {}  {}  (your projects, files their apps wrote, logs, the database)", real_dir.display(), size(&ours)));
-        if data.join(service::SET_ASIDE).exists() || service::previous_is_only_copy(&data) {
-            say("      with databases that were set aside when you went back to another version");
+        if data.join(service::SET_ASIDE).exists() || service::previous_stays(&data) {
+            say("      with older databases that were kept because the one in use may not have all that is in them");
         }
     }
     for dir in [CADDY_STATE[0], DROP_INS, ENV_FILE].iter().filter(|d| sys.path(d).exists()) {

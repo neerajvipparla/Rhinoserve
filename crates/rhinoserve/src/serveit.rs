@@ -201,13 +201,13 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
     if !here.join("serveit.db").exists() && !(moves && is_real_dir(&old)) {
         let works = running.is_none() && apps_and_server_are_ours(sys, &url);
         if resumed && works && (settings.uses_postgres() || here.join("rhinoserve.db").exists()) {
-            finish(sys, &new)?; // the last step of a move that was cut short
+            finish(sys, &new, true)?; // the last step of a move that was cut short
         }
         if existing.is_some() && !here.join(MOVING).exists() && running.is_none() {
             if !works {
                 bail!("this server has already been moved, but Rhino Serve does not run or does not answer. Run `rhinoserve install`, which starts it if it is not running; `journalctl -u rhinoserve` says what is wrong");
             }
-            say("This server has already been moved; Rhino Serve is running.");
+            say(format!("This server has already been moved; Rhino Serve is running.{}", copy_from_before(sys, &new_dir)));
             return Ok(());
         }
     }
@@ -394,7 +394,7 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
         let copy = [(old, &old_dir), (new, &new_dir)].iter().find(|(path, _)| path.join(MOVING).join("serveit.db").exists()).map(|(_, dir)| format!("\nA copy of the database from before is {}; do not delete it.", dir.join(MOVING).join("serveit.db").display())).unwrap_or_default();
         bail!("the move did not work, and going back did not fully work:\n  {}{copy}{postgres}\nSolve this, then run the same command again: it carries on from here.\nWhy the move did not work: {e:#}", problems.join("\n  "));
     }
-    finish(sys, new).context("Rhino Serve is running and everything was moved, but the last step failed. Run the same command again")?;
+    finish(sys, new, resumed).context("Rhino Serve is running and everything was moved, but the last step failed. Run the same command again")?;
 
     if !apps.is_empty() {
         report_apps(sys, &apps);
@@ -404,14 +404,28 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
     Ok(())
 }
 
-/// The move is over: what was kept for the way back becomes the previous database.
-fn finish(sys: &Sys, data: &Path) -> Result<()> {
+/// The move is over: what was kept for the way back becomes the previous database. If the move was cut
+/// short, Rhino Serve may have been used since the copy was made, and nobody knows how that went.
+fn finish(sys: &Sys, data: &Path, resumed: bool) -> Result<()> {
     let moving = data.join(MOVING);
     if !moving.join("serveit.db").exists() {
         return remove_if_there(&moving);
     }
-    service::retire(sys, data, service::PREVIOUS)?;
-    rename(&moving, &data.join(service::PREVIOUS))
+    service::finish(sys, data, MOVING, !resumed)
+}
+
+/// What to know about the copy of the database from before the move, if there still is one.
+fn copy_from_before(sys: &Sys, data_dir: &Path) -> String {
+    let (data, copy) = (sys.path(data_dir), data_dir.join(service::PREVIOUS).join("serveit.db"));
+    if !sys.path(&copy).exists() {
+        return String::new();
+    }
+    let until = if service::previous_stays(&data) {
+        format!("The move was cut short, so an update does not delete it, but moves it to {}. Delete it yourself when nothing is missing.", data_dir.join(service::SET_ASIDE).display())
+    } else {
+        "The next update deletes it.".to_string()
+    };
+    format!("\nThe database as serveit left it is {}. The secrets in it are not encrypted. {until}", copy.display())
 }
 
 /// `/etc/serveit`, without overwriting anything: a database address or certificate can be in there.
@@ -478,8 +492,9 @@ fn leftovers(sys: &Sys, settings: &Settings, old_unit: Option<&str>, moves: bool
     let link = if moves { format!("\n{DATA_DIR} is now a link to {DEFAULT_DATA_DIR}, for apps that contain their own full path. Delete it once every project has been deployed again.") } else { String::new() };
     format!(
         "\nWhat changed with the name:\n  Settings in your repos are now read from rhinoserve.toml; rename serveit.toml.\n  Alerts are signed in the X-Rhinoserve-Signature-256 header (it was X-Serveit-Signature-256).\n\
-         serveit is off and its files are still there. When you are happy with the move:\n  rm -rf {} && systemctl daemon-reload{keep}{link}",
-        delete.join(" ")
+         serveit is off and its files are still there. When you are happy with the move:\n  rm -rf {} && systemctl daemon-reload{keep}{link}{}",
+        delete.join(" "),
+        copy_from_before(sys, &settings.data_dir())
     )
 }
 
@@ -821,6 +836,55 @@ mod tests {
         move_over(&s.sys, &yes(), &s.program("0.1.1", SCHEMA, STARTS_THE_APP)).unwrap();
         assert_eq!(users(&s, "/srv/rhinoserve/rhinoserve.db"), 1);
         assert_eq!(Settings::load(&s.sys).unwrap().unwrap().bind().unwrap().port(), 9000, "with the settings serveit had");
+    }
+
+    /// serveit did not encrypt the secrets in its database, and a copy of it stays behind.
+    #[test]
+    fn the_owner_hears_where_the_old_database_is_and_what_becomes_of_it() {
+        for cut_short in [false, true] {
+            let s = serveit_server();
+            move_over(&s.sys, &yes(), &s.program("0.1.0", SCHEMA, STARTS_THE_APP)).unwrap();
+            if cut_short {
+                // Everything was done but the last step.
+                let _ = std::fs::remove_dir_all(s.path("/proc/42"));
+                std::fs::remove_dir_all(s.path("/srv/rhinoserve/previous")).unwrap();
+                db::copy_sqlite(&s.path("/srv/rhinoserve/rhinoserve.db"), &s.path("/srv/rhinoserve/serveit.db")).unwrap();
+                std::fs::create_dir(s.path("/srv/rhinoserve/moving")).unwrap();
+                std::fs::rename(s.path("/srv/rhinoserve/serveit.db"), s.path("/srv/rhinoserve/moving/serveit.db")).unwrap();
+                move_over(&s.sys, &yes(), &s.program("0.1.0", SCHEMA, "exit 1")).unwrap();
+            }
+            let text = leftovers(&s.sys, &Settings::default(), None, true);
+            assert!(text.contains(" /srv/rhinoserve/previous/serveit.db. ") && text.contains("not encrypted"), "{text}");
+            assert_eq!((text.contains("The next update deletes it"), text.contains("/srv/rhinoserve/set-aside")), (!cut_short, cut_short), "{text}");
+
+            let next = s.program("0.2.0", SCHEMA, "");
+            service::put_in_place(&s.sys, &Settings::default(), &next, &service::Release::of(&s.sys, &next).unwrap(), None).unwrap();
+            assert_eq!((service::tests::databases(&s).len(), s.exists("/srv/rhinoserve/set-aside")), (if cut_short { 3 } else { 2 }, cut_short), "as it said");
+            assert!(!leftovers(&s.sys, &Settings::default(), None, true).contains("not encrypted"));
+        }
+    }
+
+    /// The new version throws the users out at its first start, and the power fails before the move is
+    /// finished. It works, so the move is finished. The copy from before is then all there is.
+    #[test]
+    fn the_copy_from_before_a_move_that_was_cut_short_is_never_taken_for_a_spare_one() {
+        const DB: &str = "/srv/rhinoserve/rhinoserve.db";
+        let mut s = serveit_server();
+        s.film_files();
+        move_over(&s.sys, &yes(), &s.program("0.1.0", SCHEMA, &format!("sqlite3 $R{DB} 'DELETE FROM users'"))).unwrap();
+        let moments: Vec<PathBuf> = s.moments().into_iter().filter(|m| m.join(&BIN[1..]).exists()).collect();
+        assert!(moments.len() > 4, "{}", moments.len());
+        let mut emptied = 0;
+        for moment in moments {
+            s.power_cut_at(&moment);
+            std::fs::remove_dir_all(s.path("/proc/42")).unwrap();
+            emptied += usize::from(users(&s, DB) == 0);
+            let before = service::tests::databases(&s);
+            move_over(&s.sys, &yes(), &s.program("0.1.0", SCHEMA, "")).unwrap_or_else(|e| panic!("{}: {e:#}", moment.display()));
+            assert!(s.exists("/srv/rhinoserve/previous/serveit.db") && !s.exists("/srv/rhinoserve/moving"), "{}", moment.display());
+            service::tests::nothing_is_lost_from_here_on(&s, &before, &moment.display().to_string());
+        }
+        assert!(emptied > 1, "{emptied}");
     }
 
     /// The names of the users in every database in the data folder, wherever that is now.

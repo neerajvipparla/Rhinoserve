@@ -155,6 +155,12 @@ impl Server {
         self.write("/filming", "");
     }
 
+    /// The same, and each time a file is going to be renamed or removed too. That is slower.
+    pub fn film_files(&self) {
+        self.film();
+        self.write("/filming", "files");
+    }
+
     /// The moments filmed, in order. Ends the filming.
     pub fn moments(&self) -> Vec<PathBuf> {
         std::fs::remove_file(self.path("/filming")).unwrap();
@@ -199,6 +205,15 @@ impl Server {
     pub fn installed(&self) -> String {
         Release::of(&self.sys, &self.path(BIN)).unwrap().version
     }
+}
+
+/// Called before a file is renamed or removed, for [`Server::film_files`].
+pub fn moment(path: &Path) {
+    let filmed = |root: &&Path| std::fs::read(root.join("filming")).is_ok_and(|what| what == b"files");
+    let Some(root) = path.ancestors().find(filmed).filter(|_| path.exists()) else { return };
+    let moments = root.with_file_name("moments");
+    let n = std::fs::read_dir(&moments).unwrap().count();
+    assert!(std::process::Command::new("cp").arg("-a").arg(root).arg(moments.join(format!("{n:03}"))).status().unwrap().success());
 }
 
 fn program(path: &Path, text: &str) {

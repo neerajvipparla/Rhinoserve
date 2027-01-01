@@ -355,6 +355,7 @@ mod tests {
         // And back: each version keeps its own.
         run(&s.sys, &args(None, true, true)).unwrap();
         assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.0.0", "later,owner"));
+        assert!(set_aside(&s).is_empty(), "nothing went wrong, so there is nothing more to keep");
     }
 
     #[test]
@@ -555,15 +556,22 @@ mod tests {
     #[test]
     fn a_rollback_that_was_cut_short_ends_where_it_was_going_when_it_is_repeated() {
         // Each version has a database of its own, and version 2 can read both.
-        for (times_before, arrives_at) in [(0, ("2.0.0", "2.0.0,owner,two-weeks-of-work")), (1, ("1.0.0", "owner"))] {
+        let version_2 = ("2.0.0", "2.0.0,owner,two-weeks-of-work");
+        for (times_before, fails, arrives_at) in [(0, false, version_2), (0, true, version_2), (1, false, ("1.0.0", "owner"))] {
             let mut s = back_from_version_2();
             for _ in 0..times_before {
                 run(&s.sys, &args(None, true, true)).unwrap();
             }
-            s.film();
-            run(&s.sys, &args(None, true, true)).unwrap();
+            if fails {
+                s.write("/flaky", "");
+                s.film_files();
+            } else {
+                s.film();
+            }
+            assert_eq!(run(&s.sys, &args(None, true, true)).is_err(), fails);
             for moment in s.moments() {
                 s.power_cut_at(&moment);
+                let _ = std::fs::remove_file(s.path("/flaky"));
                 let at = moment.display();
                 run(&s.sys, &args(None, true, true)).unwrap_or_else(|e| panic!("{at}: {e:#}"));
                 assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), arrives_at, "{at}");

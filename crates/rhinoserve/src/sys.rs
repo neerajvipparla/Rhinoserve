@@ -165,6 +165,8 @@ pub fn make_dir(path: &Path, mode: u32) -> Result<()> {
 
 /// Rename over `to`, and make the rename itself survive a power cut where the file system can.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(test)]
+    crate::testing::moment(from);
     std::fs::rename(from, to).with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
     if let Some(dir) = to.parent() {
         sync_dir(dir);
@@ -210,6 +212,8 @@ pub fn copy_file(from: &Path, to: &Path, mode: u32) -> Result<()> {
 }
 
 pub fn remove_if_there(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    crate::testing::moment(path);
     let result = match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
