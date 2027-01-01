@@ -15,7 +15,7 @@ pub mod stats;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::header::{
-    CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, UPGRADE,
+    CONNECTION, CONTENT_TYPE, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, SET_COOKIE, UPGRADE,
 };
 use axum::http::uri::{Authority, Parts as UriParts, PathAndQuery, Scheme};
 use axum::http::{StatusCode, Uri, Version};
@@ -614,6 +614,9 @@ impl Proxy {
         let mut headers = parts.headers;
         let original_host = headers.get(HOST).cloned();
         strip_hop_by_hop(&mut headers, upgrade);
+        if project != DASHBOARD {
+            strip_session_cookie(&mut headers);
+        }
         for name in [&X_FORWARDED_FOR, &X_FORWARDED_HOST, &X_FORWARDED_PROTO, &FORWARDED] {
             headers.remove(name);
         }
@@ -652,6 +655,9 @@ impl Proxy {
             }
             Ok(Ok(r)) => r,
         };
+        if project != DASHBOARD {
+            strip_session_set_cookie(response.headers_mut());
+        }
         // Latency is time until the response starts (headers), the usual definition: it does
         // not grow with the size of a download or the speed of the client.
         stats.record(response.status().as_u16(), micros(started));
@@ -788,6 +794,56 @@ fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
     if let Some(upgrade) = upgrade {
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(UPGRADE, upgrade);
+    }
+}
+
+/// Is this `name=value` pair (from a `Cookie` or `Set-Cookie` header) the dashboard's session?
+fn is_session_pair(pair: &[u8]) -> bool {
+    pair.split(|&b| b == b'=').next().is_some_and(|name| name.trim_ascii() == SESSION_COOKIE.as_bytes())
+}
+
+/// Take the dashboard's session out of a request on its way to an app. Browsers send it to every
+/// port of the dashboard's host, and whoever has it *is* the admin. All other cookies are passed on
+/// exactly as they came.
+fn strip_session_cookie(headers: &mut HeaderMap) {
+    let pairs = |v: &HeaderValue| v.as_bytes().split(|&b| b == b';').any(is_session_pair);
+    // Nearly always there is nothing to do, and then nothing is copied.
+    if !headers.get_all(COOKIE).iter().any(pairs) {
+        return;
+    }
+    let kept: Vec<HeaderValue> = headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| {
+            if !pairs(v) {
+                return Some(v.clone());
+            }
+            let rest: Vec<&[u8]> = v.as_bytes().split(|&b| b == b';').filter(|pair| !is_session_pair(pair)).collect();
+            let rest = rest.join(&b';');
+            let rest = rest.trim_ascii_start(); // the space after the first `;`, if that pair went
+            (!rest.is_empty()).then(|| HeaderValue::from_bytes(rest).ok()).flatten()
+        })
+        .collect();
+    headers.remove(COOKIE);
+    for v in kept {
+        headers.append(COOKIE, v);
+    }
+}
+
+/// Keep an app from setting (or clearing) the dashboard's session in a visitor's browser.
+fn strip_session_set_cookie(headers: &mut HeaderMap) {
+    // `=name=value` is a cookie without a name, which browsers send back as `name=value`.
+    let session = |v: &HeaderValue| {
+        let v = v.as_bytes();
+        is_session_pair(v) || v.trim_ascii_start().strip_prefix(b"=").is_some_and(is_session_pair)
+    };
+    if !headers.get_all(SET_COOKIE).iter().any(session) {
+        return;
+    }
+    let kept: Vec<HeaderValue> = headers.get_all(SET_COOKIE).iter().filter(|v| !session(v)).cloned().collect();
+    headers.remove(SET_COOKIE);
+    for v in kept {
+        headers.append(SET_COOKIE, v);
     }
 }
 

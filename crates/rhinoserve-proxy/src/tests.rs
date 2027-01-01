@@ -983,3 +983,73 @@ async fn the_dashboard_is_served_under_the_same_limits_and_sees_who_is_asking() 
     };
     tokio::time::timeout(Duration::from_secs(5), refused).await.expect("the excess is refused at once");
 }
+
+// ---- the dashboard's session cookie ----
+
+#[test]
+fn only_the_session_cookie_is_removed_and_the_rest_is_untouched() {
+    let strip = |cookies: &[&[u8]]| {
+        let mut h = HeaderMap::new();
+        for c in cookies {
+            h.append("cookie", HeaderValue::from_bytes(c).unwrap());
+        }
+        strip_session_cookie(&mut h);
+        h.get_all("cookie").iter().map(|v| v.as_bytes().to_vec()).collect::<Vec<_>>()
+    };
+    let none: Vec<Vec<u8>> = vec![];
+    assert_eq!(strip(&[b"rhinoserve_session=abc"]), none, "nothing left: no header");
+    assert_eq!(strip(&[b" rhinoserve_session=abc ; "]), none);
+    assert_eq!(strip(&[b"a=1; rhinoserve_session=abc; b=2"]), [b"a=1; b=2"]);
+    assert_eq!(strip(&[b"rhinoserve_session=abc; b=2"]), [b"b=2"]);
+    assert_eq!(strip(&[b"a=1; rhinoserve_session=abc"]), [b"a=1"]);
+    assert_eq!(strip(&[b"rhinoserve_session=x;rhinoserve_session=y;a=1"]), [b"a=1"], "every copy of it");
+    assert_eq!(strip(&[b"rhinoserve_session =abc; b=2"]), [b"b=2"], "a lenient app would read this one too");
+    // Anything else stays as it came, odd spacing, quotes, `=` and non-ASCII bytes included.
+    for same in [&b"a=1;b=2;  c=\"x y\"; d=e=f=="[..], b"xrhinoserve_session=1; rhinoserve_session2=2", b"note=rhinoserve_session", b"RHINOSERVE_SESSION=1", b"n\xc3\xa9=\xff\xfe;;", b""] {
+        assert_eq!(strip(&[same]), [same]);
+    }
+    assert_eq!(strip(&[b"a=\xff;  rhinoserve_session=abc;;  b=\"2\""]), [b"a=\xff;;  b=\"2\""]);
+    // Several headers: each is looked at, and the order is kept.
+    assert_eq!(strip(&[b"a=1", b"rhinoserve_session=abc", b"b=2; rhinoserve_session=abc", b"c=3"]), [b"a=1", b"b=2", b"c=3"]);
+}
+
+#[test]
+fn an_app_cannot_set_the_session_cookie() {
+    let mut h = HeaderMap::new();
+    for c in ["a=1; Path=/", "rhinoserve_session=evil; Path=/", " rhinoserve_session = evil", "=rhinoserve_session=evil", "rhinoserve_session=; Max-Age=0", "b=rhinoserve_session", "rhinoserve_session2=ok"] {
+        h.append("set-cookie", c.parse().unwrap());
+    }
+    strip_session_set_cookie(&mut h);
+    let left: Vec<_> = h.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
+    assert_eq!(left, ["a=1; Path=/", "b=rhinoserve_session", "rhinoserve_session2=ok"]);
+}
+
+#[tokio::test]
+async fn apps_never_see_or_set_the_session_cookie_but_the_dashboard_does() {
+    let app = Router::new().route("/", get(|h: HeaderMap| async move {
+        let seen: Vec<_> = h.get_all("cookie").iter().map(|v| v.to_str().unwrap().to_string()).collect();
+        ([("set-cookie", "rhinoserve_session=new")], [("set-cookie2", "x")], format!("{seen:?}"))
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let proxy = Proxy::new("http");
+    let addr = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("app.test", 1), ("dash.test", DASHBOARD)]));
+    proxy.set_upstream(1, Some(Upstream::new(1, port)), None);
+    proxy.set_upstream(DASHBOARD, Some(Upstream::new(0, port)), None);
+    let fixed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixed_addr = fixed.local_addr().unwrap();
+    tokio::spawn(proxy.clone().serve_project(1, fixed, std::future::pending()));
+
+    let cookies = "Cookie: theme=dark; rhinoserve_session=secret\r\nCookie: rhinoserve_session=secret\r\nCookie: cart=7\r\n";
+    for at in [addr, fixed_addr] {
+        let (_, head, body) = fetch(at, "app.test", "GET", "/", cookies, b"").await;
+        assert_eq!(body, r#"["theme=dark", "cart=7"]"#);
+        assert!(!head.contains("rhinoserve_session"), "{head}");
+    }
+    assert_eq!(fetch(addr, "app.test", "GET", "/", "Cookie: rhinoserve_session=secret\r\n", b"").await.2, "[]");
+    let (_, head, body) = fetch(addr, "dash.test", "GET", "/", cookies, b"").await;
+    assert_eq!(body, r#"["theme=dark; rhinoserve_session=secret", "rhinoserve_session=secret", "cart=7"]"#);
+    assert!(head.contains("set-cookie: rhinoserve_session=new"), "{head}");
+}
