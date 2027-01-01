@@ -105,7 +105,9 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         )
         .await
     };
-    tokio::try_join!(dashboard_server, proxy_server)?;
+    let served = tokio::try_join!(dashboard_server, proxy_server);
+    deploy::stop_builds(&state).await;
+    served?;
 
     if state.runner.survives_restart() {
         tracing::info!("shutting down: apps keep running and will be adopted on the next start");

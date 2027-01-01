@@ -45,6 +45,9 @@ pub struct Inner {
     /// The running task of each deploy that can still be cancelled, by deploy id. An entry goes
     /// when the deploy finishes, or at the point it starts going live.
     pub(crate) deploy_tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
+    /// One build at a time on the whole machine: two at once are what runs a small server out of
+    /// memory. First come, first served.
+    pub(crate) build_turn: Arc<tokio::sync::Semaphore>,
     /// Serializes preview creation so two webhooks for one new branch make one preview.
     pub(crate) preview_lock: Mutex<()>,
     /// (window start, events) for audit entries anyone can cause without logging in.
@@ -91,6 +94,7 @@ impl AppState {
             opts,
             project_locks: Mutex::default(),
             deploy_tasks: Mutex::default(),
+            build_turn: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_lock: Mutex::default(),
             unauth_audit: Mutex::new((Instant::now(), 0)),
             login_failures: Mutex::default(),
@@ -189,6 +193,12 @@ pub async fn closes(port: u16) -> bool {
     false
 }
 
+/// Like [`test_state`], with a runner of the test's own.
+#[cfg(test)]
+pub fn test_state_with_runner(runner: Arc<dyn Runner>) -> AppState {
+    build_test_state_on(None, crate::https::Host::Fake(Default::default()), runner)
+}
+
 #[cfg(test)]
 fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
     build_test_state(proxy_bind, crate::https::Host::Fake(Default::default()))
@@ -196,6 +206,11 @@ fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
 
 #[cfg(test)]
 fn build_test_state(proxy_bind: Option<std::net::SocketAddr>, host: crate::https::Host) -> AppState {
+    build_test_state_on(proxy_bind, host, Arc::new(rhinoserve_run::DevRunner::new()))
+}
+
+#[cfg(test)]
+fn build_test_state_on(proxy_bind: Option<std::net::SocketAddr>, host: crate::https::Host, runner: Arc<dyn Runner>) -> AppState {
     // A directory of its own that exists, so the host sampler can measure its disk and tests
     // that write files (project ids repeat from 1) cannot see each other's.
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -204,7 +219,7 @@ fn build_test_state(proxy_bind: Option<std::net::SocketAddr>, host: crate::https
     AppState::new_with_host(
         Db::open_test().unwrap(),
         Paths::new(dir),
-        Arc::new(rhinoserve_run::DevRunner::new()),
+        runner,
         Proxy::new("http"),
         Opts {
             secure_cookies: false,

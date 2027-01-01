@@ -2,8 +2,8 @@
 //!
 //! Apps do not outlive rhinoserve. On startup the deploy layer re-launches whatever was live.
 
-use crate::exec::{append_log, kill_group};
-use crate::{Runner, StartSpec, Started};
+use crate::exec::{append_log, kill_group, run_shell};
+use crate::{BuildStep, Runner, StartSpec, Started, StepEnd};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rhinoserve_core::models::RunKind;
@@ -154,6 +154,22 @@ impl Runner for DevRunner {
         }
     }
 
+    async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd> {
+        use std::os::unix::process::ExitStatusExt;
+        // Our own timer, so running out of time is not just another error. Dropping the command
+        // kills its process group; `run_shell`'s later limit never comes into play.
+        let run = run_shell(&step.script, &step.cwd, &step.env, &step.log, step.timeout * 2);
+        let Ok(status) = tokio::time::timeout(step.timeout, run).await else {
+            return Ok(StepEnd::TimedOut);
+        };
+        let status = status?;
+        Ok(match status.code() {
+            Some(0) => StepEnd::Success,
+            Some(code) => StepEnd::Exited(code),
+            None => StepEnd::Killed(status.signal().unwrap_or_default()),
+        })
+    }
+
     async fn stop_all(&self) {
         let ids: Vec<i64> = self.instances.lock().unwrap().keys().copied().collect();
         for id in ids {
@@ -176,7 +192,30 @@ mod tests {
             env: vec![],
             kind,
             log: dir.join("app.log"),
+            memory_mb: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_build_step_reports_how_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = DevRunner::new();
+        let run = |script: &str, timeout_ms: u64| {
+            runner.run_build_step(BuildStep {
+                deploy: 1,
+                project: 1,
+                cwd: dir.path().to_path_buf(),
+                script: script.to_string(),
+                env: vec![("WHO".into(), "a b".into())],
+                log: dir.path().join("build.log"),
+                timeout: Duration::from_millis(timeout_ms),
+            })
+        };
+        assert_eq!(run("echo \"hi $WHO\"", 5000).await.unwrap(), StepEnd::Success);
+        assert!(std::fs::read_to_string(dir.path().join("build.log")).unwrap().contains("hi a b"));
+        assert_eq!(run("exit 3", 5000).await.unwrap(), StepEnd::Exited(3));
+        assert_eq!(run("kill -9 $$", 5000).await.unwrap(), StepEnd::Killed(9));
+        assert_eq!(run("sleep 30", 100).await.unwrap(), StepEnd::TimedOut);
     }
 
     #[tokio::test]

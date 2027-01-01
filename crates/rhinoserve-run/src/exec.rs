@@ -50,7 +50,8 @@ fn open_log(log: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("opening {}", log.display()))
 }
 
-/// Run `sh -c <script>` in `cwd` as rhinoserve's own user.
+/// Run `sh -c <script>` in `cwd` as rhinoserve's own user (dev mode; under systemd a build step is
+/// a unit, see [`crate::systemd`]).
 pub async fn run_shell(
     script: &str,
     cwd: &Path,
@@ -58,47 +59,8 @@ pub async fn run_shell(
     log: &Path,
     timeout: Duration,
 ) -> Result<ExitStatus> {
-    run_shell_as(script, cwd, env, log, timeout, None).await
-}
-
-/// The only environment a sandboxed build sees (plus the project's own variables), so it
-/// cannot read rhinoserve's own environment.
-pub const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-/// Like [`run_shell`], but as the project's unprivileged user when `sandbox` is given: uid and
-/// gid are dropped (Rust's `Command` also clears root's supplementary groups when it changes
-/// uid), and the environment is rebuilt from scratch.
-pub async fn run_shell_as(
-    script: &str,
-    cwd: &Path,
-    env: &[(String, String)],
-    log: &Path,
-    timeout: Duration,
-    sandbox: Option<&crate::Sandbox>,
-) -> Result<ExitStatus> {
     let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(script).current_dir(cwd);
-    match sandbox {
-        None => {
-            cmd.envs(env.iter().cloned());
-        }
-        Some(sb) => {
-            let tmp = sb.home.join("tmp");
-            std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-            lchown(&tmp, sb.uid, sb.gid)?;
-            cmd.env_clear()
-                .env("PATH", SANDBOX_PATH)
-                .env("HOME", &sb.home)
-                .env("TMPDIR", &tmp)
-                .env("USER", &sb.user)
-                .env("LOGNAME", &sb.user)
-                .env("LANG", "C.UTF-8")
-                .env("TERM", "dumb")
-                .envs(env.iter().cloned())
-                .uid(sb.uid)
-                .gid(sb.gid);
-        }
-    }
+    cmd.arg("-c").arg(script).current_dir(cwd).envs(env.iter().cloned());
     run_logged(cmd, log, timeout).await
 }
 
@@ -114,24 +76,55 @@ pub fn lchown(path: &Path, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Give a whole tree to `uid:gid` without ever following a symlink. A repo can contain a
-/// symlink to `/etc/passwd`; `chown -R` semantics around symlinks are easy to get wrong, so
-/// this walks the tree itself and uses `lchown` on every entry.
-pub fn chown_tree(root: &Path, uid: u32, gid: u32) -> Result<()> {
-    lchown(root, uid, gid)?;
+/// A new, empty directory that only rhinoserve's own user can enter, replacing whatever was there.
+/// A release is filled in and read here before [`hand_over`] gives it to the project.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // The standard library removes a tree without following links, even while it is being changed.
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("clearing {}", dir.display())),
+        _ => {}
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))
+}
+
+/// Give a release to the project's user.
+///
+/// That user may already have processes running: the live release, or something an earlier build
+/// left behind. If one of them could change the tree while root walks it, it could put a link where
+/// a directory was and have root hand it files anywhere on the machine. So `root` must be a
+/// directory nobody else can enter (see [`private_dir`]), links are never followed, and `root`
+/// itself is given away last: until then nothing below it can be reached, whoever owns it.
+/// Root must not walk, read or change anything in the tree afterwards.
+pub fn hand_over(root: &Path, uid: u32, gid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(root).with_context(|| format!("reading {}", root.display()))?;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != me || meta.mode() & 0o077 != 0 {
+        bail!("refusing to hand over {}: other users could change it meanwhile", root.display());
+    }
+    each_entry_root_last(root, &mut |path| lchown(path, uid, gid))
+}
+
+/// Call `f` on everything under `root` and then on `root`, without following links.
+fn each_entry_root_last(root: &Path, f: &mut dyn FnMut(&Path) -> Result<()>) -> Result<()> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
             let entry = entry?;
             let path = entry.path();
-            lchown(&path, uid, gid)?;
+            f(&path)?;
             // `file_type()` does not follow symlinks, so links are never descended into.
             if entry.file_type()?.is_dir() {
                 stack.push(path);
             }
         }
     }
-    Ok(())
+    f(root)
 }
 
 /// Run a prepared command with stdout/stderr appended to `log`. The whole process group is
@@ -251,19 +244,66 @@ mod tests {
     }
 
     #[test]
-    fn chown_tree_handles_links_without_following_them() {
-        use std::os::unix::fs::MetadataExt;
+    fn a_release_is_handed_over_from_the_inside_out_and_links_are_not_followed() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
-        std::fs::write(dir.path().join("a/b/f"), "x").unwrap();
-        // A link back up the tree: a walker that followed it would never finish.
-        std::os::unix::fs::symlink("..", dir.path().join("a/b/loop")).unwrap();
-        // A dangling link: `chown` (which dereferences) fails on it with ENOENT, `lchown` does not.
-        std::os::unix::fs::symlink("/nonexistent/target", dir.path().join("dangling")).unwrap();
+        let (release, outside) = (dir.path().join("release"), dir.path().join("outside"));
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "x").unwrap();
+        private_dir(&release).unwrap();
+        std::fs::create_dir_all(release.join("a/b")).unwrap();
+        std::fs::write(release.join("a/b/f"), "x").unwrap();
+        // A link out of the tree, one back up it (following it would never finish), a dangling one.
+        std::os::unix::fs::symlink(&outside, release.join("a/out")).unwrap();
+        std::os::unix::fs::symlink("..", release.join("a/b/loop")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", release.join("dangling")).unwrap();
 
-        let me = std::fs::metadata(dir.path()).unwrap();
-        chown_tree(dir.path(), me.uid(), me.gid()).unwrap();
-        assert!(chown_tree(&dir.path().join("missing"), me.uid(), me.gid()).is_err());
+        let mut seen = Vec::new();
+        each_entry_root_last(&release, &mut |p| {
+            seen.push(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        // The top comes last: once it changes owner, the project's processes can reach the rest.
+        assert_eq!(seen.last(), Some(&release));
+        assert_eq!(seen.iter().filter(|p| **p == release).count(), 1);
+        let mut rest: Vec<_> = seen[..seen.len() - 1].iter().map(|p| p.strip_prefix(&release).unwrap().to_str().unwrap()).collect();
+        rest.sort_unstable();
+        assert_eq!(rest, ["a", "a/b", "a/b/f", "a/b/loop", "a/out", "dangling"], "nothing outside, and links themselves only");
+    }
+
+    #[test]
+    fn a_directory_others_can_enter_is_not_handed_over() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        private_dir(&release).unwrap();
+        std::fs::write(release.join("f"), "x").unwrap();
+        let me = std::fs::metadata(&release).unwrap();
+        hand_over(&release, me.uid(), me.gid()).unwrap();
+
+        std::fs::set_permissions(&release, std::fs::Permissions::from_mode(0o711)).unwrap();
+        let err = hand_over(&release, me.uid(), me.gid()).unwrap_err().to_string();
+        assert!(err.contains("refusing"), "{err}");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&release, &link).unwrap();
+        assert!(hand_over(&link, me.uid(), me.gid()).is_err(), "nor is a link to one");
+        assert!(hand_over(&dir.path().join("missing"), me.uid(), me.gid()).is_err());
+    }
+
+    #[test]
+    fn a_private_dir_starts_empty_and_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (release, outside) = (dir.path().join("releases/7"), dir.path().join("outside"));
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "x").unwrap();
+        std::fs::write(release.join("left-over"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, release.join("link")).unwrap();
+        private_dir(&release).unwrap();
+        assert_eq!(std::fs::read_dir(&release).unwrap().count(), 0);
+        assert_eq!(std::fs::metadata(&release).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(outside.join("keep").exists(), "clearing it does not follow links");
     }
 
     #[tokio::test]

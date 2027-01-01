@@ -9,7 +9,7 @@ use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
 const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at,\
     webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
     preview_inherit_env,doppler_token,doppler_preview_token,\
-    install_command,build_commands,start_command,health_path,public_port";
+    install_command,build_commands,start_command,health_path,public_port,memory_limit_mb";
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
@@ -37,6 +37,7 @@ fn project_row(r: &Row) -> crate::sql::Result<Project> {
         start_command: r.get(19)?,
         health_path: r.get(20)?,
         public_port: r.get(21)?,
+        memory_limit_mb: r.get(22)?,
     })
 }
 
@@ -188,8 +189,8 @@ impl Db {
                 bail!("a project named `{name}` already exists");
             }
             Ok(c.insert_id(
-                "INSERT INTO projects (name, repo_url, branch, created_at) VALUES (?1,?2,?3,?4)",
-                params![name, repo_url, branch, now()],
+                "INSERT INTO projects (name, repo_url, branch, created_at, memory_limit_mb) VALUES (?1,?2,?3,?4,?5)",
+                params![name, repo_url, branch, now(), crate::config::DEFAULT_MEMORY_MB],
             )?)
         })
     }
@@ -317,6 +318,15 @@ impl Db {
                 "UPDATE projects SET install_command = ?2, build_commands = ?3, start_command = ?4, health_path = ?5 WHERE id = ?1",
                 params![id, blank(&o.install), blank(&o.build), blank(&o.start), blank(&o.health)],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Set (or remove, with `None`) the most memory a project's app may use. It applies the next time
+    /// the app starts.
+    pub fn set_memory_limit(&self, id: i64, mb: Option<u32>) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE projects SET memory_limit_mb = ?2 WHERE id = ?1", params![id, mb])?;
             Ok(())
         })
     }
@@ -1155,15 +1165,14 @@ impl Db {
         })
     }
 
-    /// Deploys that were in flight when rhinoserve last stopped can never finish.
-    pub fn fail_interrupted(&self) -> Result<usize> {
+    /// Deploys that have not finished, oldest first: after a restart, the ones it caught waiting or
+    /// at work.
+    pub fn unfinished_deploys(&self) -> Result<Vec<Deploy>> {
         self.with(|c| {
-            Ok(c.execute(
-                "UPDATE deploys SET status = ?1, error = 'interrupted by rhinoserve restart',
-                     finished_at = ?2
-                 WHERE status IN ('queued','cloning','building','starting')",
-                params![status::FAILED, now()],
-            )?)
+            let mut stmt = c.prepare(&format!(
+                "SELECT {DEPLOY_COLS} FROM deploys WHERE status IN ('queued','cloning','building','starting') ORDER BY id"
+            ))?;
+            Ok(stmt.query_map((), deploy_row)?.collect::<crate::sql::Result<_>>()?)
         })
     }
 }
@@ -1542,14 +1551,32 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_deploys_fail() {
+    fn unfinished_deploys_are_listed_oldest_first() {
         let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/tmp/r", "main").unwrap();
-        let d = db.create_deploy(p, "main", "manual").unwrap();
-        db.set_deploy_status(d, status::BUILDING).unwrap();
-        assert_eq!(db.fail_interrupted().unwrap(), 1);
-        assert_eq!(db.get_deploy(d).unwrap().unwrap().status, status::FAILED);
+        let ids: Vec<i64> = (0..6).map(|_| db.create_deploy(p, "main", "manual").unwrap()).collect();
+        db.set_deploy_status(ids[0], status::BUILDING).unwrap();
+        db.fail_deploy(ids[1], "x").unwrap();
+        db.cancel_deploy(ids[2]).unwrap();
+        db.promote_deploy(p, ids[3]).unwrap();
+        db.set_deploy_status(ids[5], status::STARTING).unwrap();
+        let left: Vec<_> = db.unfinished_deploys().unwrap().into_iter().map(|d| (d.id, d.status)).collect();
+        assert_eq!(left, vec![(ids[0], status::BUILDING.into()), (ids[4], status::QUEUED.into()), (ids[5], status::STARTING.into())]);
     }
+
+    #[test]
+    fn new_projects_get_a_memory_limit_and_previews_none_of_their_own() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        let preview = db.create_preview(p, "api-x", "/r", "x").unwrap();
+        let limit = |id| db.get_project(id).unwrap().unwrap().memory_limit_mb;
+        assert_eq!((limit(p), limit(preview)), (Some(512), None));
+        db.set_memory_limit(p, Some(1024)).unwrap();
+        assert_eq!(limit(p), Some(1024));
+        db.set_memory_limit(p, None).unwrap();
+        assert_eq!(limit(p), None);
+    }
+
     fn route_sample(route: &str, ts: i64, req: i64, served: i64, e404: i64, limited: i64, e5xx: i64) -> RouteSample {
         RouteSample {
             route: route.into(), ts, span_s: 60.0, req, s2xx: served, s3xx: 0,
