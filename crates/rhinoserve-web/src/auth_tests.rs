@@ -685,3 +685,12 @@ async fn repository_addresses_with_a_password_are_refused_and_old_ones_hidden() 
         assert!(page.contains("old") && !page.contains("s3cret"), "{path}");
     }
 }
+
+/// The core encrypts settings by name, and the names are chosen here: renaming one on this side
+/// alone would quietly store it in plain text.
+#[test]
+fn the_alert_address_and_key_are_settings_the_core_encrypts() {
+    for name in [crate::alerts::K_URL, crate::alerts::K_SECRET] {
+        assert!(rhinoserve_core::secrets::SECRET_SETTINGS.contains(&name), "{name}");
+    }
+}
