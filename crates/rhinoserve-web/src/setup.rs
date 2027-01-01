@@ -682,7 +682,7 @@ fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>,
                 @if !key_saved { div style="margin-top:16px" { (alert("", "You have not saved your recovery key yet. You need it if you ever lose this server.")) } }
                 div.card-actions { (finish_button("btn")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Open the project" } @if !key_saved { a.btn.ghost href="/setup?step=key" { "Save the recovery key" } } }
                 p.help style="margin-top:16px" { "It runs with the variables it had when it was deployed. If you changed one since, such as " code { (DATABASE_URL) } ", deploy it again." }
-                (button("btn outline sm", &format!("Deploy {} again", p.name)))
+                div style="margin-top:12px" { (button("btn outline sm", &format!("Deploy {} again", p.name))) }
             }))
         } @else if !status::is_active(&d.status) {
             (views::not_running(d))
