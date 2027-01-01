@@ -167,6 +167,10 @@ impl Server {
             .await
             .unwrap_or_else(|_| Err(format!("no answer within {} seconds", limit.as_secs())));
             match answer {
+                // A proxy that gave up on the answer says nothing about whether the server did it.
+                Ok((status, _)) if !asking && matches!(status.as_u16(), 502 | 504) => {
+                    return Err(Fail::unknown(format!("{} answered {status}. It may or may not have happened: check with `rhinoserve status` before you repeat it", self.address.url)));
+                }
                 Ok(answer) => {
                     self.open = Some(send);
                     return Ok(answer);
@@ -187,12 +191,7 @@ impl Server {
         let body = json.map(|v| v.to_string()).unwrap_or_default();
         let headers: &[(&str, String)] = if body.is_empty() { &[] } else { &[("content-type", "application/json".to_string())] };
         let length = body.len() as u64;
-        let changes = method != Method::GET;
         let (status, answer) = self.send(method, path, headers, length, || full(body), limit).await?;
-        // A proxy that gave up on the answer says nothing about whether the server did it.
-        if changes && matches!(status.as_u16(), 502 | 504) {
-            return Err(Fail::unknown(format!("{} answered {status}. It may or may not have happened: check with `rhinoserve status` before you repeat it", self.address.url)));
-        }
         read(&self.address.url, status, &answer)
     }
 
@@ -219,6 +218,7 @@ pub fn read(url: &str, status: StatusCode, body: &[u8]) -> Result<Value, Fail> {
         // A proxy in front, or a server that is starting or busy: worth another try.
         429 | 502..=504 => Fail { exit: super::UNREACHABLE, code: code.unwrap_or("unavailable").to_string(), message },
         _ if told.is_none() => Fail::unreachable(message),
+        _ if code == Some("stopped") => Fail { exit: super::DEPLOY_FAILED, code: "stopped".into(), message },
         _ => Fail { exit: super::FAILED, code: code.unwrap_or("error").to_string(), message },
     })
 }

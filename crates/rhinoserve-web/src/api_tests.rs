@@ -176,6 +176,58 @@ async fn a_project_can_be_stopped_started_restarted_and_rolled_back() {
     assert_eq!(call(&state, &all, "POST", &at("restart"), "").await.1["code"], json!("busy"));
 }
 
+#[tokio::test]
+async fn a_rollback_never_goes_to_the_release_that_was_rolled_back_from() {
+    let state = with_admin();
+    let files = repo(&[("index.html", "hi")]);
+    let p = project(&state, "site", &files);
+    let all = bearer(&state, Some(p));
+    // A clock of our own: in a test everything is live within the same second.
+    let mut clock = 0;
+    let mut live = |d: i64| {
+        clock += 1;
+        state.db.with(|c| Ok(c.execute("UPDATE deploys SET finished_at = ?2 WHERE id = ?1", [d, clock])?)).unwrap();
+    };
+    let deployed = async || {
+        let d = deploy::trigger(&state, p, "manual").await.unwrap();
+        assert_eq!(finished(&state, d).await.status, status::LIVE);
+        drop(state.project_lock(p).lock().await);
+        d
+    };
+    let back = async || call(&state, &all, "POST", &format!("/api/v1/projects/{p}/rollback"), "").await.1["deploy_id"].as_i64().unwrap();
+
+    let (first, second, bad) = (deployed().await, deployed().await, deployed().await);
+    live(first);
+    live(second);
+    live(bad);
+    assert_eq!(back().await, second);
+    live(second);
+    live(deployed().await); // the fix, and it is bad as well
+    assert_eq!(back().await, second, "not the bad one from before");
+}
+
+#[tokio::test]
+async fn a_restart_that_leaves_the_app_stopped_says_so() {
+    let state = with_admin();
+    let files = repo(&[("index.html", "hi")]);
+    let p = project(&state, "site", &files);
+    let all = bearer(&state, Some(p));
+    let d = deploy::trigger(&state, p, "manual").await.unwrap();
+    assert_eq!(finished(&state, d).await.status, status::LIVE);
+    drop(state.project_lock(p).lock().await);
+    let mut plan: Value = serde_json::from_str(&state.db.get_deploy(d).unwrap().unwrap().plan.unwrap()).unwrap();
+    plan["run"] = json!({ "kind": "command", "cmd": "exit 3" });
+    state.db.set_deploy_plan(d, &plan.to_string()).unwrap();
+
+    let (status, answer) = call(&state, &all, "POST", &format!("/api/v1/projects/{p}/restart"), "").await;
+    assert_eq!((status, &answer["code"]), (StatusCode::CONFLICT, &json!("stopped")), "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("rhinoserve start site"), "{answer}");
+    assert_eq!(state.db.get_deploy(d).unwrap().unwrap().status, status::STOPPED);
+    // It was stopped already, so this changes nothing.
+    let (_, answer) = call(&state, &all, "POST", &format!("/api/v1/projects/{p}/start"), "").await;
+    assert_eq!(answer["code"], json!("not_possible"), "{answer}");
+}
+
 #[test]
 fn every_route_of_the_api_is_in_the_document() {
     let listed = include_str!("../../../docs/API.md");

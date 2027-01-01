@@ -102,3 +102,25 @@ async fn a_redirect_is_not_followed_and_a_lost_change_is_not_repeated() {
     }
     served.await.unwrap();
 }
+
+#[tokio::test]
+async fn an_error_while_waiting_for_a_deploy_is_not_a_failed_deploy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        for (status, body) in [("200 OK", r#"{"deploy_id":4}"#), ("500 Internal Server Error", r#"{"error":"something went wrong","code":"server_error"}"#)] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let answer = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let mut server = Server::new(Address::parse(&url).unwrap(), "rhs_x", false).unwrap();
+    let project = Project { id: 1, name: "web".into(), view: json!({}) };
+    let e = deploy(&mut server, &project, None, false, true, None, true).await.unwrap_err();
+    assert_eq!(e.exit, UNKNOWN, "{}", e.message);
+    assert!(e.message.contains("something went wrong") && e.message.contains("Deploy 4 may still be going"), "{}", e.message);
+    served.await.unwrap();
+}

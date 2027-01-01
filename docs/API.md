@@ -22,7 +22,7 @@ Every error under `/api/` is `{"error": "what happened and what to do", "code": 
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `timeout` |
-| 409 | `busy` (a deploy, rollback or stop is at work: try later), `not_possible` |
+| 409 | `busy` (a deploy, rollback or stop is at work: try later), `not_possible` (it was not done; the message says why), `stopped` (a restart failed, and the app is down) |
 | 413 | `too_large` |
 | 429 | `rate_limited` |
 | 500 | `server_error` |
@@ -59,10 +59,10 @@ time. If the log was rotated or cut meanwhile, `data` starts with a line that sa
 |---|---|
 | `GET /api/v1/projects/{id}/env` | `{"variables": [{"name"}]}`; with `?values=true` also `value`, and the audit log records it. |
 | `POST /api/v1/projects/{id}/env` | Body `{"set": {"NAME": "value"}, "unset": ["NAME"]}`. A value cannot hold a line break. `{"added", "changed", "removed"}`. The app sees it from its next start. |
-| `POST /api/v1/projects/{id}/rollback` | Body empty or `{"deploy_id": n}`; without it, the release that was live before. Answers when it is healthy: `{"deploy_id", "status": "live"}`. |
+| `POST /api/v1/projects/{id}/rollback` | Body empty or `{"deploy_id": n}`; without it, the release that was live before this one. Answers when it is healthy: `{"deploy_id", "status": "live"}`. |
 | `POST /api/v1/projects/{id}/stop` | `{"deploy_id", "status": "stopped", "already"}`. |
 | `POST /api/v1/projects/{id}/start` | `{"deploy_id", "status": "live", "already"}`. |
-| `POST /api/v1/projects/{id}/restart` | As `start`. The app is unavailable until it is healthy again. If it does not get healthy, it is recorded as stopped. |
+| `POST /api/v1/projects/{id}/restart` | As `start`. The app is unavailable until it is healthy again. If it does not get healthy, it stays stopped: `409` with the code `stopped`. |
 
 ### Measurements and the server
 
@@ -124,7 +124,7 @@ plain text on standard error and exit code 2.
 | 2 | Wrong arguments, or a token given as one. |
 | 3 | No token, or it was refused. |
 | 4 | The server cannot be reached. |
-| 5 | The deploy failed. |
+| 5 | The deploy failed, or a restart left the app stopped. |
 | 6 | The deploy was cancelled, or replaced by a newer one. |
 | 7 | The outcome is unknown: the connection was lost, or `--timeout` passed. Check `status` before repeating. |
 | 130 | Ctrl-C while waiting for a deploy. The deploy goes on. |

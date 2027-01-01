@@ -300,7 +300,7 @@ fn tokens_card(tokens: &[ApiToken], projects: &[Project]) -> Markup {
                 } }
             }
         }))
-        (card(Some("New API token"), None, markup! {
+        (card(Some("New API token"), Some("Whoever has it can deploy, stop and roll back, and read and change variables, secrets included. Give it only the project it needs."), markup! {
             form method="post" action="/account/tokens" {
                 div.field { label for="tn" { "Name" } input.input #tn type="text" name="name" maxlength=(MAX_NAME) placeholder="ci" autocomplete="off" required; }
                 div.field { label for="ts" { "What it can use" } select.input #ts name="project" {

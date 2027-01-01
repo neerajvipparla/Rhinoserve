@@ -13,6 +13,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rhinoserve_core::config;
 use rhinoserve_core::models::{Project, status};
+use rhinoserve_core::sql::SqlError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -237,8 +238,12 @@ fn ready(state: &AppState, id: i64) -> Res<Result<Project, Response>> {
     Ok(Ok(project))
 }
 
-fn not_possible(why: anyhow::Error) -> Response {
-    refuse(StatusCode::CONFLICT, "not_possible", format!("{why:#}"))
+/// Why it was not done. Trouble with the database is the server's own, and answered as such.
+fn not_possible(why: anyhow::Error) -> Res {
+    if why.chain().any(|cause| matches!(cause.downcast_ref(), Some(e) if !matches!(e, SqlError::Unreadable(_)))) {
+        return Err(why.into());
+    }
+    Ok(refuse(StatusCode::CONFLICT, "not_possible", format!("{why:#}")))
 }
 
 #[derive(Deserialize, Default)]
@@ -261,7 +266,9 @@ pub async fn rollback(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip)
     let before = |d: i64| project.current_deploy_id.is_none_or(|current| d < current);
     let previous = || {
         let releases = state.db.runnable_deploys(id)?;
-        anyhow::Ok(releases.iter().find(|d| d.status == status::SUPERSEDED && before(d.id) && state.paths.release_dir(id, d.id).is_dir()).map(|d| d.id))
+        let kept = releases.iter().filter(|d| d.status == status::SUPERSEDED && before(d.id) && state.paths.release_dir(id, d.id).is_dir());
+        // The one that was live last, and not the newest: that one may have been rolled back from.
+        anyhow::Ok(kept.max_by_key(|d| (d.finished_at, d.id)).map(|d| d.id))
     };
     let target = match wanted.deploy_id {
         Some(target) => target,
@@ -271,7 +278,7 @@ pub async fn rollback(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip)
         },
     };
     if let Err(e) = deploy::rollback(&state, id, target).await {
-        return Ok(not_possible(e));
+        return not_possible(e);
     }
     state.audit(&auth.actor(), &ip, "deploy.rollback", &project.name, &format!("back to deploy {target}"));
     Ok(Json(json!({ "deploy_id": target, "status": status::LIVE })).into_response())
@@ -295,7 +302,7 @@ pub async fn stop(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip): Cl
         // One that stopped because it failed would be tried again after a restart.
         state.db.mark_stopped(current.id, None)?;
     } else if let Err(e) = deploy::stop_project(&state, id).await {
-        return Ok(not_possible(e));
+        return not_possible(e);
     }
     if !already {
         let kind = if project.parent_id.is_some() { "preview.stop" } else { "project.stop" };
@@ -309,9 +316,20 @@ async fn run_again(state: AppState, auth: ApiAuth, ip: String, id: i64, restart:
         Ok(project) => project,
         Err(refusal) => return Ok(refusal),
     };
+    let is = |wanted: &str| match project.current_deploy_id {
+        Some(current) => anyhow::Ok(state.db.get_deploy(current)?.is_some_and(|d| d.status == wanted)),
+        None => Ok(false),
+    };
+    let was_live = is(status::LIVE)?;
     let started = match deploy::start(&state, id, restart).await {
         Ok(started) => started,
-        Err(e) => return Ok(not_possible(e)),
+        // Not a refusal: the app ran before this, and does not now.
+        Err(e) if was_live && is(status::STOPPED)? => {
+            state.audit(&auth.actor(), &ip, "project.restart", &project.name, "it did not start again, so it is stopped");
+            let next = format!("See `rhinoserve logs {0}`. Then put right what is wrong and run `rhinoserve start {0}`, or go back with `rhinoserve rollback {0}`", project.name);
+            return Ok(refuse(StatusCode::CONFLICT, "stopped", format!("{} is stopped now, because it did not start again: {e:#}. {next}", project.name)));
+        }
+        Err(e) => return not_possible(e),
     };
     if started {
         let kind = if restart { "project.restart" } else { "project.start" };

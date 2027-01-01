@@ -555,10 +555,12 @@ async fn deploy(server: &mut Server, project: &Project, folder: Option<PathBuf>,
     note(format!("deploy {id} of {name}"));
     let watch = async {
         follow_build(server, project, id, true, timeout, if json { To::Stderr } else { To::Stdout }).await?;
-        patiently(server, &format!("/api/v1/deploys/{id}")).await.map_err(|e| if e.exit == UNREACHABLE { Fail::unknown(format!("{}. Check with `rhinoserve status {name}`", e.message)) } else { e })
+        patiently(server, &format!("/api/v1/deploys/{id}")).await
     };
+    // Whatever goes wrong while watching, the deploy itself may go on.
+    let unsure = |e: Fail| if [FAILED, UNREACHABLE].contains(&e.exit) { Fail::unknown(format!("{}. Deploy {id} may still be going: check with `rhinoserve status {name}`", e.message)) } else { e };
     let deploy = tokio::select! {
-        deploy = watch => deploy?,
+        deploy = watch => deploy.map_err(unsure)?,
         Ok(()) = tokio::signal::ctrl_c() => {
             return Err(Fail::new(INTERRUPTED, "interrupted", format!("stopped watching. Deploy {id} goes on on the server: rhinoserve status {name}")));
         }
@@ -793,6 +795,9 @@ async fn env(server: &mut Server, command: EnvCommand, json: bool) -> Result<(),
                     None => format!("{}\n", line(v["name"].as_str().unwrap_or(""))),
                 });
                 print(&rows.collect::<String>());
+                if answer["variables"].as_array().into_iter().flatten().filter_map(|v| v["value"].as_str()).any(|v| line(v) != v) {
+                    note("a value has characters that are not shown as they are, such as a tab. Use --json for the exact values");
+                }
             }
             return Ok(());
         }
