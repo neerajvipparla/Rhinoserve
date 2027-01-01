@@ -140,7 +140,7 @@ async fn start(state: &AppState, project: &Project, deploy_id: i64, name: &str, 
         state.runner.start_process(spec).await
     };
     if let Err(e) = started.await {
-        finish(state, &run, Some(format!("could not be started: {e:#}")), true);
+        finish(state, &run, Some(format!("could not be started: {e:#}")), true)?;
     }
     state.jobs.started.notify_one();
     Ok(true)
@@ -188,8 +188,13 @@ async fn look(state: &AppState) -> bool {
             Some(ProcessState::NotStarted) => Some("could not be started. The server's own log (`journalctl`) says why".into()),
             None => Some("went away without a result, most likely because the server was restarted".into()),
         };
-        finish(state, &run, problem, true);
-        // Recorded first: if this is cut short, the rest is cleared away at the next start.
+        // Recorded first: if this is cut short, the rest is cleared away at the next start. And if it could
+        // not be recorded, the unit stays as it is, because it is the only one that knows the result.
+        if let Err(e) = finish(state, &run, problem, true) {
+            tracing::error!("recording the end of {name}, which is tried again: {e:#}");
+            running = true;
+            continue;
+        }
         if let Err(e) = state.runner.stop_processes(&[name]).await {
             tracing::error!("clearing away a finished job: {e:#}");
         }
@@ -197,12 +202,12 @@ async fn look(state: &AppState) -> bool {
     running
 }
 
-/// Record how a run ended, and tell people if that is news.
-fn finish(state: &AppState, run: &JobRun, problem: Option<String>, tell: bool) {
+/// Record how a run ended, and tell people if that is news. An error means that it was not recorded.
+fn finish(state: &AppState, run: &JobRun, problem: Option<String>, tell: bool) -> Result<()> {
+    state.db.finish_job_run(run.id, problem.as_deref())?;
     let log = log_path(state, run);
     append_log(&log, &problem.as_ref().map_or_else(|| "finished".into(), |p| format!("failed: the job {p}")));
-    let record = || {
-        state.db.finish_job_run(run.id, problem.as_deref())?;
+    let report = || {
         for old in state.db.prune_job_runs(run.project_id, &run.job, KEEP_RUNS)? {
             let log = log_path(state, &JobRun { id: old, ..run.clone() });
             let _ = std::fs::remove_file(log.with_extension("log.1"));
@@ -231,9 +236,10 @@ fn finish(state: &AppState, run: &JobRun, problem: Option<String>, tell: bool) {
         }
         Ok::<_, anyhow::Error>(())
     };
-    if let Err(e) = record() {
-        tracing::error!("recording the end of job {} of project {}: {e:#}", run.job, run.project_id);
+    if let Err(e) = report() {
+        tracing::error!("after the end of job {} of project {}: {e:#}", run.job, run.project_id);
     }
+    Ok(())
 }
 
 /// A job that is gone, or whose project was stopped, will never succeed and end its alert that way.
@@ -266,7 +272,7 @@ pub async fn stop(state: &AppState, project: i64) -> Result<()> {
     let names: Vec<String> = state.runner.processes(&prefix(project)).await?.into_iter().map(|p| p.name).collect();
     state.runner.stop_processes(&names).await?;
     for run in state.db.running_job_runs()?.iter().filter(|r| r.project_id == project) {
-        finish(state, run, Some("was stopped together with the project".into()), false);
+        finish(state, run, Some("was stopped together with the project".into()), false)?;
     }
     Ok(())
 }
@@ -274,7 +280,7 @@ pub async fn stop(state: &AppState, project: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deploy::{self, tests::until};
+    use crate::deploy::{self, tests::{accept, refuse, until}};
     use crate::state::test_state;
     use rhinoserve_proxy::Upstream;
 
@@ -410,6 +416,41 @@ mod tests {
         }
         let logs = std::fs::read_dir(state.paths.logs_dir(p)).unwrap().count() as i64;
         assert_eq!((runs(&state, p).len() as i64, logs), (KEEP_RUNS, KEEP_RUNS));
+    }
+
+    #[tokio::test]
+    async fn many_runs_by_hand_do_not_make_a_scheduled_one_run_again() {
+        let state = test_state();
+        let (project, p) = live(&state, "true", TEN);
+        start_due_in(&state, &project, TEN + 600).await.unwrap();
+        for _ in 0..=KEEP_RUNS {
+            all_over(&state).await;
+            run_now(&state, p, "tidy").await.unwrap();
+        }
+        all_over(&state).await;
+        let count = runs(&state, p).len();
+        start_due_in(&state, &project, TEN + 660).await.unwrap();
+        assert_eq!(runs(&state, p).len(), count, "10:10 was done");
+        assert_eq!(runs(&state, p).iter().filter(|r| r.due.is_some()).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_result_waits_for_the_database_instead_of_being_lost() {
+        let state = test_state();
+        let (_, p) = live(&state, "true", TEN);
+        run_now(&state, p, "tidy").await.unwrap();
+        let name = process_name(&runs(&state, p)[0]);
+        let ended = async || state.runner.processes(&name).await.unwrap().iter().any(|p| matches!(p.state, ProcessState::Ended(_)));
+        while !ended().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        refuse(&state, "", "job_runs", "");
+        assert!(look(&state).await, "it is looked at again soon");
+        assert!(ended().await && runs(&state, p)[0].ok.is_none(), "its result is still there");
+        accept(&state, "job_runs");
+        assert!(!look(&state).await);
+        assert_eq!(runs(&state, p)[0].ok, Some(true));
+        assert!(state.db.firing_alerts().unwrap().is_empty() && state.runner.processes(&name).await.unwrap().is_empty());
     }
 
     #[tokio::test]

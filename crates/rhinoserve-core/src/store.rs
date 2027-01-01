@@ -833,12 +833,14 @@ impl Db {
         self.with(|c| Ok(c.query_all(&format!("SELECT {JOB_RUN_COLS} FROM job_runs WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2"), params![project_id, limit], job_run_row)?))
     }
 
-    /// Forget all but the newest `keep` runs of a job. Returns the others, whose logs can go.
+    /// Forget all but the newest `keep` runs of a job. Returns the others, whose logs can go. The last one
+    /// that the schedule asked for stays too: without it, the same time would count as missed and run again.
     pub fn prune_job_runs(&self, project_id: i64, job: &str, keep: i64) -> Result<Vec<i64>> {
         self.with(|c| {
             Ok(c.query_all(
                 "DELETE FROM job_runs WHERE project_id = ?1 AND job = ?2 AND finished_at IS NOT NULL
-                     AND id NOT IN (SELECT id FROM job_runs WHERE project_id = ?1 AND job = ?2 ORDER BY id DESC LIMIT ?3) RETURNING id",
+                     AND id NOT IN (SELECT id FROM job_runs WHERE project_id = ?1 AND job = ?2 ORDER BY id DESC LIMIT ?3)
+                     AND id NOT IN (SELECT id FROM job_runs WHERE project_id = ?1 AND job = ?2 AND due IS NOT NULL ORDER BY id DESC LIMIT 1) RETURNING id",
                 params![project_id, job, keep],
                 |r| r.get::<i64>(0),
             )?)
@@ -2256,9 +2258,9 @@ mod tests {
             db.finish_job_run(id, None).unwrap();
         }
         let gone = db.prune_job_runs(p, "nightly", 3).unwrap();
-        assert_eq!(gone.len(), 2);
-        assert!(gone.contains(&first));
-        assert_eq!(db.job_runs(p, 50).unwrap().iter().filter(|r| r.job == "nightly").count(), 3);
+        assert!(gone.len() == 1 && !gone.contains(&first), "the last one that was due stays, or it would run again");
+        assert_eq!(db.job_runs(p, 50).unwrap().iter().filter(|r| r.job == "nightly").count(), 4);
+        assert!(db.job_was_handled(p, "nightly", 160, 200).unwrap());
         db.delete_project(other).unwrap();
         assert_eq!(db.running_job_runs().unwrap().len(), 1);
     }
