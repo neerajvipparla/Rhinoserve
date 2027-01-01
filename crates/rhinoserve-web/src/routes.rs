@@ -1382,10 +1382,11 @@ async fn save_alert_settings(
     let mut webhook_note = "webhook unchanged";
     if let Some(url) = url {
         webhook_note = if before.url.is_some() { "webhook replaced" } else { "webhook set" };
-        state.db.set_setting(alerts::K_URL, &url)?;
+        // The key first: if it is damaged, this refuses, and no address is saved without one.
         if before.secret.is_empty() {
             state.db.set_setting(alerts::K_SECRET, &auth::new_token())?;
         }
+        state.db.set_setting(alerts::K_URL, &url)?;
     }
     state.db.set_setting(alerts::K_CPU, &cpu.to_string())?;
     state.db.set_setting(alerts::K_MEM, &mem.to_string())?;
@@ -1428,8 +1429,9 @@ async fn remove_alert_webhook(State(state): State<AppState>, AuthUser(user): Aut
 
 /// Alerts as JSON. The webhook URL and signing secret are never included.
 async fn api_alerts(State(state): State<AppState>, _auth: ApiAuth) -> Res<Json<serde_json::Value>> {
+    let settings = AlertSettings::load(&state.db)?;
     Ok(Json(serde_json::json!({
-        "webhook_configured": AlertSettings::load(&state.db)?.url.is_some(),
+        "webhook_configured": settings.url.is_some() || settings.unreadable.is_some(),
         "firing": state.db.firing_alerts()?,
         "recent": state.db.recent_alerts(50)?,
     })))

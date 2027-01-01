@@ -837,6 +837,36 @@ async fn a_project_with_a_damaged_secret_fails_clearly_and_the_others_work() {
     assert_eq!(text(res).await, r#"{"error":"internal error"}"#);
 }
 
+#[tokio::test]
+async fn the_alerts_page_works_with_a_damaged_webhook_address_and_says_so() {
+    let state = with_admin();
+    let owner = Client::new(&state, "203.0.113.5").signed_in().await;
+    state.db.open_alert("disk_high", "host", None, "Disk use is at 97%").unwrap();
+    state.db.set_setting(crate::alerts::K_URL, "https://hooks.example/x").unwrap();
+    state.db.with(|c| Ok(c.execute("UPDATE settings SET value = 'rhs:v1:00' WHERE key = ?1", [crate::alerts::K_URL])?)).unwrap();
+
+    let res = owner.get("/alerts").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let page = text(res).await;
+    assert!(page.contains("Disk use is at 97%") && page.contains("but not sent: the setting alert_webhook_url cannot be read"), "{page}");
+    assert!(text(owner.get("/api/v1/alerts").await).await.contains(r#""webhook_configured":true"#));
+    assert!(text(owner.post("/alerts/test", "").await).await.contains("Delivery failed: the setting alert_webhook_url"));
+
+    // Limits can still be changed, but the damaged address is not written over.
+    let limits = "cpu_pct=80&mem_pct=80&disk_pct=80&down_checks=3";
+    assert_eq!(owner.post("/alerts/settings", &format!("webhook_url=&{limits}")).await.status(), StatusCode::SEE_OTHER);
+    assert!(owner.post("/alerts/settings", &format!("webhook_url=https%3A%2F%2Fnew.example&{limits}")).await.status().is_server_error());
+    let stored: String = state.db.with(|c| Ok(c.query_row("SELECT value FROM settings WHERE key = ?1", [crate::alerts::K_URL], |r| r.get(0))?)).unwrap();
+    assert_eq!(stored, "rhs:v1:00");
+
+    // With the key damaged instead, no new address is saved that could not be signed for.
+    state.db.delete_setting(crate::alerts::K_URL).unwrap();
+    state.db.set_setting(crate::alerts::K_SECRET, "s").unwrap();
+    state.db.with(|c| Ok(c.execute("UPDATE settings SET value = 'rhs:v1:00' WHERE key = ?1", [crate::alerts::K_SECRET])?)).unwrap();
+    assert!(owner.post("/alerts/settings", &format!("webhook_url=https%3A%2F%2Fnew.example&{limits}")).await.status().is_server_error());
+    assert_eq!(state.db.get_setting(crate::alerts::K_URL).unwrap(), None);
+}
+
 /// The core encrypts settings by name, and the names are chosen here: renaming one on this side
 /// alone would quietly store it in plain text.
 #[test]

@@ -803,6 +803,7 @@ pub fn alerts(v: &AlertsPage) -> Markup {
         (page_head("Alerts", Some("Get told when something breaks, and when it recovers."), html! {}))
         div.stack {
             @if let Some((ok, msg)) = &v.notice { (alert(if *ok { "success" } else { "destructive" }, msg)) }
+            @if let Some(why) = &s.unreadable { (alert("destructive", &format!("Alerts are shown here, but not sent: {why}."))) }
             (card_flush("Firing now", html! {}, html! {
                 @if v.firing.is_empty() { (empty("Nothing is firing.")) } @else { (alert_table(v.firing)) }
             }))
