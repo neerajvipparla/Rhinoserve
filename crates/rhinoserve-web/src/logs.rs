@@ -42,23 +42,83 @@ pub struct Follower {
     offset: u64,
     head: Vec<u8>,
     last: Vec<u8>,
+    /// Blank out the names of other projects, for a reader who may see only one.
+    hide: bool,
+}
+
+/// The start of the line that says whose build a deploy waits for.
+const WAITING: &[u8] = b"waiting: only one build runs at a time, and ";
+
+/// Replace the name in every "waiting" line with as many `*`, so that places in the log stay the same.
+fn hide_names(text: &mut [u8]) {
+    let mut at = 0;
+    while let Some(found) = text[at..].windows(WAITING.len()).position(|w| w == WAITING) {
+        at += found + WAITING.len();
+        if !text[at..].starts_with(b"another project") {
+            for byte in text[at..].iter_mut().take_while(|b| !matches!(b, b' ' | b'\n')) {
+                *byte = b'*';
+            }
+        }
+    }
 }
 
 impl Follower {
     /// Starts with roughly the last `max_bytes` of the log; with all of it for `u64::MAX`.
     pub fn new(path: &Path, max_bytes: u64) -> Self {
-        let mut follower = Self { path: path.to_path_buf(), offset: 0, head: Vec::new(), last: Vec::new() };
+        let mut follower = Self { path: path.to_path_buf(), offset: 0, head: Vec::new(), last: Vec::new(), hide: false };
         if let Ok(file) = File::open(path) {
             follower.go_to(&file, tail_start(path, max_bytes));
         }
         follower
     }
 
+    /// Go on where [`cursor`](Self::cursor) was taken, for a reader that comes back with each request.
+    /// If the log was rotated or cut since, or the cursor makes no sense, the flag is set and reading
+    /// starts where [`read`](Self::read) would have gone.
+    pub fn resume(path: &Path, cursor: &str, hide: bool) -> (Self, bool) {
+        let mut follower = Self { path: path.to_path_buf(), offset: 0, head: Vec::new(), last: Vec::new(), hide };
+        let Ok(file) = File::open(path) else {
+            return (follower, false);
+        };
+        let mut parts = cursor.split('.');
+        let (Some(Ok(offset)), Some(head), Some(last)) = (parts.next().map(str::parse::<u64>), parts.next(), parts.next()) else {
+            return (follower, true);
+        };
+        follower.go_to(&file, offset);
+        if mark(&follower.head) != head {
+            follower.go_to(&file, 0);
+        } else if mark(&follower.last) != last {
+            follower.go_to(&file, tail_start(path, CHUNK as u64));
+        } else {
+            return (follower, false);
+        }
+        (follower, true)
+    }
+
+    /// Where this follower is. Empty before anything was read.
+    pub fn cursor(&self) -> String {
+        match self.offset {
+            0 => String::new(),
+            offset => format!("{offset}.{}.{}", mark(&self.head), mark(&self.last)),
+        }
+    }
+
+    fn bytes(&self, file: &File, at: u64, len: usize) -> Vec<u8> {
+        if !self.hide {
+            return bytes_at(file, at, len);
+        }
+        // From far enough back to see what a name at `at` belongs to.
+        let from = at.saturating_sub(256);
+        let mut buf = bytes_at(file, from, (at - from) as usize + len);
+        hide_names(&mut buf);
+        buf.split_off(((at - from) as usize).min(buf.len()))
+    }
+
     fn go_to(&mut self, file: &File, offset: u64) {
         let size = offset.min(REMEMBERED as u64) as usize;
         self.offset = offset;
-        self.head = bytes_at(file, 0, size);
-        self.last = bytes_at(file, offset - size as u64, size);
+        self.head = self.bytes(file, 0, size);
+        self.last = self.bytes(file, offset - size as u64, size);
     }
 
     /// Up to 64 KiB of what was written since the last call, but only complete UTF-8, so that a
@@ -69,14 +129,14 @@ impl Follower {
         let Ok(file) = File::open(&self.path) else {
             return String::new();
         };
-        let same = |was: &[u8], at: u64| bytes_at(&file, at, was.len()) == was;
+        let same = |was: &[u8], at: u64| self.bytes(&file, at, was.len()) == was;
         let rotated = !same(&self.head, 0);
         if rotated || !same(&self.last, self.offset - self.last.len() as u64) {
             let start = if rotated { 0 } else { tail_start(&self.path, CHUNK as u64) };
             self.go_to(&file, start);
             return ROTATED_MARKER.to_string();
         }
-        let mut buf = bytes_at(&file, self.offset, CHUNK);
+        let mut buf = self.bytes(&file, self.offset, CHUNK);
         match std::str::from_utf8(&buf) {
             Err(e) if e.error_len().is_none() => buf.truncate(e.valid_up_to()),
             _ => {}
@@ -87,6 +147,11 @@ impl Follower {
         self.last.drain(..self.last.len().saturating_sub(REMEMBERED));
         String::from_utf8_lossy(&buf).into_owned()
     }
+}
+
+/// A short digest, to recognise bytes by.
+fn mark(bytes: &[u8]) -> String {
+    rhinoserve_core::auth::sha256_hex(&String::from_utf8_lossy(bytes))[..16].to_string()
 }
 
 /// Up to `len` bytes from `offset`, fewer at the end of the file.
