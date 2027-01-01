@@ -787,7 +787,12 @@ fn overlap(a: SocketAddr, b: SocketAddr) -> bool {
 const RELEASE_WAIT: Duration = Duration::from_secs(2);
 
 pub(crate) async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    let deadline = tokio::time::Instant::now() + RELEASE_WAIT;
+    listen_within(addr, RELEASE_WAIT).await
+}
+
+/// [`listen`], for a caller that cannot wait that long.
+pub(crate) async fn listen_within(addr: SocketAddr, wait: Duration) -> std::io::Result<TcpListener> {
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         match TcpListener::bind(addr).await {
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tokio::time::Instant::now() < deadline => {

@@ -38,6 +38,14 @@ Deploys move through `queued → cloning → building → starting → live | fa
 the two newest others are kept on disk, and **rollback** to a kept release is the same health-gated
 swap with no rebuild.
 
+Builds run one at a time on the whole server, in the order they were asked for. The others stay
+`queued`, and their log says what they wait for. Cancelling a deploy, or restarting Rhino Serve, ends its
+build with everything it started; deploys that were still queued run after the restart. A build may
+take 30 minutes.
+
+Logs are kept for the newest 10 deploys of a project and for every release still on disk. Older ones
+are deleted.
+
 ## Requirements
 
 | | |
@@ -122,6 +130,7 @@ Nothing detected, or the guess is wrong? Either add a `rhinoserve.toml` to the r
 [app]
 start  = "./target/release/api"   # default: detected
 health = "/healthz"               # must answer 2xx/3xx. Default: any answer to GET / except 502-504
+memory = "512M"                   # used when the project's settings have no memory limit
 
 [app.rate_limit]
 requests_per_second = 50          # per client IP, per project
@@ -215,6 +224,7 @@ Global options go before or after the subcommand. Every one can be set with an e
 | `--poll-interval` | `RHINOSERVE_POLL_INTERVAL` | `60` | Seconds between `git ls-remote` checks of auto-deploy projects (0 = never) |
 | `--check-interval` | `RHINOSERVE_CHECK_INTERVAL` | `60` | Seconds between uptime checks (0 = never) |
 | `--monitor-interval` | `RHINOSERVE_MONITOR_INTERVAL` | `60` | Seconds between housekeeping and metric samples |
+| `--build-memory-mb` | `RHINOSERVE_BUILD_MEMORY_MB` | half of the machine's | The most memory one build may use |
 | `--log-max-mb` | `RHINOSERVE_LOG_MAX_MB` | `10` | Rotate an app's log past this size |
 | `--repos-dir` | `RHINOSERVE_REPOS_DIR` | your home directory | Where the new-project form looks for git repos |
 | `--no-repos-dir` | | off | Don't suggest local repos |
@@ -250,7 +260,13 @@ both run as it, from a cleared environment, in a transient unit with `NoNewPrivi
 `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, kernel and cgroup
 protections, a syscall filter, `TasksMax`, and the cloud metadata address (`169.254.169.254`)
 blocked. Variables reach the app through a root-owned `0600` env file, never a command line.
-Repository files like `rhinoserve.toml` are read without following symlinks.
+Repository files like `rhinoserve.toml` are read without following symlinks. These users cannot log in, and
+cannot reach the system's D-Bus, so no other service runs anything for them outside the unit.
+
+**Memory.** A new project's app may use 512 MB; change that in the project's settings, or clear it
+there and set `app.memory` in `rhinoserve.toml` (the setting wins if both are set). An app that goes
+over is stopped and started again, and its log says so. A build gets half of the machine's memory
+(`--build-memory-mb`), and is what the kernel ends first if the server runs out.
 
 The dashboard uses argon2id passwords, optional two-factor sign-in, `HttpOnly; SameSite=Lax`
 sessions (only a hash is stored) and an `Origin` check on every non-GET request. Five wrong
@@ -269,7 +285,7 @@ still read what this one cannot.
 Locked out? As root on the server: `rhinoserve user reset-password --username <name>`, and
 `rhinoserve user disable-two-factor --username <name>` if the phone is gone.
 
-Not done yet: TLS, per-app memory/CPU limits, and opening the
+Not done yet: TLS, per-app CPU limits, and opening the
 OS firewall. Dev mode has none of the isolation: apps run as you.
 
 ## Development

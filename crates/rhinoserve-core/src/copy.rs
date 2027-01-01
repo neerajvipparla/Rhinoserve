@@ -17,7 +17,7 @@ pub const TABLES: &[(&str, &[&str], &str)] = &[
         &[
             "id", "name", "repo_url", "branch", "auto_deploy", "env", "current_deploy_id", "created_at", "webhook_secret",
             "parent_id", "previews_enabled", "preview_domain", "max_previews", "preview_env", "preview_inherit_env",
-            "doppler_token", "doppler_preview_token", "install_command", "build_commands", "start_command", "health_path", "public_port",
+            "doppler_token", "doppler_preview_token", "install_command", "build_commands", "start_command", "health_path", "public_port", "memory_limit_mb",
         ],
         "id",
     ),
