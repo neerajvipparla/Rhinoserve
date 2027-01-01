@@ -153,7 +153,7 @@ pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
         let odd_port = authority.split_once(':').is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()));
         if user.is_some_and(|u| scheme != "ssh" || u.contains(':')) || (scheme != "file" && odd_port) {
             return Err("the repository address must not contain a password or token. For a private repository use its SSH address, \
-                        git@host:owner/repo.git, and give this server's SSH key read access to it");
+                        git@host:owner/repo.git, and create a key for it on the project page");
         }
     }
     let ok = ["https://", "http://", "ssh://", "git://", "file://", "/"]

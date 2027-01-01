@@ -59,6 +59,7 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}", get(project_page))
         .route("/projects/{id}/deploy", post(trigger_deploy))
         .route("/projects/{id}/settings", post(save_settings))
+        .route("/projects/{id}/source", post(crate::source_ui::save))
         .route("/projects/{id}/doppler", post(save_doppler))
         .route("/projects/{id}/commands", post(save_commands))
         .route("/projects/{id}/public-port", post(save_public_port))
@@ -610,7 +611,8 @@ struct NewProject {
 async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<NewProject>) -> Res {
     let (name, repo, branch) = (f.name.trim(), f.repo_url.trim(), f.branch.trim());
     let invalid = util::validate_name(name)
-        .and_then(|_| util::validate_repo_url(repo))
+        // Without one it takes uploads.
+        .and_then(|_| if repo.is_empty() { Ok(()) } else { util::validate_repo_url(repo) })
         .and_then(|_| util::validate_branch(branch))
         .err()
         .map(str::to_string)
@@ -632,7 +634,7 @@ async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser,
                 .find(|p| p.name == name)
                 .map(|p| p.id)
                 .ok_or(AppError::NotFound)?;
-            state.audit(&user.username, &ip, "project.create", name, &format!("{} @ {branch}", util::redact_url(repo)));
+            state.audit(&user.username, &ip, "project.create", name, &if repo.is_empty() { "uploads only".to_string() } else { format!("{} @ {branch}", util::redact_url(repo)) });
             Ok(Redirect::to(&format!("/projects/{id}")).into_response())
         }
     }
@@ -650,7 +652,7 @@ fn render_project(
 }
 
 /// Like [`render_project`], with the window (in hours) the routes table covers.
-fn render_project_in(
+pub(crate) fn render_project_in(
     state: &AppState,
     user: &User,
     p: &Project,
@@ -734,9 +736,8 @@ fn render_project_in(
         .and_then(|d| d.plan)
         .and_then(|plan| serde_json::from_str::<rhinoserve_core::models::Plan>(&plan).ok())
         .and_then(|plan| plan.rate_limit);
-    let scheme = if state.opts.secure_cookies { "https" } else { "http" };
-    let raw_host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost");
-    let hook_url = format!("{scheme}://{raw_host}/hooks/github/{}", p.id);
+    let base_url = dashboard_url(state, headers);
+    let hook_url = format!("{base_url}/hooks/github/{}", p.id);
     Ok(views::project(&ProjectPage {
         user: &user.username,
         project: p,
@@ -749,6 +750,8 @@ fn render_project_in(
         parent: parent.as_ref(),
         previews: &preview_rows,
         hook_url: &hook_url,
+        base_url: &base_url,
+        source_problem: state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).cloned(),
         poll_secs: state.opts.poll_interval.map(|d| d.as_secs()),
         uptime: &uptime,
         resources: &resources,
@@ -759,6 +762,17 @@ fn render_project_in(
         note,
         public_port: state.public_ports.status(state, p.id),
     }))
+}
+
+/// Where other machines reach this dashboard: its own name if it has HTTPS, or else the address that
+/// was typed to get here.
+fn dashboard_url(state: &AppState, headers: &HeaderMap) -> String {
+    if state.https.active()
+        && let Some(host) = crate::https::dashboard_hosts(state).first() {
+            return format!("https://{host}");
+        }
+    let scheme = if state.opts.secure_cookies { "https" } else { "http" };
+    format!("{scheme}://{}", headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost"))
 }
 
 /// How many routes the project page lists (the API can return more).
@@ -1000,8 +1014,11 @@ async fn save_doppler(
     }
 }
 
-async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
-    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>, headers: HeaderMap) -> Res {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    if !p.has_repo() {
+        return Ok(html_status(StatusCode::BAD_REQUEST, render_project(&state, &user, &p, &headers, Some(crate::sources::NO_REPO))?));
+    }
     let did = deploy::trigger(&state, id, "manual").await?;
     state.audit(&user.username, &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, manual"));
     Ok(Redirect::to(&format!("/projects/{id}/deploys/{did}")).into_response())
@@ -1494,7 +1511,7 @@ async fn api_audit(State(state): State<AppState>, _auth: ApiAuth, Query(q): Quer
 }
 
 /// Auto-deploy and previews belong to production projects, not to previews.
-fn parent_project(state: &AppState, id: i64) -> Res<Project> {
+pub(crate) fn parent_project(state: &AppState, id: i64) -> Res<Project> {
     state
         .db
         .get_project(id)?
@@ -1721,11 +1738,13 @@ async fn api_project(State(state): State<AppState>, _auth: ApiAuth, Path(id): Pa
     Ok(Json(serde_json::json!({ "project": project, "deploys": deploys })))
 }
 
-async fn api_trigger(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
-    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+async fn api_trigger(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
+    if !state.db.get_project(id)?.ok_or(AppError::NotFound)?.has_repo() {
+        return Ok((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": crate::sources::NO_REPO }))).into_response());
+    }
     let did = deploy::trigger(&state, id, "api").await?;
     state.audit(&auth.actor(), &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, api"));
-    Ok(Json(serde_json::json!({ "deploy_id": did })))
+    Ok(Json(serde_json::json!({ "deploy_id": did })).into_response())
 }
 
 async fn api_deploy(State(state): State<AppState>, _auth: ApiAuth, Path(id): Path<i64>) -> Res<Json<rhinoserve_core::models::Deploy>> {

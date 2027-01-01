@@ -177,6 +177,9 @@ fn look_inside(release: &std::path::Path) -> Result<(Option<String>, Option<Stri
     let (mut programs, mut folders, mut all) = (Vec::new(), Vec::new(), 0);
     for entry in std::fs::read_dir(release)? {
         let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(b"._") {
+            continue; // what a Mac packs beside each file
+        }
         all += 1;
         let Some(name) = entry.file_name().to_str().map(String::from).filter(|n| !n.starts_with('-') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) else {
             continue;

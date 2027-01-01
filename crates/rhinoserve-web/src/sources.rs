@@ -352,3 +352,102 @@ fn explain(said: &str, repo: &Repo, has_key: bool) -> String {
     let last = said.lines().rev().find(|l| !l.trim().is_empty()).map(fetch::one_line).unwrap_or_else(|| "it gave no reason".into());
     format!("Git could not read {url}: {last}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::test_state;
+
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+    fn project(state: &AppState, url: &str, key: bool, hosts: Option<&str>) -> Project {
+        let id = state.db.create_project(&format!("p{}", state.db.project_count().unwrap()), url, "main").unwrap();
+        state.db.set_deploy_key(id, key.then_some(("PRIVATE", "public"))).unwrap();
+        state.db.set_repo_host_keys(id, hosts).unwrap();
+        state.db.get_project(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn each_repository_gets_the_least_that_it_needs() {
+        let state = test_state();
+        let saved = format!("git.example.com {KEY}\n");
+        for (url, key, hosts, rights, uses_key, strict) in [
+            ("git@github.com:a/b.git", true, None, Rights::Nobody, true, true),
+            ("git@github.com:a/b.git", false, None, Rights::Server, false, true),
+            ("git@git.example.com:a/b.git", true, None, Rights::Nobody, true, false),
+            ("git@git.example.com:a/b.git", true, Some(saved.as_str()), Rights::Nobody, true, true),
+            ("ssh://git@git.example.com:2222/a", true, Some(saved.as_str()), Rights::Nobody, true, false),
+            ("git@GIT.example.com:a/b.git", false, Some(saved.as_str()), Rights::Server, false, true),
+            // A key is of no use here, so it is not handed out.
+            ("git://host/a", true, None, Rights::Nobody, false, false),
+            ("/srv/repos/a", true, None, Rights::LocalFolder, false, false),
+            ("file:///srv/repos/a", false, None, Rights::LocalFolder, false, false),
+        ] {
+            let (repo, got) = access(&project(&state, url, key, hosts), "main");
+            // `git://` depends on whether this machine's owner has Git credentials.
+            let rights_fit = repo.rights == rights || (url.starts_with("git:") && root_has_git_credentials());
+            assert!(rights_fit && (got.is_some(), repo.strict) == (uses_key, strict), "{url} {key} {hosts:?}: {repo:?}");
+            assert!(repo.known_hosts.contains("github.com"));
+        }
+    }
+
+    #[test]
+    fn a_preview_uses_its_parents_key() {
+        let state = test_state();
+        let parent = project(&state, "git@github.com:a/b.git", true, None);
+        let preview = state.db.create_preview(parent.id, "x", "git@github.com:a/b.git", "x").unwrap();
+        let preview = state.db.get_project(preview).unwrap().unwrap();
+        assert!(preview.deploy_key.is_none());
+        assert!(access(&owner_of(&state, &preview).unwrap(), &preview.branch).1.is_some());
+    }
+
+    #[test]
+    fn only_the_repositorys_own_host_is_remembered_and_only_the_first_time() {
+        let state = test_state();
+        let p = project(&state, "ssh://git@git.example.com:2222/a", true, None);
+        let (repo, _) = access(&p, "main");
+        let report = |lines: &[&str]| Report { new_hosts: lines.iter().map(|l| format!("{l} {KEY}")).collect(), ..Default::default() };
+        let trusted = remember_hosts(&state, p.id, &repo, &report(&["[git.example.com]:2222", "github.com", "@cert-authority *", "git.example.com"])).unwrap();
+        assert_eq!(trusted, ["[git.example.com]:2222 (SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU)"]);
+        let saved = || state.db.get_project(p.id).unwrap().unwrap().repo_host_keys;
+        assert_eq!(saved().unwrap(), format!("[git.example.com]:2222 {KEY}\n"));
+        assert!(state.db.recent_audit(1, None).unwrap()[0].action == "project.host_trusted");
+
+        // From now on the host is known, so nothing it says adds another key.
+        let (repo, _) = access(&state.db.get_project(p.id).unwrap().unwrap(), "main");
+        assert!(repo.strict && remember_hosts(&state, p.id, &repo, &report(&["[git.example.com]:2222"])).unwrap().is_empty());
+        assert_eq!(saved().unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn what_git_says_is_explained() {
+        let repo = |url: &str, rights, hosts: &str| Repo { url: url.into(), branch: "main".into(), rights, known_hosts: format!("{}{hosts}", ssh::PUBLISHED), strict: true };
+        let (github, own, web) = ("git@github.com:a/b.git", "git@git.example.com:a/b.git", "https://github.com/a/b.git");
+        let changed = "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nThe fingerprint for the ED25519 key sent by the remote host is\nSHA256:abc.\nHost key verification failed.\nfatal: Could not read from remote repository.";
+        let saved = format!("git.example.com {KEY}\n");
+        for (url, rights, key, hosts, said, expected) in [
+            (own, Rights::Nobody, true, saved.as_str(), changed, &["git.example.com did not show the host key", "SHA256:abc.", "nothing was fetched", "Forget the saved host key"][..]),
+            (github, Rights::Nobody, true, "", changed, &["comes with the keys this host publishes"]),
+            (own, Rights::Server, false, "", changed, &["ssh-keygen -R 'git.example.com'"]),
+            (own, Rights::Nobody, true, saved.as_str(), "No RSA host key is known for git.example.com and you have requested strict checking.\nHost key verification failed.", &["did not show the host key"]),
+            (github, Rights::Server, false, "", "No ED25519 host key is known for [alt.example.com]:443 and you have requested strict checking.", &["[alt.example.com]:443", "as root"]),
+            (github, Rights::Nobody, true, "", "git@github.com: Permission denied (publickey).", &["does not accept this project's key"]),
+            (github, Rights::Server, false, "", "git@github.com: Permission denied (publickey).", &["Create a key for this project"]),
+            (github, Rights::Nobody, true, "", "ERROR: Repository not found.\nfatal: Could not read from remote repository.", &["found no such repository", "add the public key"]),
+            (own, Rights::Nobody, true, "", "ssh: Could not resolve hostname git.example.com: Name or service not known", &["cannot find git.example.com"]),
+            (own, Rights::Nobody, true, "", "ssh: connect to host git.example.com port 22: Connection refused", &["cannot connect to git.example.com", "firewall"]),
+            (own, Rights::Nobody, true, "", "No user exists for uid 61234", &["libnss-systemd"]),
+            (web, Rights::Nobody, false, "", "fatal: could not read Username for 'https://github.com': terminal prompts disabled", &["asks for a password", "git@github.com:a/b.git"]),
+            (web, Rights::Nobody, false, "", "warning: Could not find remote branch main to clone.\nfatal: Remote branch main not found in upstream origin", &["branch `main` not found in the repository"]),
+            ("/srv/a", Rights::LocalFolder, false, "", "fatal: '/srv/a' does not appear to be a git repository", &["no Git repository at /srv/a"]),
+            ("/srv/a", Rights::LocalFolder, false, "", "fatal: detected dubious ownership in repository at '/srv/a'", &["safe.directory '/srv/a'"]),
+            (web, Rights::Nobody, false, "", "something new\n\nfatal: odd \u{1b}[2J\n", &["Git could not read https://github.com/a/b.git: fatal: odd [2J"]),
+            (web, Rights::Nobody, false, "", "", &["it gave no reason"]),
+        ] {
+            let text = explain(said, &repo(url, rights, hosts), key);
+            for part in expected {
+                assert!(text.contains(part), "`{part}` is not in: {text}");
+            }
+        }
+    }
+}

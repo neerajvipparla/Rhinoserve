@@ -18,7 +18,10 @@ pub mod poller;
 pub mod ports;
 pub mod previews;
 pub mod routes;
+pub mod source_ui;
 pub mod sources;
+#[cfg(test)]
+mod sources_tests;
 pub mod state;
 pub mod tokens;
 pub mod ui;
