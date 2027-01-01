@@ -2,11 +2,11 @@
 //! and where the repository says which version.
 
 use crate::versions::{ANY, LATEST, node_alias};
-use crate::{check_relative, package_json};
+use crate::package_json;
 use anyhow::Result;
-use rhinoserve_core::config::ProjectConfig;
 use rhinoserve_core::models::{Plan, RunKind};
 use rhinoserve_core::util::read_regular;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// One tool a release needs, and what decides its version.
@@ -45,20 +45,20 @@ impl Want {
     }
 }
 
-/// The tools this release's commands need, with the version the repository asks for.
-pub fn wanted_tools(dir: &Path, cfg: &ProjectConfig, plan: &Plan) -> Result<Vec<Want>> {
+/// Does a command of this release name one of these programs?
+pub fn runs(plan: &Plan, programs: &[&str]) -> bool {
     let start = match &plan.run {
         RunKind::Command { cmd } => Some(cmd),
         RunKind::Static { .. } => None,
     };
-    let commands: Vec<&str> = plan.install.iter().chain(&plan.build).chain(start).map(String::as_str).collect();
+    let commands = plan.install.iter().chain(&plan.build).chain(start);
+    commands.flat_map(|c| c.split(|c: char| c.is_whitespace() || ";&|()'\"`".contains(c))).any(|word| programs.contains(&word))
+}
+
+/// The tools this release's commands need, with the version the repository asks for.
+pub fn wanted_tools(dir: &Path, plan: &Plan) -> Result<Vec<Want>> {
     // A Go server with a front end made by Node.js, a static site made by either: the commands tell.
-    let runs = |programs: &[&str]| {
-        commands
-            .iter()
-            .flat_map(|c| c.split(|c: char| c.is_whitespace() || ";&|()'\"`".contains(c)))
-            .any(|word| programs.contains(&word))
-    };
+    let runs = |programs: &[&str]| runs(plan, programs);
     let mut wants = Vec::new();
     let (pnpm, yarn) = (runs(&["pnpm", "pnpx"]), runs(&["yarn"]));
     if plan.stack == "node" || pnpm || yarn || runs(&["node", "npm", "npx", "corepack"]) {
@@ -75,10 +75,9 @@ pub fn wanted_tools(dir: &Path, cfg: &ProjectConfig, plan: &Plan) -> Result<Vec<
     let uv = runs(&["uv", "uvx"]);
     if plan.stack == "python" || uv || runs(&["python", "python3", "pip", "pip3"]) {
         let (range, named_in) = python_version(dir)?;
-        // Debian's own Python cannot make the environment our install steps need. Someone who wrote
-        // their own steps may count on packages they installed with apt.
-        let ours = plan.stack == "python" && cfg.build.install.is_none();
-        let system = (!ours).then(|| range.clone());
+        // Debian's own Python cannot make the environment that `detect` put on the `PATH`. Commands
+        // that install nothing may count on packages from apt.
+        let system = plan.path.is_empty().then(|| range.clone());
         wants.push(Want { tool: "python", range, named_in, system });
     }
     if uv {
@@ -97,7 +96,7 @@ fn version_file(dir: &Path, name: &str) -> Result<Option<String>> {
     if !dir.join(name).exists() {
         return Ok(None);
     }
-    let text = read_regular(&dir.join(name))?;
+    let text = read_regular(dir, name)?;
     Ok(text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).find(|l| !l.is_empty()).map(Into::into))
 }
 
@@ -107,7 +106,7 @@ fn tool_versions(dir: &Path, names: &[&str]) -> Result<Option<Found>> {
     if !dir.join(FILE).exists() {
         return Ok(None);
     }
-    let text = read_regular(&dir.join(FILE))?;
+    let text = read_regular(dir, FILE)?;
     let version = text.lines().find_map(|line| {
         let mut words = line.split('#').next()?.split_whitespace();
         words.next().filter(|tool| names.contains(tool))?;
@@ -152,7 +151,7 @@ fn python_version(dir: &Path) -> Result<Found> {
 }
 
 fn go_version(dir: &Path) -> Result<Want> {
-    let text = if dir.join("go.mod").exists() { read_regular(&dir.join("go.mod"))? } else { String::new() };
+    let text = if dir.join("go.mod").exists() { read_regular(dir, "go.mod")? } else { String::new() };
     let line = |key: &str| {
         text.lines().find_map(|l| {
             let mut words = l.split("//").next()?.split_whitespace();
@@ -188,7 +187,7 @@ fn lock_version(dir: &Path, file: &str, key: &str) -> Result<Option<u64>> {
     if !dir.join(file).is_file() {
         return Ok(None);
     }
-    let text = read_regular(&dir.join(file))?;
+    let text = read_regular(dir, file)?;
     let value = text.lines().find_map(|l| l.trim_start().strip_prefix(key));
     Ok(value.and_then(|v| v.trim().trim_matches(['\'', '"']).split('.').next()?.parse().ok()))
 }
@@ -199,12 +198,13 @@ fn pnpm_version(dir: &Path) -> Result<Want> {
     }
     // pnpm 9 and everything after it write the same format. 10 reads what 9 wrote, and unlike 11 it
     // does not fail on a dependency whose install script nobody allowed.
-    let (range, system) = match lock_version(dir, "pnpm-lock.yaml", "lockfileVersion:")? {
+    let format = lock_version(dir, "pnpm-lock.yaml", "lockfileVersion:")?;
+    let (range, system) = match format {
         Some(..=5) => ("7", ANY),
         Some(6..=8) => ("8", ANY),
         _ => ("10", ">=9"),
     };
-    Ok(Want { tool: "pnpm", range: range.into(), named_in: None, system: Some(system.into()) })
+    Ok(Want { tool: "pnpm", range: range.into(), named_in: format.map(|_| "the format of pnpm-lock.yaml".into()), system: Some(system.into()) })
 }
 
 fn yarn_version(dir: &Path) -> Result<Want> {
@@ -224,8 +224,9 @@ fn yarn_version(dir: &Path) -> Result<Want> {
         "1"
     };
     // A Yarn kept in the repository is the one that runs, whichever is started.
-    let kept = version_file(dir, ".yarnrc.yml")?.is_some() && read_regular(&dir.join(".yarnrc.yml"))?.contains("yarnPath:");
-    Ok(Want { tool: "yarn", range: range.into(), named_in: None, system: Some(if kept { ANY } else { range }.into()) })
+    let kept = version_file(dir, ".yarnrc.yml")?.is_some() && read_regular(dir, ".yarnrc.yml")?.contains("yarnPath:");
+    let named_in = dir.join("yarn.lock").is_file().then(|| "the format of yarn.lock".into());
+    Ok(Want { tool: "yarn", range: range.into(), named_in, system: Some(if kept { ANY } else { range }.into()) })
 }
 
 /// Yarn 2 and later. Yarn 1's lock file says `# yarn lockfile v1` at the top.
@@ -233,23 +234,33 @@ pub(crate) fn modern_yarn(dir: &Path) -> Result<bool> {
     if let Some(v) = package_manager(dir, "yarn")? {
         return Ok(!v.starts_with("1."));
     }
-    Ok(dir.join("yarn.lock").is_file() && read_regular(&dir.join("yarn.lock"))?.contains("__metadata:"))
+    Ok(dir.join("yarn.lock").is_file() && read_regular(dir, "yarn.lock")?.contains("__metadata:"))
 }
 
-/// The names in a list of Python requirements, and in the files it includes, in small letters.
-pub(crate) fn requirement_names(dir: &Path, file: &str, depth: u8) -> Result<Vec<String>> {
-    check_relative(file)?;
+/// The names in `requirements.txt`, and in the files it includes, in small letters.
+pub(crate) fn requirement_names(dir: &Path) -> Result<Vec<String>> {
+    const TOP: &str = "requirements.txt";
     let mut names = Vec::new();
-    for line in read_regular(&dir.join(file))?.lines().map(str::trim) {
-        let include = line.strip_prefix("-r").or_else(|| line.strip_prefix("--requirement"));
-        if let Some(other) = include.map(|o| o.trim_start_matches([' ', '=']).trim()) {
-            let other = Path::new(file).parent().unwrap_or(Path::new("")).join(other);
-            // Only to know what is in it: what is wrong with it is for pip to say.
-            if depth > 0 {
-                names.extend(requirement_names(dir, &other.to_string_lossy(), depth - 1).unwrap_or_default());
+    // Each file once, by its real path: one that includes itself, or is included by many, would keep
+    // this busy for days.
+    let mut seen: HashSet<_> = dir.join(TOP).canonicalize().into_iter().collect();
+    let mut todo = vec![Path::new(TOP).to_path_buf()];
+    while let Some(file) = todo.pop() {
+        let text = match read_regular(dir, &file) {
+            // Only to know what is in it: what is wrong with an included file is for pip to say.
+            Err(_) if file != Path::new(TOP) => continue,
+            text => text?,
+        };
+        for line in text.lines().map(str::trim) {
+            let include = line.strip_prefix("-r").or_else(|| line.strip_prefix("--requirement"));
+            if let Some(other) = include.map(|o| o.trim_start_matches([' ', '=']).trim()) {
+                let other = file.with_file_name("").join(other);
+                if dir.join(&other).canonicalize().is_ok_and(|real| seen.insert(real)) {
+                    todo.push(other);
+                }
+            } else {
+                names.extend(requirement_name(line));
             }
-        } else {
-            names.extend(requirement_name(line));
         }
     }
     Ok(names)
@@ -267,11 +278,12 @@ pub(crate) fn requirement_name(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{detect, tests::repo};
+    use rhinoserve_core::config::ProjectConfig;
 
     fn wants(files: &[(&str, &str)], config: &str) -> Vec<Want> {
         let d = repo(files);
         let cfg = rhinoserve_core::config::parse(config).unwrap().0;
-        wanted_tools(d.path(), &cfg, &detect(d.path(), &cfg).unwrap()).unwrap()
+        wanted_tools(d.path(), &detect(d.path(), &cfg).unwrap()).unwrap()
     }
 
     /// (tool, range, the file that names it)
@@ -328,6 +340,8 @@ mod tests {
             let w = wants(&[&[("package.json", package.as_str())], extra].concat(), "");
             w.get(1).map(|w| format!("{} {}", w.tool, w.range)).unwrap_or_default()
         };
+        let lock = wants(&[("package.json", START), ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")], "[app]\nstart = \"pnpm start && yarn\"\n");
+        assert_eq!(short(&lock)[1..], [("pnpm", "10", "the format of pnpm-lock.yaml"), ("yarn", "1", "")], "there is no yarn.lock to ask");
         let pinned = r#","packageManager":"pnpm@9.12.0+sha512.abc""#;
         assert_eq!(pm(&[("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")], pinned), "pnpm 9.12.0");
         assert_eq!(pm(&[("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")], ""), "pnpm 10");
@@ -352,11 +366,31 @@ mod tests {
     }
 
     #[test]
+    fn a_requirements_file_is_read_once_however_often_it_is_included() {
+        let many = "-r requirements.txt\n-r ./more/../requirements.txt\n-r all/more/list.txt\n".repeat(100);
+        let d = repo(&[("requirements.txt", &many), ("more/list.txt", &format!("-r ../requirements.txt\nFlask>=3\n{many}"))]);
+        std::os::unix::fs::symlink(".", d.path().join("all")).unwrap();
+        assert_eq!(requirement_names(d.path()).unwrap(), ["flask"]);
+    }
+
+    #[test]
+    fn nothing_outside_the_repository_is_read_through_a_linked_folder() {
+        let outside = repo(&[("list", "fastapi\n"), ("main.py", "secret_name = FastAPI()\n")]);
+        let d = repo(&[("requirements.txt", "-r deps/list\n")]);
+        std::os::unix::fs::symlink(outside.path(), d.path().join("deps")).unwrap();
+        assert!(requirement_names(d.path()).unwrap().is_empty());
+        std::fs::write(d.path().join("requirements.txt"), "fastapi\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join("app")).unwrap();
+        let e = detect(d.path(), &ProjectConfig::default()).unwrap_err().to_string();
+        assert!(e.contains("app/main.py is outside the repository") && !e.contains("secret_name"), "{e}");
+    }
+
+    #[test]
     fn a_linked_version_file_is_not_followed() {
         let d = repo(&[("package.json", START)]);
         std::os::unix::fs::symlink("/etc/hosts", d.path().join(".nvmrc")).unwrap();
         let cfg = ProjectConfig::default();
-        let e = wanted_tools(d.path(), &cfg, &detect(d.path(), &cfg).unwrap()).unwrap_err().to_string();
+        let e = wanted_tools(d.path(), &detect(d.path(), &cfg).unwrap()).unwrap_err().to_string();
         assert!(e.contains(".nvmrc must be a regular file"), "{e}");
     }
 }

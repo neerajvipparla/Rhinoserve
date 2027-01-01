@@ -8,7 +8,8 @@ mod python;
 mod tools;
 mod versions;
 
-pub use tools::{Want, wanted_tools};
+pub use python::MAKE_VENV;
+pub use tools::{Want, runs, wanted_tools};
 pub use versions::{resolve, satisfies, stable};
 
 use anyhow::{Result, bail};
@@ -68,7 +69,18 @@ pub fn detect(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
         && !dir.join(sub).is_dir() {
             bail!("static directory `{sub}` does not exist in the repository");
         }
-    if plan.stack == "python" {
+    if plan.stack == "go" && cfg.build.commands.is_none() {
+        plan.build = vec![format!("go build -o app {}", go_main(dir)?)];
+    }
+    // `pip` needs an environment of the release's own, whoever wrote the command: a new server has no
+    // `pip`, and what it puts in the project's home is on no `PATH` and shared by all releases. The
+    // install commands we write make one, and so do some of the owner's.
+    if plan.stack == "python" || runs(&plan, &["pip", "pip3"]) {
+        let ours = plan.stack == "python" && cfg.build.install.is_none();
+        if !ours && !runs(&plan, &["venv", "virtualenv"])
+            && let Some(theirs) = plan.install.replace(MAKE_VENV.into()) {
+                plan.build.insert(0, theirs);
+            }
         plan.path.push(python::VENV.to_string() + "/bin");
     }
     Ok(plan)
@@ -94,7 +106,7 @@ fn detect_stack(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
         return Ok(Plan {
             stack: "go".into(),
             install: None,
-            build: vec!["go build -o app .".into()],
+            build: vec![], // `detect` adds it
             run: RunKind::Command {
                 cmd: "./app".into(),
             },
@@ -141,8 +153,54 @@ fn detect_stack(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
     )
 }
 
+/// The package to build: the top folder, or else the only program under `cmd/`.
+fn go_main(dir: &Path) -> Result<String> {
+    if is_go_program(dir, Path::new("")) {
+        return Ok(".".into());
+    }
+    let mut found: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(dir.join("cmd")).into_iter().flatten().flatten() {
+        // The name becomes part of a command. Go itself skips folders that start with `_` or `.`.
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let fine = name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        if fine && is_go_program(dir, &Path::new("cmd").join(&name)) {
+            found.push(format!("./cmd/{name}"));
+        }
+    }
+    if is_go_program(dir, Path::new("cmd")) {
+        found.push("./cmd".into());
+    }
+    found.sort();
+    match found.as_slice() {
+        // Go says what is missing.
+        [] => Ok(".".into()),
+        [one] => Ok(one.clone()),
+        [first, ..] => bail!(
+            "this repository has more than one Go program: {}. Say which one to build: fill in the build commands in the project's settings, or set `commands` \
+             under [build] in rhinoserve.toml, for example commands = [\"go build -o app {first}\"]",
+            found.join(", ")
+        ),
+    }
+}
+
+/// Is there a `package main` in this folder that an ordinary build includes?
+fn is_go_program(dir: &Path, folder: &Path) -> bool {
+    std::fs::read_dir(dir.join(folder)).into_iter().flatten().flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".go") || name.ends_with("_test.go") || name.starts_with(['_', '.']) {
+            return false;
+        }
+        // One that cannot be read, such as a very large generated file, is not the one that says it.
+        rhinoserve_core::util::read_regular(dir, folder.join(name)).is_ok_and(|text| {
+            let helper = text.lines().filter_map(|l| l.strip_prefix("//go:build ")).any(|tag| matches!(tag.trim(), "ignore" | "mage" | "tools"));
+            let package = text.lines().find_map(|l| l.strip_prefix("package "));
+            !helper && package.is_some_and(|p| p.split("//").next().unwrap_or_default().trim() == "main")
+        })
+    })
+}
+
 fn rust(dir: &Path) -> Result<Plan> {
-    let text = rhinoserve_core::util::read_regular(&dir.join("Cargo.toml"))?;
+    let text = rhinoserve_core::util::read_regular(dir, "Cargo.toml")?;
     let manifest: toml::Value = toml::from_str(&text)?;
     let bin = manifest
         .get("bin")
@@ -184,7 +242,7 @@ fn package_json(dir: &Path) -> Result<serde_json::Value> {
     if !dir.join("package.json").is_file() {
         return Ok(serde_json::Value::Null);
     }
-    let text = rhinoserve_core::util::read_regular(&dir.join("package.json"))?;
+    let text = rhinoserve_core::util::read_regular(dir, "package.json")?;
     serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("package.json: {e}"))
 }
 
@@ -284,6 +342,29 @@ pub(crate) mod tests {
         let d = repo(&[("go.mod", "module x\n")]);
         let p = detect(d.path(), &ProjectConfig::default()).unwrap();
         assert_eq!((p.stack.as_str(), cmd(&p)), ("go", "./app"));
+        assert_eq!(p.build, ["go build -o app ."]);
+    }
+
+    #[test]
+    fn a_go_program_under_cmd_is_built_when_it_is_the_only_one() {
+        let build = |files: &[(&str, &str)], config: &str| {
+            let d = repo(&[&[("go.mod", "module x\n")], files].concat());
+            detect(d.path(), &rhinoserve_core::config::parse(config).unwrap().0).map(|p| p.build.join("; ")).map_err(|e| e.to_string())
+        };
+        let library = [("x.go", "// Package x\npackage x\n"), ("x_test.go", "package main\n"), ("gen.go", "//go:build ignore\n\npackage main\n")];
+        let server = ("cmd/server/main.go", "package main // the server\n");
+        let with = |more: &[(&'static str, &'static str)]| [&library[..], more].concat();
+        assert_eq!(build(&with(&[server, ("cmd/internal/a.go", "package internal\n")]), "").unwrap(), "go build -o app ./cmd/server");
+        assert_eq!(build(&with(&[("cmd/main.go", "package main\n")]), "").unwrap(), "go build -o app ./cmd");
+        assert_eq!(build(&with(&[server, ("main.go", "package main\n")]), "").unwrap(), "go build -o app .", "the top folder comes first");
+        assert_eq!(build(&with(&[("cmd/a;id/main.go", "package main\n")]), "").unwrap(), "go build -o app .", "never in a command");
+
+        let two = with(&[server, ("cmd/worker/main.go", "package main\n")]);
+        for config in ["", "[app]\nstart = \"./app\"\n"] {
+            let e = build(&two, config).unwrap_err();
+            assert!(e.contains("./cmd/server, ./cmd/worker") && e.contains("build commands in the project's settings") && e.contains("[build]"), "{e}");
+        }
+        assert_eq!(build(&two, "[build]\ncommands = [\"go build -o app ./cmd/worker\"]\n").unwrap(), "go build -o app ./cmd/worker");
     }
 
     #[test]

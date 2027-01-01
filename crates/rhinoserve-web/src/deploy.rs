@@ -428,16 +428,25 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
 
     // ---- plan + build ----
     db.set_deploy_status(deploy_id, status::BUILDING)?;
-    let mut cfg = read_config(&release, log)?;
     let overrides = command_overrides(state, &project)?;
     if !overrides.is_empty() {
-        cfg.apply_overrides(&overrides);
         append_log(log, &format!("using the project's own {} command(s) from its settings", overrides.set_fields().join(", ")));
     }
-    let mut plan = rhinoserve_build::detect(&release, &cfg)?;
-    let tools = rhinoserve_build::wanted_tools(&release, &cfg, &plan)?;
+    // How long this takes is up to the repository, and the proxy runs on the async threads.
+    let (dir, to) = (release.clone(), log.to_path_buf());
+    let (mut plan, tools, own_install) = tokio::task::spawn_blocking(move || {
+        let mut cfg = read_config(&dir, &to)?;
+        cfg.apply_overrides(&overrides);
+        let plan = rhinoserve_build::detect(&dir, &cfg)?;
+        let tools = rhinoserve_build::wanted_tools(&dir, &plan)?;
+        anyhow::Ok((plan, tools, cfg.build.install.is_some()))
+    })
+    .await??;
     db.set_deploy_plan(deploy_id, &serde_json::to_string(&plan)?)?;
     append_log(log, &format!("detected {} ({})", plan.stack, describe(&plan)));
+    if !plan.path.is_empty() && (own_install || plan.stack != "python") {
+        append_log(log, "`python3` and `pip` in this project's commands are those of the release's own environment, .venv, which does not see Python packages from apt. To use those, write /usr/bin/python3 instead");
+    }
     if let (Some(setting), Some(file)) = (settings_of(state, &project)?.memory_limit_mb, plan.memory_mb)
         && setting != file {
             append_log(log, &format!("the memory limit is {setting} MB, from the project's settings; rhinoserve.toml says {file} MB"));
@@ -472,6 +481,9 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         });
         let end = crate::logs::capped(log, end).await.map_err(|e| anyhow!("`{step}`: {e:#}"))?;
         if let Some(problem) = build_problem(step, end, memory_mb, node_heap_mb) {
+            if let Some(hint) = crate::tools::hint(state, &tools, step) {
+                append_log(log, hint);
+            }
             bail!(problem);
         }
     }
@@ -665,11 +677,10 @@ pub fn command_overrides(state: &AppState, project: &Project) -> Result<config::
 }
 
 fn read_config(release: &Path, log: &Path) -> Result<ProjectConfig> {
-    let path = release.join("rhinoserve.toml");
-    if !path.is_file() {
+    if !release.join("rhinoserve.toml").is_file() {
         return Ok(ProjectConfig::default());
     }
-    let text = rhinoserve_core::util::read_regular(&path)?;
+    let text = rhinoserve_core::util::read_regular(release, "rhinoserve.toml")?;
     let (cfg, warnings) = config::parse(&text).map_err(|e| anyhow!(e))?;
     for w in warnings {
         append_log(log, &format!("warning: {w}"));
@@ -1173,6 +1184,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(state.paths.release_dir(p, d).join("version")).unwrap(), "fake 1.1.0\n");
         let bin = fake.base().join("node-1.1.0/tool/bin");
         assert!(deploy_row(&state, d).plan.unwrap().contains(&*bin.to_string_lossy()), "kept with the release, for its next start");
+    }
+
+    #[tokio::test]
+    async fn packages_that_do_not_install_lead_to_a_hint_when_nothing_asks_for_a_python_version() {
+        let state = crate::state::test_state_with_runner(crate::tools::tests::FakeMise::new());
+        let config = ("rhinoserve.toml", "[build]\ninstall = \"echo install; exit 3\"\n[app]\nstart = \"gunicorn app:app\"\n");
+        let files = repo(&[config, ("requirements.txt", "numpy==1.26.4\n")]);
+        let p = project(&state, "api", &files);
+        let d = trigger(&state, p, "test").await.unwrap();
+        assert!(finished(&state, d).await.error.unwrap().contains("exited with code 3"));
+        let log = log_of(&state, p, d);
+        assert!(log.contains("To use those, write /usr/bin/python3"), "{log}");
+        assert!(log.contains("write 3.12 in a file named .python-version"), "{log}");
+
+        let files = repo(&[config, ("requirements.txt", "numpy==1.26.4\n"), (".python-version", "1.1.0")]);
+        let p = project(&state, "named", &files);
+        let d = trigger(&state, p, "test").await.unwrap();
+        finished(&state, d).await;
+        let log = log_of(&state, p, d);
+        assert!(log.contains("Python 1.1.0 (.python-version asks for 1.1.0)") && !log.contains("write 3.12"), "{log}");
     }
 
     /// A runner whose apps run out of memory and whose clean-up fails, which records what it was asked.

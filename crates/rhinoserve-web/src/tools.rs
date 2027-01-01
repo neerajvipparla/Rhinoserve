@@ -15,16 +15,16 @@
 use crate::https::{let_through, release_arch, set_mode};
 use crate::state::AppState;
 use anyhow::{Context, Result, anyhow, bail};
-use rhinoserve_build::{Want, resolve, satisfies, stable};
-use rhinoserve_core::models::Plan;
-use rhinoserve_run::exec::{append_log, lchown, private_dir, remove_dir, run_logged};
+use rhinoserve_build::{Want, resolve, runs, satisfies, stable};
+use rhinoserve_core::models::{Plan, status};
+use rhinoserve_run::exec::{append_log, private_dir, remove_dir, run_logged};
 use rhinoserve_run::{BuildStep, StepEnd, ToolStep, stats};
 use sha2::{Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 const MISE_VERSION: &str = "2026.12.21";
@@ -64,7 +64,8 @@ pub async fn provide(
         }
         return Ok(());
     };
-    let rust = plan.stack == "rust";
+    // An owner who builds it elsewhere has commands that only fetch the result.
+    let rust = plan.stack == "rust" && runs(plan, &["cargo"]);
     if wants.is_empty() && !rust {
         return Ok(());
     }
@@ -86,20 +87,28 @@ pub async fn provide(
              and deploying the result: compiling Rust takes more memory than a small server has. To build here anyway, install Rust for all users, then deploy again"
         );
     }
-    let mut folders = Vec::new();
     for w in wants {
         match (have.get(w.program()), &w.system) {
             (Some(v), Some(range)) if satisfies(w.tool, range, v) => {
                 append_log(log, &format!("{} {v}, which is installed on this server ({})", w.name(), why(w)));
             }
-            _ => folders.push(job.get(w).await?),
+            _ => {
+                plan.path.push(job.get(w).await?);
+                // After each one: if the next one fails, this one is still there for the next try.
+                state.db.set_deploy_plan(deploy_id, &serde_json::to_string(plan)?)?;
+            }
         }
     }
-    if !folders.is_empty() {
-        plan.path.extend(folders);
-        state.db.set_deploy_plan(deploy_id, &serde_json::to_string(plan)?)?;
-    }
     Ok(())
+}
+
+/// What may help when installing packages failed.
+pub fn hint(state: &AppState, wants: &[Want], step: &str) -> Option<&'static str> {
+    let our_choice = wants.iter().any(|w| w.tool == "python" && w.named_in.is_none()) && state.runner.tools_dir().is_some();
+    (our_choice && (step.contains("install") || step.contains("uv sync"))).then_some(
+        "Nothing in the repository asks for a Python version. Older releases of some packages only have ready-made files for an older Python, \
+         and have to be compiled for a newer one. If that is what went wrong, write 3.12 in a file named .python-version, then push again",
+    )
 }
 
 /// The variables a release is built and run with: `env`, with the release's own tools first on the `PATH`.
@@ -131,8 +140,8 @@ pub fn environment(state: &AppState, plan: &Plan, release: &Path, mut env: Vec<(
     Ok(env)
 }
 
-/// Delete every version that no release which can still be started was built with, and what
-/// interrupted installations left.
+/// Delete every version that neither a release which can still be started nor a project's newest deploy
+/// was built with, and what interrupted installations left.
 pub async fn prune(state: &AppState) {
     let Some(base) = state.runner.tools_dir() else {
         return;
@@ -151,7 +160,12 @@ pub async fn prune(state: &AppState) {
 /// Anything that goes wrong while finding out what is in use ends this before anything is deleted.
 fn prune_now(state: &AppState, base: &Path) -> Result<()> {
     let mut deploys = state.db.unfinished_deploys()?;
+    let mut try_again = false;
     for project in state.db.list_projects()? {
+        // One that failed is usually tried again, and should not have to download everything again.
+        let newest = state.db.list_deploys(project.id, 1)?;
+        try_again |= newest.iter().any(|d| d.status == status::FAILED);
+        deploys.extend(newest);
         deploys.extend(state.db.get_deploy(project.current_deploy_id.unwrap_or_default())?);
         // The list goes back further than the releases that are kept.
         let kept = state.db.runnable_deploys(project.id)?;
@@ -162,7 +176,7 @@ fn prune_now(state: &AppState, base: &Path) -> Result<()> {
         let plan: Plan = serde_json::from_str(plan)?;
         used.extend(plan.path.iter().filter_map(|p| Some(Path::new(p).strip_prefix(base).ok()?.components().next()?.as_os_str().to_owned())));
     }
-    if !used.is_empty() {
+    if !used.is_empty() || try_again {
         used.insert(mise_folder().into());
     }
     for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
@@ -268,7 +282,7 @@ impl Job<'_> {
         append_log(self.log, &format!("{} {version} ({})", w.name(), why(w)));
         let folder = self.base.join(format!("{}-{version}", w.tool));
         if !is_complete(&folder) {
-            if w.tool == "node" && stable(&version).is_some_and(|v| v[0] >= NODE_NEEDS_LIBATOMIC) {
+            if w.tool == "node" && needs_libatomic(&version) {
                 self.libatomic(&version).await?;
             }
             self.mise_is_there().await?;
@@ -374,16 +388,18 @@ impl Job<'_> {
     /// that looks complete with empty files in it.
     async fn complete(&self, folder: &Path) -> Result<()> {
         remove_dir(&folder.join("work"))?;
-        // Only root may change a tool, whatever mise made of its files. `chmod -R` does not follow links, and
-        // nothing of the installer's runs any more.
-        for (program, option) in [("chmod", ["-R", "go-w"].as_slice()), ("sync", ["-f"].as_slice())] {
-            let done = Command::new(program).args(option).arg(folder).kill_on_drop(true).status().await.with_context(|| format!("running `{program}`"))?;
+        // Root's, but closed: not complete yet, whatever mode the installer gave it.
+        set_mode(folder, 0o700)?;
+        let root = std::fs::metadata(self.base)?;
+        let root = format!("{}:{}", root.uid(), root.gid());
+        // Only root may change a tool, whatever mise made of its files. Neither follows links, and nothing of
+        // the installer's runs any more.
+        for (program, options) in [("chown", ["-R", "-h", &root].as_slice()), ("chmod", &["-R", "go-w"]), ("sync", &["-f"])] {
+            let done = Command::new(program).args(options).arg(folder).kill_on_drop(true).status().await.with_context(|| format!("running `{program}`"))?;
             if !done.success() {
                 bail!("`{program}` failed on {}", folder.display());
             }
         }
-        let root = std::fs::metadata(self.base)?;
-        lchown(folder, root.uid(), root.gid())?;
         set_mode(folder, 0o755)
     }
 
@@ -425,17 +441,33 @@ impl Job<'_> {
     /// Node.js 25 and later need a small library that a fresh Debian 12 or Ubuntu 24.04 does not have. It comes
     /// from the system's own packages.
     async fn libatomic(&self, version: &str) -> Result<()> {
-        let known = Command::new("ldconfig").arg("-p").kill_on_drop(true).output().await;
-        if known.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libatomic.so.1")) {
+        const UNIT: &str = "rhinoserve-apt-libatomic1";
+        let there = async || {
+            let known = Command::new("ldconfig").arg("-p").kill_on_drop(true).output().await;
+            known.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libatomic.so.1"))
+        };
+        if there().await {
             return Ok(());
         }
         append_log(self.log, &format!("Node.js {version} needs the system library libatomic1; installing it with apt-get"));
+        // The one that an earlier deploy started may still be at it, and there can be only one.
+        let started = Instant::now();
+        while started.elapsed() < INSTALL_TIMEOUT
+            && Command::new("systemctl").args(["is-active", "--quiet", UNIT]).kill_on_drop(true).status().await.is_ok_and(|s| s.success())
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if there().await {
+            return Ok(());
+        }
         // In a unit of its own: a deploy that is cancelled must not end a package installation halfway.
         // Another one may be going on, such as the updates a new server starts with. One broken package
-        // source makes `update` fail, and this package rarely comes from that one.
+        // source makes `update` fail, and this package rarely comes from that one. The time limit is for one
+        // that hangs: it is longer than both waits for the lock together. needrestart would restart services.
         let script = "apt-get -q -o DPkg::Lock::Timeout=300 update; apt-get -q -y -o DPkg::Lock::Timeout=300 install --no-install-recommends libatomic1";
         let mut apt = Command::new("systemd-run");
-        apt.args(["--quiet", "--wait", "--collect", "--unit=rhinoserve-apt-libatomic1", "-p", "Environment=DEBIAN_FRONTEND=noninteractive", "-p"])
+        apt.args(["--quiet", "--wait", "--collect", "--unit", UNIT, "-p", "RuntimeMaxSec=1800"])
+            .args(["-p", "Environment=DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1", "-p"])
             .arg(format!("StandardOutput=append:{}", self.log.display()))
             .args(["-p", "StandardError=inherit", "--", "/bin/sh", "-c", script]);
         if !run_logged(apt, self.log, INSTALL_TIMEOUT).await.is_ok_and(|s| s.success()) {
@@ -443,6 +475,11 @@ impl Job<'_> {
         }
         Ok(())
     }
+}
+
+/// Also for a version that is not finished, such as `27.0.0-alpha.1`.
+fn needs_libatomic(node: &str) -> bool {
+    node.split('.').next().and_then(|major| major.parse::<u64>().ok()).is_some_and(|major| major >= NODE_NEEDS_LIBATOMIC)
 }
 
 /// Where in an installed tool's folder this program is. mise keeps the layout of each download.
@@ -463,7 +500,7 @@ fn sha512_of(file: &Path) -> Result<String> {
 pub(crate) mod tests {
     use super::*;
     use crate::state::test_state_with_runner;
-    use rhinoserve_core::models::{RunKind, status};
+    use rhinoserve_core::models::RunKind;
     use rhinoserve_run::{Runner, StartSpec, Started};
     use std::sync::{Arc, Mutex};
 
@@ -530,7 +567,8 @@ pub(crate) mod tests {
                 std::fs::write(step.log, "mise WARN 3 versions are hidden\n1.1.0\n1.1.1\n1.2.0\n$(id)\n2.0.0-rc1\n")?;
                 return Ok(StepEnd::Success);
             }
-            let (_, version) = step.command[2].split_once('@').unwrap();
+            let (tool, version) = step.command[2].split_once('@').unwrap();
+            let program = if tool == "python" { "python3" } else { tool };
             let bin = Path::new(&step.command[3]).join("bin");
             std::fs::create_dir_all(&bin)?;
             if version == "1.1.1" {
@@ -538,8 +576,8 @@ pub(crate) mod tests {
                 return Ok(StepEnd::Killed(9));
             }
             std::fs::create_dir_all(step.dir.join("work/cache"))?;
-            std::fs::write(bin.join("node"), format!("#!/bin/sh\necho fake {version}\n"))?;
-            set_mode(&bin.join("node"), 0o777)?;
+            std::fs::write(bin.join(program), format!("#!/bin/sh\necho fake {version}\n"))?;
+            set_mode(&bin.join(program), 0o777)?;
             Ok(StepEnd::Success)
         }
     }
@@ -609,12 +647,57 @@ pub(crate) mod tests {
         prune(&s.state).await;
         assert_eq!(s.fake.folders(), ["node-1.1.0", "node-1.2.0"]);
         remove_dir(&s.state.paths.release_dir(s.project, a)).unwrap();
+        // The newest deploy asked for it too, until there is a newer one.
+        let newest = s.state.db.create_deploy(s.project, "main", "test").unwrap();
+        s.state.db.set_deploy_status(newest, status::FAILED).unwrap();
         prune(&s.state).await;
         assert_eq!(s.fake.folders(), ["node-1.2.0"]);
         assert!(s.fake.base().join(mise_folder()).exists());
         s.state.db.delete_project(s.project).unwrap();
         prune(&s.state).await;
         assert_eq!(std::fs::read_dir(s.fake.base()).unwrap().count(), 0, "nothing uses any of it, mise included");
+    }
+
+    #[tokio::test]
+    async fn what_a_failed_deploy_downloaded_is_kept_for_the_next_try() {
+        let s = Server::new();
+        let mise = s.fake.base().join(mise_folder());
+        let fail = |id| s.state.db.set_deploy_status(id, status::FAILED).unwrap();
+        // Its build failed.
+        fail(s.deploy("1.1.0").await.0);
+        prune(&s.state).await;
+        assert!(s.fake.folders() == ["node-1.1.0"] && mise.exists());
+        // Only mise got that far.
+        fail(s.deploy("9").await.0);
+        prune(&s.state).await;
+        assert!(s.fake.folders().is_empty() && mise.exists());
+        // The second of two tools did not install.
+        let log = s.state.paths.build_log(s.project, 1);
+        let id = s.state.db.create_deploy(s.project, "main", "test").unwrap();
+        std::fs::create_dir_all(s.state.paths.release_dir(s.project, id)).unwrap();
+        provide(&s.state, s.project, id, &mut plan(), &[node("1.1.0"), node("1.1.1")], &[], &log).await.unwrap_err();
+        fail(id);
+        prune(&s.state).await;
+        assert_eq!(s.fake.folders(), ["node-1.1.0"]);
+    }
+
+    #[tokio::test]
+    async fn a_rust_app_needs_rust_only_when_a_command_runs_cargo() {
+        let s = Server::new();
+        let id = s.state.db.create_deploy(s.project, "main", "test").unwrap();
+        std::fs::create_dir_all(s.state.paths.release_dir(s.project, id)).unwrap();
+        let log = s.state.paths.build_log(s.project, id);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let no_cargo = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/bin/sh", no_cargo.path().join("sh")).unwrap();
+        let env = [("PATH".to_string(), no_cargo.path().display().to_string())];
+        let provide = async |build: &str| {
+            let mut plan = Plan { stack: "rust".into(), build: vec![build.into()], run: RunKind::Command { cmd: "./app".into() }, ..plan() };
+            provide(&s.state, s.project, id, &mut plan, &[], &env, &log).await
+        };
+        provide("curl -fLo app https://example.com/cargo/app").await.unwrap();
+        let e = provide("cd api && cargo build --release").await.unwrap_err().to_string();
+        assert!(e.contains("GitHub Actions"), "{e}");
     }
 
     #[tokio::test]
@@ -682,6 +765,11 @@ pub(crate) mod tests {
         remove_dir(&fake.base().join("python-3.1")).unwrap();
         let e = environment(&state, &p, Path::new("/r"), vec![]).unwrap_err().to_string();
         assert!(e.contains("python-3.1") && e.contains("Deploy again"), "{e}");
+    }
+
+    #[test]
+    fn unfinished_versions_of_node_need_the_library_too() {
+        assert!(needs_libatomic("27.0.0-alpha.0.6.0") && needs_libatomic("25.0.0") && !needs_libatomic("24.24.0"));
     }
 
     #[test]

@@ -9,9 +9,9 @@ use anyhow::{Result, anyhow, bail};
 /// What a repo that names no version gets, and what a range is filled with when it allows it: the
 /// version most packages have ready-made downloads for. Node 24 is a long-term version until April
 /// 2028. Node 26 is the newer one, but needs a system library (`libatomic1`) that a fresh Debian 12
-/// or Ubuntu 24.04 does not have.
+/// or Ubuntu 24.04 does not have. Python packages that were pinned a while ago have no files for 3.14.
 const NODE_DEFAULT: &str = "24";
-const PYTHON_DEFAULT: &str = "3.14";
+const PYTHON_DEFAULT: &str = "3.13";
 
 /// Node's long-term versions by the names `.nvmrc` uses for them, oldest first.
 const NODE_LTS: [(&str, &str); 12] = [
@@ -114,6 +114,10 @@ fn bound(sign: &str, text: &str, python: bool) -> Option<Bound> {
 
 /// Any of these groups, all of the bounds in it. `None` if it is not a range.
 fn parse(range: &str, python: bool) -> Option<Vec<Vec<Bound>>> {
+    // Every bound is compared with every version there is, so a file full of them would take minutes.
+    if range.len() > 500 {
+        return None;
+    }
     range
         .split('|')
         .filter(|group| !group.trim().is_empty())
@@ -235,20 +239,26 @@ mod tests {
     #[test]
     fn python_specifiers_are_read_the_way_python_reads_them() {
         all("python", &[
-            (">=3.10", "3.14.11"),
+            (">=3.10", "3.13.18"),
             (">=3.10,<3.13", "3.12.16"),
-            (">=3.10, <4.0", "3.14.11"),
-            ("~=3.11", "3.14.11"),
+            (">=3.10, <4.0", "3.13.18"),
+            ("~=3.11", "3.13.18"),
             ("~=3.12.1", "3.12.16"),
             ("==3.12.*", "3.12.16"),
             ("==3.12", "3.12.0"),
             ("<=3.12,>=3.11", "3.12.0"),
-            (">=3.13,!=3.14.*", "3.15.3"),
-            ("^3.11", "3.14.11"),
+            (">=3.14,!=3.14.*", "3.15.3"),
+            ("^3.11", "3.13.18"),
             ("3.13", "3.13.18"),
             ("3.14.0rc3", "3.14.0rc3"),
             (">=3.15", "3.15.3"),
         ]);
+    }
+
+    #[test]
+    fn a_range_of_a_million_parts_is_refused_and_not_compared() {
+        let e = pick("node", &">1 ".repeat(1_000_000)).unwrap_err().to_string();
+        assert!(e.contains("does not understand") && e.len() < 400, "{e:.400}");
     }
 
     #[test]

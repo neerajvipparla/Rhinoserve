@@ -8,6 +8,8 @@ use std::path::Path;
 
 /// Each release gets its own environment here, and its programs come first on the `PATH`.
 pub(crate) const VENV: &str = ".venv";
+/// Comes before an install command that somebody else wrote, as a step of its own.
+pub const MAKE_VENV: &str = "python3 -m venv --clear .venv";
 
 const MANIFESTS: [&str; 4] = ["uv.lock", "poetry.lock", "requirements.txt", "pyproject.toml"];
 
@@ -20,7 +22,7 @@ pub(crate) fn pyproject(dir: &Path) -> Result<toml::Value> {
     if !dir.join("pyproject.toml").is_file() {
         return Ok(toml::Value::Table(Default::default()));
     }
-    toml::from_str(&read_regular(&dir.join("pyproject.toml"))?).map_err(|e| anyhow::anyhow!("pyproject.toml: {e}"))
+    toml::from_str(&read_regular(dir, "pyproject.toml")?).map_err(|e| anyhow::anyhow!("pyproject.toml: {e}"))
 }
 
 enum Installer {
@@ -41,7 +43,7 @@ pub(crate) fn python(dir: &Path, start_is_set: bool) -> Result<Plan> {
         // The app runs from its folder, so it need not be a package that can be installed.
         (
             Installer::Poetry,
-            r#"python3 -m venv --clear "${TMPDIR:-/tmp}/poetry" && "${TMPDIR:-/tmp}/poetry/bin/pip" install --quiet 'poetry<3' && POETRY_VIRTUALENVS_IN_PROJECT=true "${TMPDIR:-/tmp}/poetry/bin/poetry" install --only main --no-root --no-interaction"#,
+            r#"python3 -m venv --clear "${TMPDIR:-/tmp}/poetry" && "${TMPDIR:-/tmp}/poetry/bin/pip" install --quiet 'poetry<3' && "${TMPDIR:-/tmp}/poetry/bin/poetry" --version && POETRY_VIRTUALENVS_IN_PROJECT=true "${TMPDIR:-/tmp}/poetry/bin/poetry" install --only main --no-root --no-interaction"#,
         )
     } else if has("requirements.txt") {
         (Installer::Pip, "python3 -m venv --clear .venv && .venv/bin/pip install -r requirements.txt")
@@ -50,13 +52,13 @@ pub(crate) fn python(dir: &Path, start_is_set: bool) -> Result<Plan> {
     } else {
         bail!(
             "pyproject.toml has no [project] table, so Rhino Serve cannot tell what to install. \
-             List the packages your app needs in a requirements.txt file, or set `install` under [build] in rhinoserve.toml"
+             List the packages your app needs in a requirements.txt file, or set both `install` under [build] and `start` under [app] in rhinoserve.toml"
         );
     };
 
     let mut needs: Vec<String> = Vec::new();
     if has("requirements.txt") {
-        needs.extend(requirement_names(dir, "requirements.txt", 5)?);
+        needs.extend(requirement_names(dir)?);
     }
     let listed = project.get("project").and_then(|p| p.get("dependencies")).and_then(|d| d.as_array());
     needs.extend(listed.into_iter().flatten().filter_map(|d| requirement_name(d.as_str()?)));
@@ -137,7 +139,7 @@ fn procfile_web(dir: &Path) -> Result<Option<String>> {
     if !dir.join("Procfile").is_file() {
         return Ok(None);
     }
-    let text = read_regular(&dir.join("Procfile"))?;
+    let text = read_regular(dir, "Procfile")?;
     Ok(text.lines().find_map(|l| l.strip_prefix("web:")).map(|cmd| cmd.trim().to_string()).filter(|cmd| !cmd.is_empty()))
 }
 
@@ -156,9 +158,10 @@ struct Django {
 fn django(dir: &Path) -> Result<Option<Django>> {
     let has = |module: &str, file: &str| dir.join(module.replace('.', "/")).join(file).is_file();
     // `manage.py` names the settings, which are next to it or below: `config.settings.production`.
-    let text = read_regular(&dir.join("manage.py"))?;
+    let text = read_regular(dir, "manage.py")?;
     let settings = text.split("DJANGO_SETTINGS_MODULE").nth(1).and_then(|rest| rest.split(['"', '\'']).nth(2)).unwrap_or_default();
-    let above = std::iter::successors(Some(settings), |m| m.rsplit_once('.').map(|(up, _)| up));
+    // Ten levels are plenty, and a name with a million dots would take all the memory there is.
+    let above = std::iter::successors(Some(settings), |m| m.rsplit_once('.').map(|(up, _)| up)).take(10);
     let mut modules: Vec<String> = above.map(String::from).collect();
     let mut top: Vec<String> = std::fs::read_dir(dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     top.sort();
@@ -175,13 +178,16 @@ fn app_object(dir: &Path, file: &str, class: &str) -> Result<Option<String>> {
     if !dir.join(file).is_file() {
         return Ok(None);
     }
-    let text = read_regular(&dir.join(file))?;
+    let text = read_regular(dir, file)?;
     let name = text.lines().find_map(|line| {
         let (left, right) = line.split_once('=')?;
         // `app: Flask = Flask(__name__)`. Indented: inside a function, where no server can see it.
         let name = left.split(':').next()?.trim_end();
         let called = right.split_once('(')?.0.trim();
-        (is_module(name) && !name.contains('.') && called.rsplit('.').next() == Some(class)).then(|| name.to_string())
+        let called = called.rsplit('.').next().unwrap_or_default();
+        // `app = create_app()` in a `wsgi.py`, with the function in a package of any name.
+        let makes_app = called == class || (class == "Flask" && called == "create_app");
+        (is_module(name) && !name.contains('.') && makes_app).then(|| name.to_string())
     });
     let module = file.trim_end_matches(".py").trim_end_matches("/__init__").replace('/', ".");
     Ok(match name {
@@ -193,12 +199,18 @@ fn app_object(dir: &Path, file: &str, class: &str) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    use super::MAKE_VENV;
     use crate::{detect, tests::{cmd, repo}};
     use rhinoserve_core::config::ProjectConfig;
     use rhinoserve_core::models::Plan;
+    use std::path::Path;
 
     fn plan(files: &[(&str, &str)]) -> Plan {
-        detect(repo(files).path(), &ProjectConfig::default()).unwrap()
+        with_config(files, "")
+    }
+
+    fn with_config(files: &[(&str, &str)], config: &str) -> Plan {
+        detect(repo(files).path(), &rhinoserve_core::config::parse(config).unwrap().0).unwrap()
     }
 
     const MANAGE: (&str, &str) = ("manage.py", "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings.local')\n");
@@ -227,6 +239,8 @@ mod tests {
         assert_eq!(cmd(&p), "gunicorn --bind 127.0.0.1:$PORT --threads 4 app:app");
         let p = plan(&[("requirements.txt", "flask\ngunicorn\n"), ("app/__init__.py", "def create_app():\n    app = Flask(__name__)\n")]);
         assert_eq!(cmd(&p), "gunicorn --bind 127.0.0.1:$PORT --threads 4 'app:create_app()'");
+        let p = plan(&[("requirements.txt", "flask\n"), ("shop/__init__.py", "def create_app():\n"), ("wsgi.py", "from shop import create_app\n\napplication = create_app()\n")]);
+        assert_eq!(cmd(&p), "gunicorn --bind 127.0.0.1:$PORT --threads 4 wsgi:application");
     }
 
     #[test]
@@ -247,7 +261,36 @@ mod tests {
             assert!(install.contains("install --only main --no-root") && install.ends_with("--python .venv/bin/python install uvicorn"), "{install}");
         }
         let e = detect(repo(&[("pyproject.toml", "[tool.black]\n")]).path(), &ProjectConfig::default()).unwrap_err().to_string();
-        assert!(e.contains("requirements.txt") && e.contains("[build]"), "{e}");
+        assert!(e.contains("requirements.txt") && e.contains("[build]") && e.contains("[app]"), "{e}");
+        // What it says to do helps.
+        let p = with_config(&[("pyproject.toml", "[tool.black]\n")], "[build]\ninstall = \"pip install flask\"\n[app]\nstart = \"flask run\"\n");
+        assert_eq!((p.install.as_deref(), p.build, p.path), (Some(MAKE_VENV), vec!["pip install flask".to_string()], vec![".venv/bin".to_string()]));
+    }
+
+    #[test]
+    fn whoever_writes_the_install_command_gets_an_environment_for_it() {
+        let app = [("requirements.txt", "flask\ngunicorn\n"), ("app.py", "app = Flask(__name__)\n")];
+        let steps = |files: &[(&str, &str)], config: &str| {
+            let p = with_config(files, config);
+            assert_eq!(p.path, [".venv/bin"]);
+            let wants = crate::wanted_tools(Path::new("/nowhere"), &p).unwrap();
+            assert!(wants.iter().any(|w| w.tool == "python" && w.system.is_none()), "the server's own Python cannot make one");
+            [p.install.into_iter().collect(), p.build].concat()
+        };
+        let usual = "[build]\ninstall = \"pip install -r requirements.txt\"\n[app]\nstart = \"gunicorn app:app\"\n";
+        assert_eq!(steps(&app, usual), [MAKE_VENV, "pip install -r requirements.txt"]);
+        // The app is in a folder of its own, so this is not seen as a Python app.
+        let below = "[build]\ninstall = \"cd api && pip install -r requirements.txt\"\ncommands = [\"true\"]\n[app]\nstart = \"cd api && gunicorn app:app\"\n";
+        assert_eq!(steps(&[("api/requirements.txt", "flask\n")], below), [MAKE_VENV, "cd api && pip install -r requirements.txt", "true"]);
+        // Commands that make one keep doing that.
+        let own = "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt";
+        assert_eq!(steps(&app, &format!("[build]\ninstall = \"{own}\"\n")), [own]);
+    }
+
+    #[test]
+    fn a_settings_name_with_a_million_parts_does_not_fill_the_memory() {
+        let manage = format!("DJANGO_SETTINGS_MODULE', '{}x'", "x.".repeat(1_000_000));
+        assert_eq!(cmd(&plan(&[("requirements.txt", "django\n"), ("manage.py", &manage), ("site/wsgi.py", "")])), "gunicorn --bind 127.0.0.1:$PORT --threads 4 site.wsgi:application");
     }
 
     #[test]
