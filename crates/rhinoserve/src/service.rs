@@ -869,8 +869,10 @@ pub mod tests {
         for (version, layout) in [("1.0.0", 12), ("2.0.0", 13)] {
             put(&s, &realistic(&s, version, layout), None).unwrap();
         }
-        sql(&s.path(DB), "INSERT INTO users (username, password_hash, created_at) VALUES ('two-weeks-of-work', 'h', 1)");
+        let add = |user: &str| sql(&s.path(DB), &format!("INSERT INTO users (username, password_hash, created_at) VALUES ('{user}', 'h', 1)"));
+        add("two-weeks-of-work");
         swap(&s).unwrap();
+        add("back-on-1"); // so that neither database has all that is in the other
         s
     }
 
