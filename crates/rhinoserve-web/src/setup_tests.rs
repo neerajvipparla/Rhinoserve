@@ -27,6 +27,11 @@ async fn owner_of(state: &AppState) -> Client {
     client.with("cookie", &session(&res).expect("signed in"))
 }
 
+/// A port that Caddy could have. Not 443: on Linux only root may listen there.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
+}
+
 fn stored(state: &AppState) -> Option<String> {
     state.db.get_setting(SETUP_STEP).unwrap()
 }
@@ -161,7 +166,8 @@ async fn the_setup_goes_on_where_it_was_after_a_restart_and_ends_when_it_is_clos
 #[tokio::test]
 async fn the_domain_step_turns_https_on_and_a_failure_is_shown_with_what_was_typed() {
     for works in [true, false] {
-        let state = test_state_with_host(Host::Fake(FakeHost { ports: (0, 8443), no_dns: (!works).into(), ..Default::default() }));
+        let tls = free_port();
+        let state = test_state_with_host(Host::Fake(FakeHost { ports: (0, tls), no_dns: (!works).into(), ..Default::default() }));
         let owner = owner_of(&state).await;
         let res = owner.post("/setup/domain", "domain=dash.example.com&mode=cloudflare&email=me%40example.com").await;
         assert_eq!(location(&res), "/setup");
@@ -175,7 +181,7 @@ async fn the_domain_step_turns_https_on_and_a_failure_is_shown_with_what_was_typ
             page = text(owner.get("/setup").await).await;
         }
         if works {
-            assert!(page.contains("https://dash.example.com:8443") && page.contains("own address"), "{page}");
+            assert!(page.contains(&format!("https://dash.example.com:{tls}")) && page.contains("own address"), "{page}");
             assert_eq!(location(&owner.post("/setup/skip", "step=domain").await), "/setup");
         } else {
             assert!(page.contains("That did not work") && page.contains("dash.example.com does not") && page.contains("value=\"dash.example.com\""), "{page}");
@@ -329,7 +335,8 @@ async fn the_webhook_address_is_the_one_other_machines_can_use() {
     assert_eq!(shown(owner.clone().with("x-forwarded-proto", "https")).await, "https://box.example/hooks/github/1");
 
     // Given a name with HTTPS, that is the address, even for someone looking through a tunnel.
-    let state = test_state_with_host(Host::Fake(FakeHost { ports: (0, 443), ..Default::default() }));
+    let tls = free_port();
+    let state = test_state_with_host(Host::Fake(FakeHost { ports: (0, tls), ..Default::default() }));
     let mut owner = owner_of(&state).await;
     let p = state.db.create_project("api", "/r", "main").unwrap();
     state.db.set_webhook_secret(p, "s").unwrap();
@@ -337,7 +344,8 @@ async fn the_webhook_address_is_the_one_other_machines_can_use() {
     while state.https.progress().running {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    state.https.progress().last.expect("it ran").expect("it worked");
     owner.headers[0].1 = "localhost:8080".into();
     assert!(!unreachable(owner.clone()).await);
-    assert_eq!(shown(owner).await, "https://dash.example.com/hooks/github/1");
+    assert_eq!(shown(owner).await, format!("https://dash.example.com:{tls}/hooks/github/1"));
 }

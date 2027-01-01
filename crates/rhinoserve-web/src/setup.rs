@@ -467,7 +467,7 @@ fn project_step(existing: Option<&Project>, f: &ProjectForm) -> Markup {
             div.card-actions { (next_button(Step::Project, true)) a.btn.ghost href=(format!("/projects/{}", p.id)) { "Its settings" } }
         });
     }
-    card(Some("Your first project"), Some("A project is one app, built from a Git repository. Rhino Serve finds out by itself how to build most Node, Python, Go, Rust and static sites."), markup! {
+    card(Some("Your first project"), Some("A project is one app, built from a Git repository. Rhino Serve finds out by itself how to build most Node, Go and Rust apps and static sites."), markup! {
         form method="post" action="/setup/project" {
             div.field { label for="pr" { "Repository address" }
                 input.input #pr type="text" name="repo_url" value=(routes::safe_to_repeat(&f.repo_url)) placeholder="https://github.com/you/app.git" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="prh" required;
