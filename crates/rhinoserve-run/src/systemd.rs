@@ -148,6 +148,13 @@ impl SystemdRunner {
                 bail!("`{tool}` was not found on PATH");
             }
         }
+        // `systemd-run --wait`, which runs the builds, hears about their end over D-Bus.
+        if !Path::new("/run/dbus/system_bus_socket").exists() {
+            bail!(
+                "the D-Bus system bus is not running, and builds need it; install and start it \
+                 (on Debian and Ubuntu: the `dbus` package), then start Rhino Serve again"
+            );
+        }
         if root.to_string_lossy().contains(char::is_whitespace) {
             bail!("the data directory must not contain whitespace when running under systemd");
         }

@@ -215,6 +215,13 @@ http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve
 PY
 
 clean_machine
+
+echo "a machine without D-Bus"
+no_dbus() { timeout 20 unshare --mount sh -c 'mount -t tmpfs none /run/dbus && exec "$@"' sh "$@" 2>&1 || true; }
+check "(precondition) systemd-run cannot wait for a unit there" has 'Failed to connect' <<<"$(no_dbus systemd-run --wait --quiet true)"
+check "the server does not start there, and says what is missing" has 'the D-Bus system bus is not running' \
+  <<<"$(no_dbus "$BIN" --data-dir "$WORK/no-dbus" serve --bind "127.0.0.1:$PORT" --no-repos-dir)"
+
 sign_up "$DATA"
 
 echo "nothing a build starts outlives it"
@@ -496,6 +503,18 @@ D=$(deploy "$B"); goes_live "$D"
 L="$DATA/projects/$B/logs/build-$D.log"
 check "a very long build log is cut to size ($(stat -c %s "$L") bytes)" [ "$(stat -c %s "$L")" -le $((10 * 1024 * 1024)) ]
 for line in THE-START 'the middle of this log was cut' THE-END 'new release is live'; do check "it still has: $line" has "$line" <"$L"; done
+
+echo "old releases and logs do not pile up"
+M=$(create many)
+kept() { [ "$(ls "$DATA/projects/$M/releases" | wc -l) $(ls "$DATA/projects/$M/logs" | grep -c '^build-')" = "$1" ]; }
+for n in $(seq 1 12); do
+  case $n in
+    5|12) build_with many <<<'exit 3'; D=$(deploy "$M"); wait_status "$D" failed ;;
+    *) build_with many <<<'true'; D=$(deploy "$M"); goes_live "$D" ;;
+  esac
+done
+check "12 deploys, 2 of them failed, leave 3 releases and 10 build logs" soon kept "3 10"
+check "and the app still answers" has ok <<<"$(via many /)"
 
 echo "secrets arrive as they are"
 python3 - "$WORK/secrets.json" <<'PY'

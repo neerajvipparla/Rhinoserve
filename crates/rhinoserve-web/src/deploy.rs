@@ -249,7 +249,7 @@ async fn run(
         return;
     };
     let lock = state.project_lock(project_id);
-    let _guard = match lock.try_lock() {
+    let guard = match lock.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
             append_log(&log, "waiting for this project's previous deploy, rollback or stop to finish");
@@ -263,12 +263,11 @@ async fn run(
             Ok(()) => crate::alerts::notify_deploy(&state, project_id, deploy_id, None),
             Err(e) => fail(&state, project_id, deploy_id, &format!("{e:#}")).await,
         }
-        // If something else has the project by now, it is left to the next deploy, rollback or start.
-        if let Ok(guard) = state.project_lock(project_id).try_lock() {
-            prune(&state, project_id, &guard).await;
-        }
     }
+    // Over, so it can no longer be cancelled: that would let go of the project with files still being
+    // deleted.
     take_task(&state, deploy_id);
+    prune(&state, project_id, &guard).await;
 }
 
 /// Record that a deploy failed, tell people, and clean up after it.
@@ -1372,6 +1371,57 @@ mod tests {
         assert_eq!(deploy_row(&state, d).status, status::FAILED);
         assert!(release.exists(), "the proxy starts only after this, and apps are down until then");
         until("they are gone", || !release.exists()).await;
+    }
+
+    #[tokio::test]
+    async fn every_deploy_clears_out_what_older_ones_left() {
+        let state = test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken");
+        let repo = site(&format!("test ! -e {}", broken.display()));
+        let p = project(&state, "api", &repo);
+        let count = |dir: PathBuf, prefix: &str| {
+            std::fs::read_dir(dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(prefix)).count()
+        };
+        // A deploy is over when it lets go of the project.
+        let kept = async || {
+            drop(state.project_lock(p).lock().await);
+            (count(state.paths.project_dir(p).join("releases"), ""), count(state.paths.logs_dir(p), "build-"))
+        };
+        let (most_releases, most_logs) = (KEEP_RELEASES, KEEP_LOGS as usize);
+
+        let mut live = 0;
+        for n in 1..=12 {
+            let fails = n == 3 || n > 6; // going live takes a second, failing does not
+            if fails { std::fs::write(&broken, "").unwrap() } else { let _ = std::fs::remove_file(&broken); }
+            let d = trigger(&state, p, "test").await.unwrap();
+            assert_eq!(finished(&state, d).await.status, if fails { status::FAILED } else { status::LIVE }, "deploy {n}");
+            live += usize::from(!fails);
+            assert_eq!(kept().await, (live.min(most_releases), n.min(most_logs)), "after deploy {n}");
+        }
+
+        // One that is cancelled while it waits for the project leaves the next one to go on as usual.
+        std::fs::remove_file(&broken).unwrap();
+        let waits = |d| log_of(&state, p, d).contains("waiting for this project's previous deploy");
+        let lock = state.project_lock(p);
+        let guard = lock.lock().await;
+        let (cancelled, next) = (trigger(&state, p, "test").await.unwrap(), trigger(&state, p, "test").await.unwrap());
+        until("the first waits", || waits(cancelled)).await;
+        cancel_deploy(&state, p, cancelled).await.unwrap();
+        until("the second waits", || waits(next)).await;
+        drop(guard);
+        assert_eq!(finished(&state, next).await.status, status::LIVE);
+        assert_eq!(deploy_row(&state, cancelled).status, status::CANCELLED);
+        assert_eq!(kept().await, (most_releases, most_logs));
+
+        // Nor does one that waits bring anything back when the project is deleted.
+        let guard = lock.lock().await;
+        let last = trigger(&state, p, "test").await.unwrap();
+        until("it waits", || waits(last)).await;
+        let (deleted, ()) = tokio::join!(delete_project(&state, p), async { drop(guard) });
+        deleted.unwrap();
+        assert!(state.db.get_deploy(last).unwrap().is_none() && state.deploy_tasks.lock().unwrap().is_empty());
+        assert!(!state.paths.project_dir(p).exists());
     }
 
     #[tokio::test]
