@@ -2,7 +2,7 @@
 //! The work itself is in [`crate::https`] and [`crate::domaincheck`].
 
 use crate::domaincheck::{self, Dns, Finding, Level, Probe};
-use crate::https::{self, Mode, View};
+use crate::https::{self, Mode, Settings, View};
 use crate::routes::{AppError, AuthUser, ClientIp, Res, html, html_status};
 use crate::state::AppState;
 use crate::ui::{Nav, alert, badge, card, card_flush, icon, page, page_head};
@@ -92,7 +92,7 @@ pub async fn enable(State(state): State<AppState>, AuthUser(user): AuthUser, Cli
         }
     };
     let Some(mode) = Mode::parse(&f.mode) else {
-        return refuse("choose how visitors reach this server".into()).await;
+        return refuse("Choose how visitors reach this server".into()).await;
     };
     let email = Some(f.email.trim().to_string()).filter(|e| !e.is_empty());
     let dashboard = f.dashboard.trim();
@@ -151,7 +151,7 @@ pub async fn check(State(state): State<AppState>, AuthUser(user): AuthUser, Form
     let domain = f.domain.trim().to_ascii_lowercase();
     // Only names rhinoserve serves: this is a check of this server, not a way to make it fetch anything.
     if !known_domains(&state)?.iter().any(|(d, _)| *d == domain) {
-        let page = render(&state, &user, Some("that is not one of this server's domains"), None, None).await?;
+        let page = render(&state, &user, Some("That is not one of this server's domains. Add it on a project's page first."), None, None).await?;
         return Ok(html_status(StatusCode::BAD_REQUEST, page));
     }
     let result = run_check(&state, &domain).await;
@@ -209,6 +209,32 @@ fn dns_text(d: &Dns) -> String {
     }
 }
 
+/// How visitors reach this server, and an address for Let's Encrypt.
+pub(crate) fn mode_fields(settings: &Settings) -> Markup {
+    html! {
+        fieldset.field {
+            legend { "How do visitors reach this server?" }
+            div.stack style="margin-top:8px" {
+                @for (mode, text) in [
+                    (Mode::LetsEncrypt, "Your DNS points straight at this server. Needs ports 80 and 443 open to the internet."),
+                    (Mode::Cloudflare, "Your DNS record is proxied through Cloudflare (orange cloud). In Cloudflare, set SSL/TLS to Full or Full (strict)."),
+                    (Mode::Internal, "Certificates from Caddy's own private authority. Browsers will not trust them until you do: for testing and private networks."),
+                ] {
+                    label style="display:flex;gap:10px;align-items:flex-start;cursor:pointer" {
+                        input type="radio" name="mode" value=(mode.as_str()) checked[mode == settings.mode] style="margin-top:4px;width:auto;height:auto";
+                        span { strong { (mode.label()) } br; span.muted { (text) } }
+                    }
+                }
+            }
+        }
+        div.field {
+            label for="em" { "Email for certificate notices (optional)" }
+            input.input #em type="email" name="email" placeholder="you@example.com" autocomplete="off" value=(settings.email.clone().unwrap_or_default());
+            p.help { "Let's Encrypt writes to it only if a certificate is about to expire and cannot be renewed." }
+        }
+    }
+}
+
 pub fn view(d: &PageData) -> Markup {
     let v = d.v;
     let (http_port, https_port) = v.ports;
@@ -262,26 +288,7 @@ pub fn view(d: &PageData) -> Markup {
                         (alert("destructive", why))
                     }
                     form method="post" action="/https/enable" {
-                        div.field {
-                            label { "How do visitors reach this server?" }
-                            div.stack style="margin-top:8px" {
-                                @for (mode, text) in [
-                                    (Mode::LetsEncrypt, "Your DNS points straight at this server. Needs ports 80 and 443 open to the internet."),
-                                    (Mode::Cloudflare, "Your DNS record is proxied through Cloudflare (orange cloud). In Cloudflare, set SSL/TLS to Full or Full (strict)."),
-                                    (Mode::Internal, "Certificates from Caddy's own private authority. Browsers will not trust them until you do: for testing and private networks."),
-                                ] {
-                                    label style="display:flex;gap:10px;align-items:flex-start;cursor:pointer" {
-                                        input type="radio" name="mode" value=(mode.as_str()) checked[mode == Mode::LetsEncrypt] style="margin-top:4px;width:auto;height:auto";
-                                        span { strong { (mode.label()) } br; span.muted { (text) } }
-                                    }
-                                }
-                            }
-                        }
-                        div.field {
-                            label for="em" { "Email for certificate notices (optional)" }
-                            input.input #em type="email" name="email" placeholder="you@example.com" autocomplete="off" value=(v.settings.email.clone().unwrap_or_default());
-                            p.help { "Let's Encrypt writes to it only if a certificate is about to expire and cannot be renewed." }
-                        }
+                        (mode_fields(&v.settings))
                         @if v.dashboard.is_none() {
                             div.field {
                                 label for="dh" { "Dashboard address (optional)" }
@@ -315,7 +322,7 @@ pub fn view(d: &PageData) -> Markup {
                         }
                     }
                     @if let Some(name) = &v.dashboard {
-                        form method="post" action="/https/dashboard" onsubmit="return confirm('Remove the address? If you opened this page through it, you need another way in, such as SSH.')" {
+                        form method="post" action="/https/dashboard" onsubmit="return confirm('Remove the address of this dashboard? If you opened this page through it, you need another way in, such as SSH.')" {
                             input type="hidden" name="name" value="";
                             button.btn.outline type="submit" disabled[v.running_job] { "Remove " (name) }
                         }
@@ -372,7 +379,7 @@ pub fn view(d: &PageData) -> Markup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::https::{FakeHost, Host, Settings};
+    use crate::https::{FakeHost, Host};
     use crate::state::test_state_with_host;
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -475,7 +482,7 @@ mod tests {
         let u = user(&s);
         let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "bogus".into(), email: String::new(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        assert!(body(r).await.contains("choose how visitors reach this server"));
+        assert!(body(r).await.contains("Choose how visitors reach this server"));
         let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: "not an email".into(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert!(body(r).await.contains("does not look like an email"));

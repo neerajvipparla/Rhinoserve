@@ -7,6 +7,14 @@ use crate::util::now;
 use anyhow::{Result, bail};
 use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
 
+/// The one-time link to the web setup: the hash of its code, a space, and when its time is up.
+const SETUP_LINK: &str = "setup.link";
+/// How far the web setup has come. Absent on a server that was not set up through it, and once it is
+/// finished.
+pub const SETUP_STEP: &str = "setup.step";
+const UPSERT_SETTING: &str = "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                              ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+
 const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at,\
     webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
     preview_inherit_env,doppler_token,doppler_preview_token,\
@@ -154,6 +162,21 @@ fn still_current(tx: &Conn, user_id: i64, checked: &str) -> Result<()> {
     }
 }
 
+fn insert_user(tx: &Conn, username: &str, password_hash: &str) -> Result<i64> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = lower(?1))",
+        [username],
+        |r| r.get(0),
+    )?;
+    if exists {
+        bail!("user `{username}` already exists");
+    }
+    Ok(tx.insert_id(
+        "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
+        params![username, password_hash, now()],
+    )?)
+}
+
 fn insert_session(c: &Conn, token_hash: &str, user_id: i64, ttl_secs: i64) -> Result<()> {
     let t = now();
     c.execute("DELETE FROM sessions WHERE expires_at < ?1", [t])?;
@@ -183,18 +206,58 @@ impl Db {
 
     pub fn create_user(&self, username: &str, password_hash: &str) -> Result<i64> {
         self.with(|c| {
-            let exists: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = lower(?1))",
-                [username],
-                |r| r.get(0),
-            )?;
-            if exists {
-                bail!("user `{username}` already exists");
-            }
-            Ok(c.insert_id(
-                "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
-                params![username, password_hash, now()],
-            )?)
+            c.transaction(|tx| {
+                // Someone may be claiming the setup link right now: see `claim_setup_link`.
+                tx.execute("DELETE FROM settings WHERE key = ?1", [SETUP_LINK])?;
+                insert_user(tx, username, password_hash)
+            })
+        })
+    }
+
+    // ---- the first owner, through the web ----
+
+    /// Make this the setup link, in place of any earlier one. Only the hash of its code is kept.
+    /// `false`: someone has an account already, so there is nothing to set up.
+    pub fn set_setup_link(&self, code_hash: &str, ttl_secs: i64) -> Result<bool> {
+        if self.user_count()? > 0 {
+            return Ok(false);
+        }
+        self.set_setting(SETUP_LINK, &format!("{code_hash} {}", now() + ttl_secs))?;
+        Ok(true)
+    }
+
+    /// The stored setup link, if `code_hash` is its code and its time is not up.
+    fn setup_link(&self, code_hash: &str) -> Result<Option<String>> {
+        Ok(self.get_setting(SETUP_LINK)?.filter(|link| {
+            let (hash, ends) = link.split_once(' ').unwrap_or_default();
+            crate::auth::same(hash, code_hash) && ends.parse().is_ok_and(|ends: i64| ends > now())
+        }))
+    }
+
+    pub fn setup_link_fits(&self, code_hash: &str) -> Result<bool> {
+        Ok(self.setup_link(code_hash)?.is_some())
+    }
+
+    /// Use the setup link up and create the owner. `None`: the link is not good, or no longer.
+    /// `step` is where the rest of the setup starts; see [`SETUP_STEP`].
+    pub fn claim_setup_link(&self, code_hash: &str, username: &str, password_hash: &str, step: &str) -> Result<Option<i64>> {
+        let Some(link) = self.setup_link(code_hash)? else { return Ok(None) };
+        self.with(|c| {
+            c.transaction(|tx| {
+                // The link is taken before anything else. So of two people with the same link, or one
+                // of them and `rhinoserve init`, the second waits here and then finds nothing to take.
+                if tx.execute("DELETE FROM settings WHERE key = ?1 AND value = ?2", params![SETUP_LINK, link])? != 1 {
+                    return Ok(None);
+                }
+                if tx.query_row("SELECT COUNT(*) FROM users", (), |r| r.get::<i64>(0))? > 0 {
+                    return Ok(None);
+                }
+                let id = insert_user(tx, username, password_hash)?;
+                // In here too: an owner whose browser never saw the answer goes on with the setup
+                // after signing in.
+                tx.execute(UPSERT_SETTING, params![SETUP_STEP, step])?;
+                Ok(Some(id))
+            })
         })
     }
 
@@ -388,7 +451,7 @@ impl Db {
                     |r| r.get(0),
                 )?;
                 if taken {
-                    bail!("you already have a token called `{name}`");
+                    bail!("you already have a token called `{name}`. Pick another name, or revoke the old one first");
                 }
                 Ok(tx.insert_id(
                     "INSERT INTO api_tokens (user_id, name, token_hash, project_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -444,7 +507,7 @@ impl Db {
                 |r| r.get(0),
             )?;
             if exists {
-                bail!("a project named `{name}` already exists");
+                bail!("a project named `{name}` already exists. Pick another name");
             }
             Ok(c.insert_id(
                 "INSERT INTO projects (name, repo_url, branch, created_at, memory_limit_mb) VALUES (?1,?2,?3,?4,?5)",
@@ -510,7 +573,7 @@ impl Db {
                 |r| r.get(0),
             )?;
             if taken {
-                bail!("a project named `{name}` already exists");
+                bail!("a project named `{name}` already exists. Pick another name");
             }
             Ok(c.insert_id(
                 "INSERT INTO projects (name, repo_url, branch, auto_deploy, parent_id, created_at)
@@ -550,7 +613,7 @@ impl Db {
                         )
                         .optional()?;
                     if let Some(owner) = owner {
-                        bail!("port {port} is already the public port of project `{owner}`");
+                        bail!("port {port} is already the public port of project `{owner}`. Pick another port");
                     }
                 }
                 tx.execute("UPDATE projects SET public_port = ?2 WHERE id = ?1", params![id, port])?;
@@ -1191,11 +1254,7 @@ impl Db {
             false => value.to_string(),
         };
         self.with(|c| {
-            c.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )?;
+            c.execute(UPSERT_SETTING, params![key, value])?;
             Ok(())
         })
     }
@@ -1275,7 +1334,7 @@ impl Db {
                         )
                         .optional()?;
                     if let Some(owner) = owner {
-                        bail!("domain `{d}` is already used by project `{owner}`");
+                        bail!("domain `{d}` is already used by project `{owner}`. Remove it there first");
                     }
                     tx.execute(
                         "INSERT INTO domains (domain, project_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
@@ -1490,6 +1549,68 @@ mod tests {
 
         db.delete_project(p).unwrap();
         assert!(db.get_deploy(d1).unwrap().is_none(), "deploys cascade");
+    }
+
+    #[test]
+    fn a_setup_link_makes_one_owner_and_only_while_there_is_none() {
+        let db = Db::open_test().unwrap();
+        assert!(!db.setup_link_fits("").unwrap(), "no link, so no code fits");
+        assert!(db.set_setup_link("first", 60).unwrap());
+        assert!(db.set_setup_link("second", 60).unwrap());
+        assert!(!db.setup_link_fits("first").unwrap(), "a new link replaces the old one");
+        assert!(!db.setup_link_fits("").unwrap() && !db.setup_link_fits("secon").unwrap());
+        assert_eq!(db.claim_setup_link("first", "x", "h", "domain").unwrap(), None);
+        assert!(db.setup_link_fits("second").unwrap(), "a wrong code does not use it up");
+
+        assert!(db.set_setup_link("late", -1).unwrap());
+        assert!(!db.setup_link_fits("late").unwrap(), "its time is up");
+        assert_eq!(db.claim_setup_link("late", "x", "h", "domain").unwrap(), None);
+        assert_eq!(db.get_setting(SETUP_STEP).unwrap(), None);
+
+        assert!(db.set_setup_link("good", 60).unwrap());
+        let id = db.claim_setup_link("good", "owner", "h", "domain").unwrap();
+        assert_eq!(db.user_by_name("owner").unwrap().map(|(u, _)| u.id), id);
+        assert_eq!(db.get_setting(SETUP_STEP).unwrap().as_deref(), Some("domain"));
+        assert_eq!(db.claim_setup_link("good", "other", "h", "domain").unwrap(), None, "it works once");
+        assert!(!db.set_setup_link("more", 60).unwrap(), "an owner exists");
+        assert_eq!(db.user_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn creating_a_user_on_the_command_line_ends_the_setup_link() {
+        let db = Db::open_test().unwrap();
+        db.set_setup_link("code", 60).unwrap();
+        db.create_user("admin", "h").unwrap();
+        assert_eq!(db.claim_setup_link("code", "stranger", "h", "domain").unwrap(), None);
+        // Even if a link was made in the same moment as the user.
+        db.set_setting(SETUP_LINK, &format!("code {}", now() + 60)).unwrap();
+        assert_eq!(db.claim_setup_link("code", "stranger", "h", "domain").unwrap(), None);
+        assert_eq!(db.user_count().unwrap(), 1);
+    }
+
+    /// Several processes on one file, which is what the server and `rhinoserve init` are.
+    #[test]
+    fn many_claims_at_once_make_one_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..10 {
+            let path = dir.path().join(format!("{round}.db"));
+            Db::open(&path).unwrap().set_setup_link("code", 60).unwrap();
+            let start = std::sync::Barrier::new(6);
+            let owners: usize = std::thread::scope(|s| {
+                let claims: Vec<_> = (0..6)
+                    .map(|i| {
+                        let (path, start) = (&path, &start);
+                        s.spawn(move || {
+                            let db = Db::open(path).unwrap();
+                            start.wait();
+                            db.claim_setup_link("code", &format!("user{i}"), "h", "domain").unwrap().is_some()
+                        })
+                    })
+                    .collect();
+                claims.into_iter().map(|c| usize::from(c.join().unwrap())).sum()
+            });
+            assert_eq!((owners, Db::open(&path).unwrap().user_count().unwrap()), (1, 1), "round {round}");
+        }
     }
 
     #[test]
