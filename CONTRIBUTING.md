@@ -15,12 +15,29 @@ target/debug/rhinoserve --dev serve --proxy-bind 127.0.0.1:8081     # dashboard 
 
 `--dev` keeps its data in `./.rhinoserve` and runs apps as plain processes, without users or sandbox.
 
+## Layout
+
+| Crate | Job |
+|---|---|
+| [`rhinoserve`](crates/rhinoserve) | The binary: CLI and server entry point |
+| [`rhinoserve-core`](crates/rhinoserve-core) | Config, models, the store (SQLite and PostgreSQL), migrations |
+| [`rhinoserve-build`](crates/rhinoserve-build) | Stack detection and build plans |
+| [`rhinoserve-run`](crates/rhinoserve-run) | The systemd runner, the dev supervisor, health checks, static sites |
+| [`rhinoserve-proxy`](crates/rhinoserve-proxy) | Host router, rate limiting, request metrics |
+| [`rhinoserve-web`](crates/rhinoserve-web) | Dashboard, JSON API, webhooks, deploy engine, monitor, alerts |
+| [`rhinoserve-bench`](crates/rhinoserve-bench) | HTTP load generator and stand-in app used by the benchmark scripts |
+
+The dashboard is server-rendered ([maud](https://maud.lambda.xyz)) with one embedded stylesheet and very
+little JavaScript, so there is no Node build step. The design is in [docs/DESIGN.md](docs/DESIGN.md).
+
 ## Test
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/smoke.sh                 # end to end in dev mode; needs node, npm, python3 and lsof
+scripts/loadtest.sh              # proxy, rate limit and resource behaviour under load
+scripts/bench.sh [label]         # throughput and resource numbers
 ```
 
 - The same tests run on PostgreSQL if `RHINOSERVE_TEST_DATABASE_URL` names one, for example
