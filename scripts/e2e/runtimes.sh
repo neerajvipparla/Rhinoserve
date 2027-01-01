@@ -109,7 +109,7 @@ LAST="" # the deploy that `live` or `refused` made
 live() { # project
   LAST=$(deploy "$1")
   local s; s=$(ended "$LAST")
-  [ "$s" = live ] || fail "deploy $LAST of project $1 is $s: $(error_of "$LAST")"
+  [ "$s" = live ] || { say_failed "deploy $LAST of project $1 is $s: $(error_of "$LAST")"; build_log "$1" "$LAST" | tail -c 3000; }
 }
 answers()  { # description app expected
   local said; said=$(via "$2" /)
