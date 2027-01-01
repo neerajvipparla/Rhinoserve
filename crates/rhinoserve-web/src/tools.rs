@@ -22,7 +22,7 @@ use rhinoserve_run::{BuildStep, StepEnd, ToolStep, stats};
 use sha2::{Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
@@ -232,13 +232,6 @@ impl Job<'_> {
         self.base.join("output")
     }
 
-    /// Made here, because a file that systemd makes for a unit's output can be written by everyone.
-    fn new_output(&self) -> Result<PathBuf> {
-        remove_dir(&self.output())?;
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(self.output())?;
-        Ok(self.output())
-    }
-
     fn read_output(&self) -> Result<String> {
         let mut text = Vec::new();
         std::fs::File::open(self.output())?.take(1 << 20).read_to_end(&mut text)?;
@@ -254,6 +247,7 @@ impl Job<'_> {
         // Not in the release: there, `go` and `pnpm` would switch to the version it names.
         let ask = |p: &&str| format!("echo \"{p}=$({p} {} 2>/dev/null </dev/null)\"", if *p == "go" { "version" } else { "--version" });
         let script = format!("cd / && {}", programs.iter().map(ask).collect::<Vec<_>>().join(" && "));
+        remove_dir(&self.output())?;
         let step = BuildStep {
             deploy: self.deploy,
             project,
@@ -261,7 +255,7 @@ impl Job<'_> {
             script,
             first: true,
             env: [env, &[("CI".into(), "1".into()), ("GOTOOLCHAIN".into(), "local".into())]].concat(),
-            log: self.new_output()?,
+            log: self.output(),
             timeout: ASK_TIMEOUT,
         };
         self.state.runner.run_build_step(step).await.context("looking for installed tools")?;
@@ -326,10 +320,11 @@ impl Job<'_> {
         self.mise_is_there().await?;
         let folder = self.base.join("list");
         self.new_folder(&folder)?;
+        remove_dir(&self.output())?;
         // A version that is named exactly may be from today. For a range, mise leaves out what was
         // published in the last day: a hijacked package is usually noticed by then.
         let age = if stable(w.range.trim_start_matches('v')).is_some() { "0s" } else { "24h" };
-        let end = self.mise(&folder, &["ls-remote", source(w)], &self.new_output()?, ASK_TIMEOUT, age).await?;
+        let end = self.mise(&folder, &["ls-remote", source(w)], &self.output(), ASK_TIMEOUT, age).await?;
         remove_dir(&folder)?;
         let text = self.read_output()?;
         let versions = versions_in(&text);
@@ -379,7 +374,8 @@ impl Job<'_> {
     /// that looks complete with empty files in it.
     async fn complete(&self, folder: &Path) -> Result<()> {
         remove_dir(&folder.join("work"))?;
-        // Whatever the archives say. `chmod -R` does not follow links, and nothing of the installer's runs any more.
+        // Only root may change a tool, whatever mise made of its files. `chmod -R` does not follow links, and
+        // nothing of the installer's runs any more.
         for (program, option) in [("chmod", ["-R", "go-w"].as_slice()), ("sync", ["-f"].as_slice())] {
             let done = Command::new(program).args(option).arg(folder).kill_on_drop(true).status().await.with_context(|| format!("running `{program}`"))?;
             if !done.success() {
@@ -593,8 +589,7 @@ pub(crate) mod tests {
         assert_eq!(plan_a.path, [dir.join("tool/bin").to_string_lossy()]);
         assert!(is_complete(&dir) && !dir.join("work").exists(), "open to everyone, and the download is gone");
         let mode = |p: PathBuf| std::fs::metadata(p).unwrap().mode() & 0o777;
-        assert_eq!(mode(dir.join("tool/bin/node")), 0o755, "nobody else can change it, whatever the archive said");
-        assert_eq!(mode(s.fake.base().join("output")), 0o600);
+        assert_eq!(mode(dir.join("tool/bin/node")), 0o755, "nobody else can change it, whatever mise made of it");
         s.state.db.promote_deploy(s.project, a).unwrap();
         let (b, plan_b, _) = s.deploy("^1.1").await;
         assert!(plan_b.unwrap().path[0].contains("node-1.2.0"), "the newest that fits");

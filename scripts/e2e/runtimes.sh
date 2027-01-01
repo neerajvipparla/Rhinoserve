@@ -199,6 +199,12 @@ check "nor can its user outside the sandbox" eval '! as_app "echo x >>$NODE_BIN"
 check "that user can read and run them" as_app "$NODE_BIN --version >/dev/null"
 OPEN=$(find "$TOOLS" -perm /022 ! -type l | head -5)
 check "nothing in there is writable for others $OPEN" [ -z "$OPEN" ]
+# What mise leaves open when Rhino Serve does not close it afterwards.
+RAW=$(mktemp -d /var/tmp/rhinoserve-e2e.XXXXXX); chown rhinoserve-tools "$RAW"
+(cd / && umask 022 && setpriv --reuid rhinoserve-tools --regid rhinoserve-tools --clear-groups env -i HOME="$RAW" PATH=/usr/bin:/bin MISE_NO_CONFIG=1 MISE_YES=1 \
+  MISE_NODE_COMPILE=false MISE_NODE_NPM_SHIM=false "$(ls "$TOOLS"/mise-*/mise)" install-into node@22.24.0 "$RAW/tool" >"$WORK/raw.log" 2>&1) || tail -3 "$WORK/raw.log"
+echo "  (from mise itself: $(cd "$RAW" && find tool -perm /022 ! -type l -printf '%m %p  ' | head -c 600))"
+rm -rf "$RAW"
 check "the folders are root's" eval '[ "$(stat -c "%U %a" "$TOOLS" "$TOOLS"/node-22* | sort -u)" = "root 755" ]'
 check "nobody can log in as the installer's user" eval 'getent shadow rhinoserve-tools | grep -q ":1:$"'
 
