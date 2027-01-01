@@ -43,6 +43,11 @@ pub fn sha256_hex(input: &str) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }
 
+/// Whether two texts are the same, in a time that does not tell where they differ.
+pub fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
 pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
@@ -148,6 +153,14 @@ impl PasswordGate {
     pub async fn hash(&self, ip: &str, password: String) -> Result<Result<String>, Busy> {
         self.run(ip, move || hash_password(&password)).await
     }
+}
+
+/// What to tell someone about a user name that will not do.
+pub fn check_username(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("the user name must be 1 to 64 characters long, without spaces");
+    }
+    Ok(())
 }
 
 /// What to tell someone about a new password that will not do.

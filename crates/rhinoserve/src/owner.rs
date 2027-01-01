@@ -8,7 +8,9 @@ use rhinoserve_core::auth;
 use rhinoserve_core::db::Db;
 use rhinoserve_core::models::User;
 use rhinoserve_core::secrets::{KeyFit, SecretKey};
+use rhinoserve_web::{domaincheck, setup, ui};
 use std::io::{IsTerminal, Read};
+use std::net::SocketAddr;
 use std::path::Path;
 
 #[derive(Subcommand)]
@@ -46,6 +48,33 @@ pub enum KeyCommand {
         #[arg(long)]
         key_is_lost: bool,
     },
+}
+
+/// Make a new setup link, and say how to open it safely. Its code is a secret until it is used, so
+/// the text is for the owner's terminal and never for a log.
+pub fn setup_link(db: &Db, bind: SocketAddr) -> Result<String> {
+    let code = auth::new_token();
+    if !db.set_setup_link(&auth::sha256_hex(&code), setup::LINK_TTL)? {
+        bail!("this server is set up already, so there is no setup link. Forgot your password? Run: rhinoserve user reset-password --username <name>");
+    }
+    let address = domaincheck::own_public_address().map_or_else(|| "<this server's address>".into(), |ip| ip.to_string());
+    let port = bind.port();
+    let mut text = format!(
+        "Set up Rhino Serve in your browser. This link makes the first account: it works once, in the next hour, so do not share it.\n\n\
+         1. On your own computer, open a terminal, run this, and leave it open:\n\n     {}\n\n\
+         2. Then open this in a browser on the same computer:\n\n     http://localhost:{port}/setup#{code}\n\n\
+         Why SSH: this server has no HTTPS yet, and SSH encrypts what you type. The setup can turn HTTPS on.",
+        ui::ssh_tunnel(bind, &address)
+    );
+    if !bind.ip().is_loopback() {
+        let host = if bind.ip().is_unspecified() { address } else { bind.ip().to_string() };
+        let host = if host.contains(':') { format!("[{host}]") } else { host };
+        text.push_str(&format!(
+            "\n\nWithout SSH, only on a network you trust:\n\n     http://{host}:{port}/setup#{code}\n\n\
+             That is not encrypted: anyone between you and the server can read your password, or take the link first."
+        ));
+    }
+    Ok(text)
 }
 
 pub fn user(db: &Db, command: UserCommand) -> Result<()> {
@@ -161,4 +190,31 @@ pub fn clear_unreadable(db: &Db, path: &Path, delete: bool, key_is_lost: bool) -
         bail!("nothing was removed, because --key-is-lost was not given");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_setup_link_is_offered_through_ssh_first_and_in_the_open_only_with_a_warning() {
+        let db = Db::open_in_memory().unwrap();
+        let text = setup_link(&db, "127.0.0.1:8080".parse().unwrap()).unwrap();
+        assert!(text.contains("ssh -L 8080:127.0.0.1:8080 root@") && !text.contains("not encrypted"), "{text}");
+        let code = text.split("http://localhost:8080/setup#").nth(1).unwrap().split_whitespace().next().unwrap();
+        assert!(code.len() == 64 && db.setup_link_fits(&auth::sha256_hex(code)).unwrap());
+        assert!(!db.setup_link_fits(code).unwrap(), "only the hash is stored");
+
+        let text = setup_link(&db, "0.0.0.0:9000".parse().unwrap()).unwrap();
+        assert!(!db.setup_link_fits(&auth::sha256_hex(code)).unwrap(), "a new link replaces the old one");
+        let (ssh, open) = text.split_once("Without SSH").unwrap();
+        assert!(ssh.contains("ssh -L 9000:127.0.0.1:9000") && ssh.contains("http://localhost:9000/setup#"), "{text}");
+        assert!(open.contains(":9000/setup#") && open.contains("not encrypted"), "{text}");
+        // An address of its own cannot be reached at 127.0.0.1, not even on the server.
+        let text = setup_link(&db, "[fd00::5]:8080".parse().unwrap()).unwrap();
+        assert!(text.contains("ssh -L 8080:[fd00::5]:8080") && text.contains("http://[fd00::5]:8080/setup#"), "{text}");
+
+        db.create_user("admin", "h").unwrap();
+        assert!(setup_link(&db, "127.0.0.1:8080".parse().unwrap()).unwrap_err().to_string().contains("set up already"));
+    }
 }

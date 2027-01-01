@@ -60,7 +60,7 @@ pub async fn page_get(State(state): State<AppState>, AuthUser(user): AuthUser) -
 
 // ---------- password ----------
 
-fn password_field(id: &str, label: &str, name: &str, autocomplete: &str) -> Markup {
+pub(crate) fn password_field(id: &str, label: &str, name: &str, autocomplete: &str) -> Markup {
     markup! {
         div.field { label for=(id) { (label) } input.input id=(id) type="password" name=(name) autocomplete=(autocomplete) required; }
     }
@@ -279,7 +279,7 @@ fn tokens_card(tokens: &[ApiToken], projects: &[Project]) -> Markup {
     };
     markup! {
         (card_flush("API tokens", markup! {}, markup! {
-            @if tokens.is_empty() { (empty("No tokens yet. A token lets a script or the command line use this server as you.")) } @else {
+            @if tokens.is_empty() { (empty("No tokens yet. A token lets a script or the command line use this server as you. Create one below.")) } @else {
                 div.table-wrap { table {
                     thead { tr { th { "Name" } th { "Can use" } th { "Last used" } th { "Expires" } th {} } }
                     tbody { @for t in tokens { tr {
@@ -293,7 +293,7 @@ fn tokens_card(tokens: &[ApiToken], projects: &[Project]) -> Markup {
                                 Some(at) => { (fmt_ts(at)) }
                             }
                         }
-                        td { form method="post" action=(format!("/account/tokens/{}/revoke", t.id)) onsubmit="return confirm('Revoke this token? Whatever uses it stops working at once.')" {
+                        td { form method="post" action=(format!("/account/tokens/{}/revoke", t.id)) data-confirm=(format!("Revoke the token {}? Whatever uses it stops working at once.", t.name)) onsubmit="return confirm(this.dataset.confirm)" {
                             button.btn.outline.sm type="submit" { "Revoke" }
                         } }
                     } } }

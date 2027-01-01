@@ -20,7 +20,7 @@ pub fn app_url(host: &str, port: u16) -> String {
 /// Where visitors reach a project: its domain, else its fixed public port. Never the port of the
 /// release itself: that one changes with every deploy, a firewall should block it, and a browser
 /// would send the dashboard's sign-in cookie straight to the app.
-fn visitor_url(host: &str, proxy: Option<PublicAddr>, domains: &[String], public_port: Option<u16>) -> Option<String> {
+pub(crate) fn visitor_url(host: &str, proxy: Option<PublicAddr>, domains: &[String], public_port: Option<u16>) -> Option<String> {
     match (proxy, domains.first()) {
         (Some(proxy), Some(domain)) => Some(public_url(domain, proxy)),
         _ => public_port.map(|port| app_url(host, port)),
@@ -34,12 +34,12 @@ pub struct PublicAddr {
     pub https: bool,
 }
 
-fn public_url(domain: &str, a: PublicAddr) -> String {
+pub(crate) fn public_url(domain: &str, a: PublicAddr) -> String {
     let (scheme, default) = if a.https { ("https", 443) } else { ("http", 80) };
     if a.port == default { format!("{scheme}://{domain}") } else { format!("{scheme}://{domain}:{}", a.port) }
 }
 
-fn ext_link(href: &str) -> Markup {
+pub(crate) fn ext_link(href: &str) -> Markup {
     html! { a href=(href) target="_blank" rel="noopener" { (href) " " span style="display:inline-block;width:12px;height:12px;vertical-align:-1px" { (icon("external")) } } }
 }
 
@@ -56,7 +56,7 @@ pub fn login(error: Option<&str>, no_users: bool) -> Markup {
                 div.card-content {
                     @if let Some(e) = error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
                     @if no_users {
-                        div style="margin-bottom:16px" { (alert("", "No users yet. On the server run `rhinoserve init --username <name>`.")) }
+                        div style="margin-bottom:16px" { (alert("", "Nobody has an account here yet. If this is your server, run `sudo rhinoserve setup-link` on it and open the link it prints.")) }
                     }
                     form method="post" action="/login" {
                         div.field { label for="u" { "Username" } input.input #u type="text" name="username" autocomplete="username" autofocus required; }
@@ -97,6 +97,8 @@ pub struct Summary {
 }
 
 pub struct DashboardPage<'a> {
+    /// The owner started the web setup and has not finished it.
+    pub setup_open: bool,
     pub user: &'a str,
     pub rows: &'a [ProjectRow],
     pub host: &'a str,
@@ -119,6 +121,14 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
             a.btn href="/projects/new" { (icon("plus")) "New project" }
         }))
         div.stack {
+            @if v.setup_open {
+                (card(Some("Finish setting up"), Some("There are steps left, such as a domain with HTTPS, or saving your recovery key."), html! {
+                    div.row {
+                        a.btn href="/setup" { "Go on with the setup" }
+                        form method="post" action="/setup/finish" { button.btn.ghost type="submit" { "Do not show this again" } }
+                    }
+                }))
+            }
             div.stats {
                 (stat("Requests · 24h", &fmt_count(s.req), Some(&format!("avg {}", fmt_rate(avg_rate))), ""))
                 (stat("Server errors", &fmt_pct_of(s.s5xx, s.req), Some(&format!("{} 5xx responses", fmt_count(s.s5xx))),
@@ -138,7 +148,7 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
                 }))
             }
             @if v.rows.is_empty() {
-                (card(None, None, empty("No projects yet. Create one to build and serve a branch.")))
+                (card(None, None, empty("No projects yet. Press New project, and give it the address of a Git repository to build and run.")))
             } @else {
                 (card_flush("All projects", html! {}, html! {
                     div.table-wrap { table {
@@ -198,7 +208,7 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
 pub fn new_project(user: &str, error: Option<&str>, name: &str, repo: &str, branch: &str, local_repos: &[String]) -> Markup {
     page("New project", Some(user), Nav::Projects, false, html! {
         a.crumb href="/" { (icon("back")) "Projects" }
-        (page_head("New project", Some("Point rhinoserve at a git repository and a branch."), html! {}))
+        (page_head("New project", Some("One app, built from a Git repository."), html! {}))
         @if let Some(e) = error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
         form method="post" action="/projects" style="max-width:640px" {
             (card(None, None, html! {
@@ -268,6 +278,8 @@ pub struct ProjectPage<'a> {
     pub previews: &'a [PreviewRow],
     /// Where the Git host should send push events, e.g. `https://deploy.example.com/hooks/github/3`.
     pub hook_url: &'a str,
+    /// It only works on this machine.
+    pub hook_is_local: bool,
     pub poll_secs: Option<u64>,
     pub uptime: &'a UptimeView,
     pub resources: &'a ResourceView,
@@ -317,7 +329,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                 a.btn.outline href=(format!("/projects/{}/logs", p.id)) { (icon("terminal")) "Logs" }
                 @if live.is_some() {
                     form method="post" action=(format!("/projects/{}/stop", p.id))
-                        onsubmit="return confirm('Stop this project? Its app goes offline until you deploy again.')" {
+                        data-confirm=(format!("Stop {}? The app goes offline until you deploy again.", p.name)) onsubmit="return confirm(this.dataset.confirm)" {
                         button.btn.outline type="submit" { (icon("stop")) "Stop" }
                     }
                 }
@@ -342,7 +354,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                             Some(url) => { span { "Live at " (ext_link(url)) } }
                             None => { span {
                                 "Live, but visitors cannot reach it yet: "
-                                @if v.proxy_port.is_none() { "the proxy is off. Start rhinoserve with " code { "--proxy-bind 0.0.0.0:80" } "." }
+                                @if v.proxy_port.is_none() { "the proxy is off. Start Rhino Serve with " code { "--proxy-bind 0.0.0.0:80" } "." }
                                 @else { "no domain is set and no public port is open. Add one below." }
                                 @if let Some(port) = d.port { " On the server itself it answers at " code { "127.0.0.1:" (port) } "." }
                             } }
@@ -379,7 +391,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                                         }
                                         @if v.rollbackable.contains(&d.id) {
                                             form method="post" action=(format!("/projects/{}/rollback/{}", p.id, d.id))
-                                                onsubmit="return confirm('Switch traffic back to this release?')" {
+                                                data-confirm=(format!("Switch {} back to deploy #{}?", p.name, d.id)) onsubmit="return confirm(this.dataset.confirm)" {
                                                 button.btn.outline.sm type="submit" { (icon("undo")) "Roll back" }
                                             }
                                         }
@@ -393,9 +405,9 @@ pub fn project(v: &ProjectPage) -> Markup {
 
             (card(Some("Domains"), Some("Hostnames the proxy serves for this project, one per line."), html! {
                 form method="post" action=(format!("/projects/{}/domains", p.id)) {
-                    textarea name="domains" spellcheck="false" placeholder="api.example.com" { (v.domains.join("\n")) }
+                    textarea name="domains" aria-label="Domains, one per line" spellcheck="false" placeholder="api.example.com" { (v.domains.join("\n")) }
                     @if v.proxy_port.is_none() {
-                        p.help { "The proxy is off. Start rhinoserve with " code { "--proxy-bind 0.0.0.0:80" } " to serve these." }
+                        p.help { "The proxy is off, so these do not work yet. Start Rhino Serve with " code { "--proxy-bind 0.0.0.0:80" } "." }
                     }
                     @if !v.domains.is_empty() {
                         p.help { "Want HTTPS for these? " a href="/https" { "Set it up and check each domain" } "." }
@@ -424,8 +436,8 @@ pub fn project(v: &ProjectPage) -> Markup {
             }
 
             section.card style="border-color:color-mix(in oklab,var(--destructive) 40%,transparent)" {
-                div.card-header { h2.card-title { "Danger zone" } p.card-description { "Stops the app and deletes its releases, logs and metrics." } }
-                div.card-content { (delete_project_form(p.id)) }
+                div.card-header { h2.card-title { "Danger zone" } p.card-description { "Stops the app and deletes its releases, logs, metrics, variables and previews. The Git repository is not touched." } }
+                div.card-content { (delete_project_form(p)) }
             }
         }
     })
@@ -464,7 +476,7 @@ fn public_port_card(v: &ProjectPage) -> Markup {
 fn commands_card(v: &ProjectPage) -> Markup {
     let p = v.project;
     let val = |o: &Option<String>| o.clone().unwrap_or_default();
-    card(Some("Build and start commands"), Some("Run your own commands instead of the ones rhinoserve detects. Leave a field empty to keep the detected one."), html! {
+    card(Some("Build and start commands"), Some("Run your own commands instead of the ones Rhino Serve finds out by itself. Leave a field empty to keep the detected one."), html! {
         form method="post" action=(format!("/projects/{}/commands", p.id)) {
             div.field { label for="ci" { "Install command" }
                 input.input #ci type="text" name="install" value=(val(&p.install_command)) placeholder="npm ci" spellcheck="false" autocomplete="off"; }
@@ -516,10 +528,10 @@ fn doppler_card(v: &ProjectPage) -> Markup {
             div.row style="margin-top:4px" {
                 form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="test"; button.btn.outline.sm type="submit" { "Test connection" } }
                 @if p.doppler_token.is_some() {
-                    form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="production"; button.btn.ghost.sm type="submit" { "Remove production token" } }
+                    form method="post" action=(format!("/projects/{}/doppler", p.id)) data-confirm=(format!("Remove the Doppler production token? From then on, the next deploy of {} runs without what Doppler gives it.", p.name)) onsubmit="return confirm(this.dataset.confirm)" { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="production"; button.btn.ghost.sm type="submit" { "Remove production token" } }
                 }
                 @if p.doppler_preview_token.is_some() {
-                    form method="post" action=(format!("/projects/{}/doppler", p.id)) { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="preview"; button.btn.ghost.sm type="submit" { "Remove preview token" } }
+                    form method="post" action=(format!("/projects/{}/doppler", p.id)) data-confirm=(format!("Remove the Doppler preview token? From then on, the next previews of {} run without what Doppler gives them.", p.name)) onsubmit="return confirm(this.dataset.confirm)" { input type="hidden" name="action" value="remove"; input type="hidden" name="which" value="preview"; button.btn.ghost.sm type="submit" { "Remove preview token" } }
                 }
             }
         }
@@ -593,7 +605,7 @@ fn routes_card(v: &ProjectPage) -> Markup {
     };
     card_flush("Routes", actions, html! {
         @if v.routes.is_empty() {
-            div.empty { "No requests in the last " (v.route_hours) " hour(s). Routes appear here once the proxy serves traffic for this project." }
+            div.empty { "No requests in the last " @if v.route_hours == 1 { "hour" } @else { (v.route_hours) " hours" } ". Visits through the project's domain show here." }
         } @else {
             div.table-wrap {
                 table {
@@ -656,7 +668,7 @@ fn auto_deploy_section(v: &ProjectPage) -> Markup {
                 p.help {
                     "Triggered by the webhook below"
                     @if let Some(secs) = v.poll_secs { ", and by checking the remote every " (secs) "s" }
-                    @else { " (polling is off; start rhinoserve with " code { "--poll-interval 60" } " to also poll)" }
+                    @else { " (polling is off; start Rhino Serve with " code { "--poll-interval 60" } " to also poll)" }
                     ". A project must be deployed by hand once before polling will deploy it."
                 }
                 div.field { button.btn type="submit" { "Save" } }
@@ -666,13 +678,14 @@ fn auto_deploy_section(v: &ProjectPage) -> Markup {
                     strong { "Webhook" }
                     p.help style="margin:2px 0 12px" { "In your repository: Settings → Webhooks → Add webhook." }
                     dl.kv {
-                        dt { "Payload URL" } dd { code #webhook-url { (v.hook_url) } }
+                        dt { "Payload URL" } dd { code #webhook-url { (v.hook_url) }
+                            @if v.hook_is_local { p.help { "Your Git host cannot reach this address. " a href="/https" { "Give this dashboard a domain" } " first, and the right address shows here." } } }
                         dt { "Content type" } dd { code { "application/json" } }
                         dt { "Secret" } dd { code #webhook-secret { (secret) } }
                         dt { "Events" } dd { "Just the push event" }
                     }
                     form method="post" action=(format!("/projects/{}/webhook/regenerate", p.id))
-                        onsubmit="return confirm('Generate a new secret? You must update it in your Git host.')" {
+                        onsubmit="return confirm('Replace the webhook secret? Pushes stop deploying until you enter the new one at your Git host.')" {
                         div.field { button.btn.link type="submit" { "Regenerate secret" } }
                     }
                 }
@@ -718,8 +731,8 @@ fn previews_section(v: &ProjectPage) -> Markup {
                                     }
                                 }
                                 td.num {
-                                    form method="post" action=(format!("/projects/{}/delete", r.project.id)) onsubmit="return confirm('Stop and delete this preview?')" {
-                                        button.btn.ghost.sm type="submit" { (icon("trash")) "Delete" }
+                                    form method="post" action=(format!("/projects/{}/delete", r.project.id)) data-confirm=(format!("Stop the preview {} and delete it, with its releases, logs and metrics? This cannot be undone.", r.project.name)) onsubmit="return confirm(this.dataset.confirm)" {
+                                        button.btn.ghost.sm type="submit" aria-label=(format!("Delete preview {}", r.project.name)) { (icon("trash")) "Delete preview" }
                                     }
                                 }
                             }
@@ -730,7 +743,7 @@ fn previews_section(v: &ProjectPage) -> Markup {
         }
         (card(Some("Deploy any branch"), Some("Build a branch as a preview on demand, whether or not previews are switched on."), html! {
             form method="post" action=(format!("/projects/{}/previews", p.id)) {
-                div.row { input.input #pb type="text" name="branch" placeholder="feature/login" style="flex:1;min-width:200px" required; button.btn type="submit" { "Deploy preview" } }
+                div.row { input.input #pb type="text" name="branch" aria-label="Branch to preview" placeholder="feature/login" style="flex:1;min-width:200px" required; button.btn type="submit" { "Deploy preview" } }
             }
         }))
     }
@@ -738,7 +751,7 @@ fn previews_section(v: &ProjectPage) -> Markup {
 
 // ---------- deploy and logs ----------
 
-const LOG_JS: &str = r#"
+pub(crate) const LOG_JS: &str = r#"
 (function(){
   var pre=document.getElementById('log'), st=document.getElementById('status');
   var es=new EventSource(pre.dataset.src);
@@ -754,9 +767,18 @@ const LOG_JS: &str = r#"
     else if(['queued','cloning','building','starting'].indexOf(s)>=0)c='badge warning';
     st.innerHTML='<span class="'+c+'"></span>'; st.firstChild.textContent=s;
   });
-  es.addEventListener('done',function(){ es.close(); var c=document.getElementById('cancel'); if(c) c.remove(); });
+  es.addEventListener('done',function(){ es.close(); var c=document.getElementById('cancel'); if(c) c.remove(); if(pre.dataset.reload) location.reload(); });
 })();
 "#;
+
+/// Why a deploy is not running, and for one that failed, where to look next.
+pub(crate) fn not_running(d: &Deploy) -> Markup {
+    let why = ui::sentence(d.error.as_deref().unwrap_or(if d.status == status::CANCELLED { "The deploy was cancelled" } else { "The deploy was stopped" }));
+    match d.status.as_str() {
+        status::FAILED => alert("destructive", &format!("{why} The log below shows what happened. Fix the cause, then deploy again.")),
+        _ => alert(if d.error.is_some() { "destructive" } else { "" }, &why),
+    }
+}
 
 pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
     let src = format!("/projects/{}/deploys/{}/stream", p.id, d.id);
@@ -778,8 +800,8 @@ pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
                 a.btn.outline.sm href=(format!("/projects/{}/deploys/{}/app-log", p.id, d.id)) { "App output" }
             }
         }
-        @if let Some(e) = &d.error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
-        pre.log #log data-src=(src) {}
+        @if d.error.is_some() { div style="margin-bottom:16px" { (not_running(d)) } }
+        pre.log #log tabindex="0" aria-label="Build log" data-src=(src) {}
         script { (PreEscaped(LOG_JS)) }
     })
 }
@@ -801,7 +823,7 @@ pub fn app_logs(user: &str, p: &Project, d: &Deploy, choices: &[Deploy]) -> Mark
                 a.chip href=(format!("/projects/{}/logs?deploy={}", p.id, c.id)) aria-current=[(c.id == d.id).then_some("true")] { "#" (c.id) }
             }
         }
-        pre.log #log data-src=(src) {}
+        pre.log #log tabindex="0" aria-label="App output" data-src=(src) {}
         script { (PreEscaped(LOG_JS)) }
     })
 }
@@ -825,14 +847,14 @@ pub fn alerts(v: &AlertsPage) -> Markup {
             @if let Some((ok, msg)) = &v.notice { (alert(if *ok { "success" } else { "destructive" }, msg)) }
             @if let Some(why) = &s.unreadable { (alert("destructive", &format!("Alerts are shown here, but not sent: {why}."))) }
             (card_flush("Firing now", html! {}, html! {
-                @if v.firing.is_empty() { (empty("Nothing is firing.")) } @else { (alert_table(v.firing)) }
+                @if v.firing.is_empty() { (empty("Nothing is wrong right now. Alerts show here when an app is down, or the server runs short of memory or disk.")) } @else { (alert_table(v.firing)) }
             }))
             (card(Some("Notifications"), Some("One signed JSON POST per event, to a webhook. Slack, Discord and any receiver that accepts JSON work. Email is not supported yet."), html! {
                 form method="post" action="/alerts/settings" {
                     div.field { label for="wu" { "Webhook URL" }
                         input.input #wu type="text" name="webhook_url" autocomplete="off" spellcheck="false"
                             placeholder=(match &s.url { Some(u) => format!("Current: {} (leave blank to keep it)", mask_url(u)), None => "https://hooks.slack.com/services/…".into() });
-                        p.help { "Stored as is (it is a secret) and never shown again in full." } }
+                        p.help { "Stored encrypted, and never shown again in full." } }
                     div.grid-form style="margin-top:16px" {
                         div { label for="cp" { "CPU above (%)" } input.input #cp type="number" name="cpu_pct" value=(s.cpu_pct) min="1" max="100" step="any"; }
                         div { label for="mp" { "Memory above (%)" } input.input #mp type="number" name="mem_pct" value=(s.mem_pct) min="1" max="100" step="any"; }
@@ -849,13 +871,13 @@ pub fn alerts(v: &AlertsPage) -> Markup {
                     p style="margin:12px 0" { "Secret " code #alert-secret { (s.secret) } }
                     div.row {
                         form method="post" action="/alerts/test" { button.btn type="submit" { "Send a test notification" } }
-                        form method="post" action="/alerts/secret" onsubmit="return confirm('Generate a new signing secret? Update your receiver afterwards.')" { button.btn.outline type="submit" { "Regenerate secret" } }
-                        form method="post" action="/alerts/webhook/remove" onsubmit="return confirm('Stop sending notifications?')" { button.btn.ghost type="submit" { "Remove webhook" } }
+                        form method="post" action="/alerts/secret" onsubmit="return confirm('Replace the signing secret? Enter the new one at your receiver afterwards.')" { button.btn.outline type="submit" { "Regenerate secret" } }
+                        form method="post" action="/alerts/webhook/remove" onsubmit="return confirm('Remove the webhook? Alerts are then only shown on this page.')" { button.btn.ghost type="submit" { "Remove webhook" } }
                     }
                 }))
             }
             (card_flush("History", html! {}, html! {
-                @if v.recent.is_empty() { (empty("No alerts yet.")) } @else { (alert_table(v.recent)) }
+                @if v.recent.is_empty() { (empty("No alerts yet. Past ones are kept here.")) } @else { (alert_table(v.recent)) }
             }))
         }
     })
@@ -911,7 +933,7 @@ pub fn system(v: &SystemPage) -> Markup {
                 (stat("CPU load", &last(&v.load).map_or("—".into(), |x| format!("{x:.0}%")), Some("1-minute load ÷ cores"), ""))
                 (stat("Memory used", &last(&v.mem).map_or("n/a".into(), |x| format!("{x:.0}%")), Some(if v.mem.is_empty() { "not measured on this platform" } else { "of physical memory" }), ""))
                 (stat("Disk used", &last(&v.disk).map_or("—".into(), |x| format!("{x:.0}%")), Some("data directory's filesystem"), ""))
-                (stat("rhinoserve memory", &last(&v.own_mem_mb).map_or("—".into(), |x| format!("{x:.0} MB")), Some("this process"), ""))
+                (stat("Rhino Serve's memory", &last(&v.own_mem_mb).map_or("—".into(), |x| format!("{x:.0} MB")), Some("this process"), ""))
                 (stat("Unrouted requests", &fmt_count(v.unrouted as i64), Some("unknown host, since start"), ""))
                 (stat("Database", v.database.split_once(' ').map_or(v.database, |(kind, _)| kind), Some(v.database.split_once(' ').map_or("", |(_, rest)| rest)), ""))
             }
@@ -926,10 +948,10 @@ pub fn system(v: &SystemPage) -> Markup {
                     }
                 }
             }))
-            (card(Some("rhinoserve itself"), Some("What the dashboard, proxy and monitor cost to run."), html! {
+            (card(Some("Rhino Serve itself"), Some("What the dashboard, proxy and monitor cost to run."), html! {
                 div.charts {
-                    (charts::chart("rhinoserve memory", " MB", &v.own_mem_mb, v.window, v.gap_secs, 20.0, None))
-                    (charts::chart("rhinoserve CPU", "%", &v.own_cpu, v.window, v.gap_secs, 5.0, None))
+                    (charts::chart("Rhino Serve's memory", " MB", &v.own_mem_mb, v.window, v.gap_secs, 20.0, None))
+                    (charts::chart("Rhino Serve's CPU", "%", &v.own_cpu, v.window, v.gap_secs, 5.0, None))
                 }
             }))
         }
@@ -942,7 +964,7 @@ pub fn audit(user: &str, entries: &[AuditEntry], next: Option<i64>) -> Markup {
     page("Audit log", Some(user), Nav::Audit, false, html! {
         (page_head("Audit log", Some("Who did what. Variable values, secrets and webhook URLs are never recorded; entries are kept for a year."), html! {}))
         (card_flush("Activity", html! {}, html! {
-            @if entries.is_empty() { (empty("Nothing recorded yet.")) } @else {
+            @if entries.is_empty() { (empty("Nothing recorded yet. Sign-ins and changes show here.")) } @else {
                 div.table-wrap { table {
                     thead { tr { th { "Time" } th { "Who" } th { "Action" } th { "Target" } th { "Detail" } } }
                     tbody {
@@ -972,11 +994,11 @@ pub fn error_page(user: Option<&str>, code: u16, message: &str) -> Markup {
     })
 }
 
-fn delete_project_form(id: i64) -> Markup {
+fn delete_project_form(p: &Project) -> Markup {
     html! {
-        form method="post" action=(format!("/projects/{id}/delete"))
-            onsubmit="return confirm('Stop and delete this project, its releases and logs?')" {
-            button.btn.destructive type="submit" { (icon("trash")) "Delete project" }
+        form method="post" action=(format!("/projects/{}/delete", p.id))
+            data-confirm=(format!("Stop {} and delete it, with its releases, logs, metrics, variables and previews? This cannot be undone.", p.name)) onsubmit="return confirm(this.dataset.confirm)" {
+            button.btn.destructive type="submit" { (icon("trash")) "Delete " (p.name) }
         }
     }
 }
@@ -988,7 +1010,7 @@ pub fn damaged_project(user: &str, p: &Project, why: &str) -> Markup {
             div.card-header { h1.card-title style="font-size:20px" { (p.name) } p.card-description { "Something stored here is damaged: " (why) "." } }
             div.card-content { div.row {
                 a.btn.outline href="/" { (icon("back")) "Back to the dashboard" }
-                (delete_project_form(p.id))
+                (delete_project_form(p))
             } }
         } }
     })

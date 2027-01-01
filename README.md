@@ -63,18 +63,19 @@ git clone https://github.com/neerajvipparla/rhinoserve.git
 cd rhinoserve
 cargo build --release
 
-# Create the admin user (password: 8+ characters). Data lives in ./.rhinoserve in dev mode.
-printf 'correct-horse\n' | target/release/rhinoserve --dev init --username admin --password-stdin
-
-# Run the dashboard on :8080 and the app proxy on :8081
+# Run the dashboard on :8080 and the app proxy on :8081. Data lives in ./.rhinoserve in dev mode.
 target/release/rhinoserve --dev serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:8081
+
+# In another terminal: a private link that makes your account and sets up the rest in the browser
+target/release/rhinoserve --dev setup-link
 ```
 
-Open <http://127.0.0.1:8080>, sign in, and choose **New project**. Give it a repo URL or a local git
+Open the `http://localhost:8080/setup#…` link it prints (on your own computer, skip the SSH step). The
+setup can be closed at any time. For more projects, choose **New project** on the dashboard. Give it a repo URL or a local git
 folder (the form suggests repos found under your home directory) and a production branch. Rhino Serve
 detects the stack, builds, and routes the project's hostname through the proxy.
 
-Omit the password flags to be prompted interactively. `curl 127.0.0.1:8080/healthz` answers `ok`.
+Without a browser, `rhinoserve init --username admin` makes the account and asks for a password. `curl 127.0.0.1:8080/healthz` answers `ok`.
 
 ## Running on a server
 
@@ -267,7 +268,7 @@ rhinoserve --database-url-file /etc/rhinoserve/db-url db import-sqlite   # copy 
 ```
 
 - Prefer the file or the environment variable over `--database-url`: arguments are visible in `ps`.
-- Remote hosts default to `sslmode=require` (encrypted, certificate not verified). For a verified connection use `?sslmode=verify-full`, plus `&sslrootcert=/path/ca.crt` for a private CA.
+- Remote hosts default to `sslmode=require` (encrypted, certificate not verified; with `channel_binding=require`, as in Neon's addresses, it is verified). For a verified connection use `?sslmode=verify-full`, plus `&sslrootcert=/path/ca.crt` for a private CA.
 - **Supabase:** use the direct connection or the session pooler (port 5432). The transaction pooler (6543) does not work, because Rhino Serve relies on prepared statements and a session-level lock.
 - One Rhino Serve per database (or per schema). A second `serve` refuses to start.
 - Keep Rhino Serve and the database in the same region: every dashboard page runs queries.

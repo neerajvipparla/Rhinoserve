@@ -212,12 +212,17 @@ pub fn test_state_with_runner(runner: Arc<dyn Runner>) -> AppState {
 /// What the next start of rhinoserve sees: the same database and files, and nothing running.
 #[cfg(test)]
 pub fn test_state_after_restart(before: &AppState) -> AppState {
+    test_state_restarted_with(before, before.opts.clone())
+}
+
+#[cfg(test)]
+pub fn test_state_restarted_with(before: &AppState, opts: Opts) -> AppState {
     AppState::new_with_host(
         before.db.clone(),
         before.paths.clone(),
         Arc::new(rhinoserve_run::DevRunner::new()),
         Proxy::new("http"),
-        before.opts.clone(),
+        opts,
         crate::https::Host::Fake(Default::default()),
         0,
     )

@@ -42,7 +42,7 @@ pub fn validate_name(name: &str) -> Result<(), &'static str> {
     if ok {
         Ok(())
     } else {
-        Err("name must be 1-40 chars of a-z, 0-9 and '-', not starting or ending with '-'")
+        Err("the name must be 1 to 40 lowercase letters, digits and dashes, and not start or end with a dash")
     }
 }
 
@@ -60,7 +60,7 @@ pub fn validate_branch(branch: &str) -> Result<(), &'static str> {
     if ok {
         Ok(())
     } else {
-        Err("invalid branch name")
+        Err("that is not a branch name. Use the name as Git shows it, such as main or feature/login")
     }
 }
 
@@ -142,7 +142,7 @@ pub fn normalize_domain(input: &str) -> Result<String, String> {
             && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
     if d.is_empty() || d.len() > 253 || !d.split('.').all(label_ok) {
-        return Err(format!("`{}` is not a valid domain name", input.trim()));
+        return Err(format!("`{}` is not a valid domain name. Use one like app.example.com, without https:// and without a path", input.trim()));
     }
     Ok(d)
 }
@@ -152,10 +152,10 @@ pub fn normalize_domain(input: &str) -> Result<String, String> {
 pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
     let url = url.trim();
     if url.is_empty() || url.len() > 500 || url.starts_with('-') || url.contains("::") {
-        return Err("invalid repository URL");
+        return Err("that is not a repository address. Use one like https://github.com/you/app.git");
     }
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("repository URL must not contain whitespace");
+        return Err("the repository address must not contain spaces");
     }
     // A password here would end up in git's configuration, in process lists and in logs. A bare
     // user name in front of an https host is usually a token, so that is refused too; and so is a
@@ -175,7 +175,7 @@ pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
     if ok {
         Ok(())
     } else {
-        Err("repository URL must be https://, ssh://, git@host:path, file:// or an absolute path")
+        Err("the repository address must start with https:// or git@, such as git@github.com:you/app.git, or be a full path on this server")
     }
 }
 
