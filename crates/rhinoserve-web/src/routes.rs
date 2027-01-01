@@ -655,14 +655,7 @@ async fn save_public_port(
     if wanted.is_some() && state.opts.proxy_bind.is_none() {
         return refuse("the proxy is off. Start rhinoserve with --proxy-bind (for example 0.0.0.0:80) to use public ports".into());
     }
-    if let Err(e) = state.db.set_public_port(id, wanted) {
-        return refuse(format!("{e}"));
-    }
-    let errors = crate::ports::sync(&state).await;
-    if let Some((_, why)) = errors.into_iter().find(|(project, _)| *project == id) {
-        // Put the old value back so the page never claims a port that is not open.
-        state.db.set_public_port(id, p.public_port)?;
-        crate::ports::sync(&state).await;
+    if let Err(why) = crate::ports::change(&state, id, wanted).await {
         return refuse(why);
     }
     state.audit(
