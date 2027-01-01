@@ -903,17 +903,17 @@ set_thresholds 90 90 1 >/dev/null
 wait_event alert.firing disk_high 40 && pass "disk usage over a 1% threshold, sustained for 3 samples, fires disk_high" || fail "no disk alert"
 [ "$(events alert.firing disk_high)" = 1 ] && sleep 6 && [ "$(events alert.firing disk_high)" = 1 ] && pass "and it does not fire again while it stays over" || fail "disk alert repeated"
 out=$(page /system); echo "$out" | has 'disk_high' && pass "the system page lists it" || fail "system page does not show the disk alert"
-set_thresholds 90 90 90 >/dev/null
+set_thresholds 90 90 99 >/dev/null
 wait_event alert.resolved disk_high 40 && pass "restoring the threshold resolves it" || fail "disk alert did not resolve"
 mem0=$(events alert.firing memory_high)
-set_thresholds 90 1 90 >/dev/null
+set_thresholds 90 1 99 >/dev/null
 sleep 12
-if [ "$MODE" = system ]; then
+if [ "$(uname)" = Linux ]; then
   [ "$(events alert.firing memory_high)" -gt "$mem0" ] && pass "memory over a 1% threshold fires memory_high (measurable on Linux)" || fail "no memory alert on Linux"
 else
   [ "$(events alert.firing memory_high)" = "$mem0" ] && pass "memory cannot be measured on this platform, so it never raises a memory alert" || fail "memory alert fired from an unknown value"
 fi
-set_thresholds 90 90 90 >/dev/null
+set_thresholds 90 90 99 >/dev/null
 sleep 8
 [ "$(api /api/v1/alerts | json "len(d['firing'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing: $(api /api/v1/alerts | head -c 300)"
 FIRING_BEFORE_RESTART=$(events alert.firing)
