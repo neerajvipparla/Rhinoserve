@@ -65,6 +65,8 @@ claim() { # code [user name] [curl options] -> HTTP status
 }
 users() { sql "SELECT count(*) FROM users"; }
 step() { get /setup >/dev/null; python3 -c 'import re,sys; print(re.search(r"aria-current=\"step\".*?<span[^>]*>([A-Z][^<]*)<", open(sys.argv[1]).read(), re.S).group(1))' "$WORK/page.html"; }
+# What the page that is open says its form is about, to send along with it.
+about() { get "/setup?step=$1" >/dev/null; python3 -c 'import html,re,sys; print(html.unescape(re.search(r"name=\"project\" value=\"([^\"]*)\"", open(sys.argv[1]).read()).group(1)))' "$WORK/page.html"; }
 
 start_server
 
@@ -136,17 +138,19 @@ stop_server; start_server
 [ "$(step)" = Database ] || fail "after a restart the setup is at $(step)"
 pass "the setup goes on where it was after a restart"
 
+ABOUT="$(about database)"
 for host in 127.0.0.1 localhost 169.254.169.254 10.0.0.1 '[::1]' 0x7f000001; do
-  [ "$(post /setup/database -d action=check --data-urlencode "url=postgresql://app:hunter2secret@$host:5432/app")" != 303 ] || fail "the database check went to $host"
+  [ "$(post /setup/database -d action=check --data-urlencode "project=$ABOUT" --data-urlencode "url=postgresql://app:hunter2secret@$host:5432/app")" = 400 ] || fail "the database check went to $host"
   if has hunter2secret <"$WORK/page.html"; then fail "the page repeats the database password"; fi
 done
 if has hunter2secret <"$LOG"; then fail "the database password is in the log"; fi
-[ "$(post /setup/database -d action=save --data-urlencode "url=postgresql://app:hunter2secret@db.example.com:5432/app")" = 303 ] || fail "the database address was not saved"
+[ "$(post /setup/database -d action=save -d 'project=7 1 another' --data-urlencode "url=postgresql://app:hunter2secret@db.example.com:5432/app")" = 409 ] && text | has "Nothing was saved" || fail "a page about another project could save an address"
+[ "$(post /setup/database -d action=save --data-urlencode "project=$ABOUT" --data-urlencode "url=postgresql://app:hunter2secret@db.example.com:5432/app")" = 303 ] || fail "the database address was not saved"
 [ "$(step)" = Deploy ] || fail "after the database the setup is at $(step)"
 if sql "SELECT env FROM projects" | has hunter2secret; then fail "the database address is stored as it is"; fi
-pass "the database check does not reach inside the network, and the address is stored encrypted"
+pass "the database check does not reach inside the network, and the address is stored encrypted, for the project the page named"
 
-[ "$(post /setup/deploy -d '')" = 303 ] || fail "the deploy did not start"
+[ "$(post /setup/deploy --data-urlencode "project=$(about deploy)")" = 303 ] || fail "the deploy did not start"
 get /setup >/dev/null
 SRC="$(python3 -c 'import re,sys; print(re.search(r"data-src=\"([^\"]*)\"", open(sys.argv[1]).read()).group(1))' "$WORK/page.html")"
 curl -sN -b "$JAR" --max-time 120 "$BASE$SRC" >"$WORK/stream" || true
