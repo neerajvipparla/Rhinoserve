@@ -568,11 +568,16 @@ pub async fn watch_build<T>(state: &AppState, deploy: i64, peak: &mut u64, step:
 /// Remember what a build needed that got to its end, or what it had when it ran out of memory. One that
 /// failed for another reason may have stopped before it came to the big part.
 pub fn record_build(state: &AppState, project: i64, peak: u64, ran_out: bool) {
+    // Over before the first look, or nothing measures builds here.
+    let measured = peak > 0;
+    if ran_out && !measured {
+        return;
+    }
     let point = MetricPoint { ts: now(), mem_bytes: i64::try_from(peak).ok(), ..Default::default() };
     let record = || {
         state.db.delete_metrics(&ran_out_scope(project))?;
-        if peak == 0 {
-            return Ok(()); // over before the first look, or nothing measures builds here: still a guess
+        if !measured {
+            return Ok(());
         }
         state.db.record_metric(&if ran_out { ran_out_scope(project) } else { build_scope(project) }, &point)
     };
@@ -1153,7 +1158,9 @@ mod tests {
         assert_eq!(answer(&state).unwrap().projects[0].memory_highest, None);
         state.db.set_memory_limit(p, Some(300)).unwrap();
         assert_eq!(answer(&state).unwrap().projects[0].memory_limit, Some(300 * MB), "what a person changes shows at once");
+        record_build(&state, p, MB, true);
         record_build(&state, p, 0, true);
+        assert_eq!(known().1, Some(MB), "one that was not measured takes nothing away");
         crate::deploy::delete_project(&state, p).await.unwrap();
         assert!(state.db.memory_peaks(0).unwrap().is_empty());
     }
