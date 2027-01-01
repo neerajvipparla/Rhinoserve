@@ -262,7 +262,10 @@ async fn run(
             Ok(()) => crate::alerts::notify_deploy(&state, project_id, deploy_id, None),
             Err(e) => fail(&state, project_id, deploy_id, &format!("{e:#}")).await,
         }
-        prune(&state, project_id).await;
+        // If something else has the project by now, it is left to the next deploy, rollback or start.
+        if let Ok(guard) = state.project_lock(project_id).try_lock() {
+            prune(&state, project_id, &guard).await;
+        }
     }
     take_task(&state, deploy_id);
 }
@@ -600,7 +603,7 @@ async fn go_live(
 /// but with no rebuild. Works on the target deploy's own row and log.
 pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Result<()> {
     let lock = state.project_lock(project_id);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let project = state.db.get_project(project_id)?.context("project not found")?;
     let target = state
         .db
@@ -633,7 +636,7 @@ pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Resu
     if let Err(e) = &result {
         append_log(&log, &format!("rollback failed: {e:#}"));
     }
-    prune(state, project_id).await;
+    prune(state, project_id, &guard).await;
     result
 }
 
@@ -684,7 +687,9 @@ fn describe(plan: &Plan) -> String {
 /// Delete what a project no longer needs: release directories beyond what rollback needs, and old
 /// logs. The live release is always kept (after a rollback it may not be the newest id), plus the
 /// newest others; logs are kept for those, the newest [`KEEP_LOGS`] deploys and any still going.
-async fn prune(state: &AppState, project_id: i64) {
+///
+/// Needs the project's lock: a rollback could be starting one of the releases this deletes.
+async fn prune(state: &AppState, project_id: i64, _lock: &tokio::sync::MutexGuard<'_, ()>) {
     let state = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Err(e) = prune_now(&state, project_id) {
@@ -757,7 +762,10 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     // A deploy it still has in progress would only be thrown away, after waiting for its build.
     for deploy in state.db.unfinished_deploys()?.iter().filter(|d| d.project_id == project_id) {
         if let Some(task) = take_task(state, deploy.id) {
-            abandon(state, project_id, deploy.id, task).await?;
+            // No reason to stop here: whatever the build still runs is ended with the project's user.
+            if let Err(e) = abandon(state, project_id, deploy.id, task).await {
+                tracing::error!("deleting project {project_id}: {e:#}");
+            }
         }
     }
     let lock = state.project_lock(project_id);
@@ -825,7 +833,7 @@ pub async fn reconcile(state: &AppState) {
     tokio::spawn(async move {
         remove_dirs(stale).await;
         for id in ids {
-            prune(&cleaning, id).await;
+            prune(&cleaning, id, &cleaning.project_lock(id).lock().await).await;
         }
     });
     // What to bring back: each project's current release, unless the user stopped it.
@@ -1277,6 +1285,12 @@ mod tests {
         assert!(error.contains("could not be stopped and may still be running") && error.contains("timed out"), "{error}");
         assert!(log_of(&state, p, d).contains(&error));
         assert_eq!(deploy_row(&state, d).status, status::CANCELLED, "it will not go live");
+
+        // Deleting the project goes through all the same: that ends whatever its user still runs.
+        trigger(&state, p, "test").await.unwrap();
+        until("it builds again", || runner.steps.lock().unwrap().len() == 2).await;
+        delete_project(&state, p).await.unwrap();
+        assert!(state.db.get_project(p).unwrap().is_none() && !state.paths.project_dir(p).exists());
     }
 
     #[tokio::test]
@@ -1378,7 +1392,7 @@ mod tests {
         let unrelated = state.paths.logs_dir(p).join("notes.txt");
         std::fs::write(&unrelated, "x").unwrap();
 
-        prune(&state, p).await;
+        prune(&state, p, &state.project_lock(p).lock().await).await;
 
         let kept = |id: &i64| [state.paths.build_log(p, *id), state.paths.app_log(p, *id), rotated(*id)].map(|f| f.exists());
         for (i, id) in ids.iter().enumerate() {
