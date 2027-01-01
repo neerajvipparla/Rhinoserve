@@ -98,7 +98,8 @@ Caddy's own, set `RHINOSERVE_CA_FILE`. `HTTPS_PROXY` is not used.
 
 One JSON value on one line of standard output. Errors: `{"error", "code"}`, with the codes above or
 `usage`, `unreachable`, `deploy_failed`, `replaced`, `unknown_outcome`, `interrupted`. Progress and
-notes go to standard error.
+notes go to standard error. A command line that cannot be read at all (an unknown option, say) gets
+plain text on standard error and exit code 2.
 
 | Command | Output |
 |---|---|

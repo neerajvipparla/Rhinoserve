@@ -377,6 +377,7 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
         .args(["-c", "core.fsmonitor=false", "--no-optional-locks"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("RHINOSERVE_TOKEN")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -485,7 +486,8 @@ fn about(folder: &Path) -> Vec<(&'static str, String)> {
     let (Some(commit), Some(changes)) = (git(folder, &["rev-parse", "HEAD"]), git(folder, &["status", "--porcelain"])) else {
         return Vec::new();
     };
-    let subject = git(folder, &["log", "-1", "--format=%s"]).unwrap_or_default();
+    // Without checking signatures, which would start gpg.
+    let subject = git(folder, &["log", "-1", "--no-show-signature", "--format=%s"]).unwrap_or_default();
     let mut headers = Vec::new();
     // A commit is only named if the files are that commit's.
     let message = if changes.is_empty() {
@@ -622,9 +624,17 @@ enum To {
 
 /// Print a piece of a log. False once nobody reads it any more.
 fn show(data: &str, deploy: i64, to: To) -> bool {
+    // A colour left on would stay on if this is ended with Ctrl-C.
+    let text = |terminal: bool| {
+        let mut text = clean(data, terminal);
+        if text.contains('\u{1b}') {
+            text.push_str("\u{1b}[0m");
+        }
+        text
+    };
     match to {
-        To::Stdout => print(&clean(data, std::io::stdout().is_terminal())),
-        To::Stderr => std::io::stderr().write_all(clean(data, std::io::stderr().is_terminal()).as_bytes()).is_ok(),
+        To::Stdout => print(&text(std::io::stdout().is_terminal())),
+        To::Stderr => std::io::stderr().write_all(text(std::io::stderr().is_terminal()).as_bytes()).is_ok(),
         To::JsonLines => print_json(&json!({ "deploy_id": deploy, "data": data })),
         To::Nowhere => true,
     }

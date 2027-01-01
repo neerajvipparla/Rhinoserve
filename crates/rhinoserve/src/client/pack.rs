@@ -127,7 +127,7 @@ pub fn pack(folder: &Path, with_env: bool) -> io::Result<Packed> {
     let mut archive = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
     std::fs::remove_file(&path)?;
     let out = archive.try_clone()?;
-    let mut gzip = Command::new("gzip").args(["-n", "-c"]).stdin(Stdio::piped()).stdout(out).spawn().map_err(|e| io::Error::other(format!("starting gzip: {e}")))?;
+    let mut gzip = Command::new("gzip").args(["-n", "-c"]).env_remove("RHINOSERVE_TOKEN").stdin(Stdio::piped()).stdout(out).spawn().map_err(|e| io::Error::other(format!("starting gzip: {e}")))?;
     let input = gzip.stdin.take().ok_or_else(|| io::Error::other("gzip has no input"))?;
     let written = write(&entries, input);
     let ended = gzip.wait()?;
