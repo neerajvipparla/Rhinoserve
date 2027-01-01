@@ -110,7 +110,7 @@ pub enum Failure {
 /// The report of work that has ended. Anything could be in it, if what it read took it over.
 /// Whoever wrote it may have been taken over by what it fetched, so nothing in it is believed.
 pub fn read_report(dir: &Path) -> Result<Report> {
-    let text = read_regular(&dir.join(REPORT)).context("reading what the fetch reported")?;
+    let text = read_regular(dir, REPORT).context("reading what the fetch reported")?;
     let mut report: Report = serde_json::from_str(&text).context("reading what the fetch reported")?;
     if report.commit.as_ref().is_some_and(|c| !matches!(c.len(), 40 | 64) || !c.bytes().all(|b| b.is_ascii_hexdigit())) {
         bail!("what the fetch reported as the commit is not a commit id");
@@ -159,7 +159,7 @@ pub async fn on_a_thread(step: crate::FetchStep) -> Result<()> {
 
 /// Do the job in `dir`. An error means that there is no report. Setting `stop` ends it early.
 pub fn work(dir: &Path, key: Option<&Path>, log: &mut dyn Write, stop: &AtomicBool) -> Result<()> {
-    let job: Job = serde_json::from_str(&read_regular(&dir.join(JOB))?)?;
+    let job: Job = serde_json::from_str(&read_regular(dir, JOB)?)?;
     let deadline = Instant::now() + Duration::from_secs(job.limits.secs);
     let mut worker = Worker { dir, key, log, stop, deadline, limits: job.limits };
     let mut report = Report::default();
@@ -232,7 +232,7 @@ impl Worker<'_> {
         let done = self.run(git, out.into());
         report.new_hosts = self.new_hosts(repo);
         done?;
-        report.commit = parse_ls_remote(&read_regular(&answer)?, &wanted);
+        report.commit = parse_ls_remote(&read_regular(self.dir, "refs")?, &wanted);
         Ok(())
     }
 
@@ -271,7 +271,7 @@ impl Worker<'_> {
         if tree.join(".gitmodules").is_file() {
             self.say("note: this repository has submodules, and Rhino Serve does not fetch them. Their folders are empty");
         }
-        if read_regular(&tree.join(".gitattributes")).is_ok_and(|t| t.contains("filter=lfs")) {
+        if read_regular(&tree, ".gitattributes").is_ok_and(|t| t.contains("filter=lfs")) {
             self.say("note: this repository keeps files in Git LFS, and Rhino Serve does not fetch them. In their place are small text files that start with `version https://git-lfs`");
         }
         Ok(())
@@ -357,7 +357,7 @@ impl Worker<'_> {
 
     /// What `ssh` added to the hosts it was told to trust.
     fn new_hosts(&self, repo: &Repo) -> Vec<String> {
-        let now = read_regular(&self.known_hosts()).unwrap_or_default();
+        let now = read_regular(self.dir, "known_hosts").unwrap_or_default();
         now.lines().filter(|l| !l.is_empty() && !repo.known_hosts.lines().any(|known| known == *l)).map(str::to_string).collect()
     }
 

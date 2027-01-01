@@ -97,9 +97,9 @@ keep = ["uploads"]                # persisted across releases
 ```
 
 Detection order for v1: Rust (`Cargo.toml`), Go (`go.mod`), Node (`package.json` + lockfile),
-Python (`pyproject.toml`/`requirements.txt`), static (`index.html`). Toolchain versions come
-from `rust-toolchain.toml`, `.nvmrc`, `go.mod`, `.python-version`, installed on demand with `mise`
-(optional dependency; clear error if missing).
+Python (`uv.lock`, `poetry.lock`, `requirements.txt`, `pyproject.toml`), static (`index.html`). The versions of
+Node.js, Python and Go come from the repo's own files and are installed on demand (see "Tools for apps"). Rust is
+not: compiling it takes more memory than these servers have, so build it elsewhere.
 
 ## Runtime and isolation
 
@@ -207,8 +207,9 @@ processes, unresponsive sites, high CPU/memory, nearly full disk; email and sign
 - Username + password (argon2id), optional TOTP, session cookie (`HttpOnly`, `Secure`,
   `SameSite=Lax`), CSRF token on mutating requests, login rate limiting.
 - API tokens (hashed in DB) for the CLI.
-- First run: `rhinoserve setup-link` prints a private link to the setup in the browser. It works once, for
-  an hour, and only while there is no account. The code is in the part of the address after `#`, which
+- First run: `rhinoserve install` prints a private link to the setup in the browser, if its output goes to a
+  terminal; `rhinoserve setup-link` prints a new one. It works once, for an hour, and only while there is no
+  account. The code is in the part of the address after `#`, which
   browsers do not send, so it is in no log and no `Referer`. `rhinoserve init` makes the account without a browser.
 - Variables are encrypted with a key stored in `/etc/rhinoserve/secret.key` (mode 0600).
 - Webhooks are verified with `X-Hub-Signature-256`.
@@ -268,7 +269,16 @@ Where the code differs from, or narrows, the design above:
   are failed with a message (whatever still runs for them is stopped first); queued ones run again.
 - **`rhinoserve.toml`:** only `app.start`, `app.health`, `app.memory`, `build.install`, `build.commands`,
   `static.dir`, `static.spa`. Designed-but-unbuilt keys log a warning in the build log; unknown
-  keys warn too. Toolchains must already be on `PATH` (no `mise` yet).
+  keys warn too.
+- **Tools for apps** (`tools.rs`; versions and ranges in `rhinoserve-build`): Rhino Serve reads the version from the
+  repo and passes it to a pinned `mise` as an argument. mise never sees the repo, because its configuration can
+  name commands to run, and gets `MISE_NO_CONFIG=1`. It runs in the deploy's build unit as `rhinoserve-tools`, with the
+  builds' sandbox, 512 MB, and one writable folder: `/opt/rhinoserve/tools/<tool>-<version>`. That folder is
+  closed until root takes it over and opens it as the very last step, so "root's and open" means complete.
+  `Plan::path` lists a release's folders and goes in front of `PATH` for its build and for every start; what no
+  startable or unfinished deploy and no project's newest one lists is deleted after each deploy. One installation at
+  a time. The default Node.js is 24 rather than 26, because 25 and later need `libatomic1`, which Debian 12 and Ubuntu 24.04 do not have
+  (Rhino Serve installs it with apt when a repo asks for those). Corepack is not used: Node.js 26 comes without it.
 - **Auth:** argon2id passwords; session token is 32 random bytes in an `HttpOnly; SameSite=Lax`
   cookie with only its SHA-256 stored; `Secure` with `--secure-cookies`, or when the sign-in came
   over HTTPS according to a proxy on this machine (not merely because HTTPS is on: an owner fixing
@@ -304,7 +314,7 @@ Where the code differs from, or narrows, the design above:
 - **API tokens:** `rhs_` and 64 hex digits, SHA-256 stored, for everything or one project with its
   previews. `ApiAuth` (`tokens.rs`) is the only way into `/api/`; what a project's token may reach
   is decided there from the form of the route, and anything it does not know is refused.
-- **Not built yet:** TLS, `rhinoserve install` (unit file, firewall, directories),
+- **Not built yet:** TLS, firewall rules (`rhinoserve install` only names the ports),
   pull-request previews, email alerts (needs TLS, so it
   arrives with ACME), per-app CPU limits, webhooks and auto-deploy,
   stop/start buttons, `max_body` / `max_connections` limits.
@@ -397,8 +407,8 @@ Where the code differs from, or narrows, the design above:
     `scripts/e2e/engine.sh` tries every socket a build can find.
   - One system user per project, `sv-<project id>`, created on first deploy and removed when the
     project is deleted. Builds and the app both run as it. Builds start from a cleared
-    environment (`PATH`, `HOME`, `TMPDIR`, project variables). Toolchains must be on the system `PATH` (per-user installs such as nvm are
-    not visible to the project user).
+    environment (`PATH`, `HOME`, `TMPDIR`, project variables). A Node.js or Go of the server's own is used when it is on
+    the system `PATH` and fits (per-user installs such as nvm are not visible to the project user).
   - Unit hardening: `NoNewPrivileges`, `ProtectSystem=strict` (writable only: the release and the
     project home), `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible`, kernel and
     cgroup protections, no capabilities, `RestrictNamespaces`, `RestrictAddressFamilies`,
@@ -419,7 +429,8 @@ Where the code differs from, or narrows, the design above:
   - Static sites run `rhinoserve static-server` (hidden subcommand) as a unit under the project user,
     so a symlink in a repo cannot make root serve `/etc/shadow`.
   - Untrusted repo content: `package.json`, `Cargo.toml` and `rhinoserve.toml` are read through
-    `read_regular`, which refuses symlinks (a TOML error would otherwise echo the target file);
+    `read_regular`, which refuses symlinks, also as a folder in the path if it leads out of the release (a TOML
+    error would otherwise echo the target file), and files over 4 MB;
     a release is extracted and read while only root can enter its directory, and then handed to the
     project user from the inside out, top directory last, without following symlinks. Root does not
     walk or read it again: the user may have processes that swap a directory for a link meanwhile.
@@ -428,8 +439,8 @@ Where the code differs from, or narrows, the design above:
     project deleted last, so a project's first deploy clears away anything already there under its number.
   - Filesystem: `umask 077` in non-dev mode; data root `0711`, `projects/<id>` `0711`, everything
     else private to root, database files forced to `0600`.
-  - Known gaps: apps may bind `0.0.0.0` (the firewall that hides direct ports is part of
-    `rhinoserve install`, milestone 6); the data directory must not contain whitespace and must not be
+  - Known gaps: apps may bind `0.0.0.0` (hiding those ports is up to the owner's
+    firewall; `rhinoserve install` changes none); the data directory must not contain whitespace and must not be
     under `/tmp`, `/home` or `/run`; no per-app CPU limits yet. A local mail server that runs commands
     from `~/.forward` (Postfix does by default) would run a project's outside its unit.
 - **Auto-deploy (webhooks and polling):**
@@ -479,7 +490,7 @@ Where the code differs from, or narrows, the design above:
   - `POST /api/v1/projects/{id}/upload` streams to `<data-dir>/uploads/*.part` (at most 512 MB) and
     answers with a deploy ID, if the token and the project are still the same when the file is complete.
     The deploy waits for its turn like any other, and then starts the files as they are: no install and no
-    build. One upload per project can wait; a newer one takes its place.
+    build, except for the packages of a Python app, which cannot be packed on another computer. One upload per project can wait; a newer one takes its place.
   - A repository may hold links that lead outside it, because a build could make them anyway, and root
     follows none. In an upload they are refused, as are setuid files, devices and pipes in both.
 - **Branch previews:** a preview is a child project (`parent_id`), so deploys, the proxy, rollback,
@@ -637,10 +648,10 @@ Where the code differs from, or narrows, the design above:
     server adds its round-trip time to each (about ten queries for the dashboard). Keep rhinoserve
     and the database in the same region. Not yet optimised: sessions are checked on every request
     and the sampler writes one statement per project per tick.
-  - **Tests.** `scripts/test-postgres.sh` runs the whole suite on SQLite and then on PostgreSQL in
-    throwaway containers (a plain server and a TLS server with a private CA); `PG_VERSION=15` picks
-    the version. The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184
-    end-to-end checks with `RHINOSERVE_DATABASE_URL` set.
+  - **Tests.** CI runs the whole suite on SQLite and again on PostgreSQL, and
+    `scripts/test-postgres-tls.sh` covers TLS with a private CA; both use an ordinary PostgreSQL.
+    The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184 end-to-end
+    checks with `RHINOSERVE_DATABASE_URL` set.
 - **Doppler:** a project's environment variables can come from Doppler instead of the settings form.
   The owner pastes a Doppler *service token* (`dp.st.…`, which names one project and config by
   itself) on the project page; Rhino Serve verifies it against Doppler before saving it, and from then
@@ -824,8 +835,8 @@ Where the code differs from, or narrows, the design above:
     is covered by unit tests and a hand-built equivalent running in production.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
-- **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`
-  (real systemd, Linux). Asserted on any machine: no request dropped or misrouted under 64
+- **Load test:** `scripts/loadtest.sh` (dev mode), or with `RHINOSERVE_MODE=system` as root on a Linux
+  server (real systemd). Asserted on any machine: no request dropped or misrouted under 64
   keep-alive connections; the proxy's counters equal what was sent and bytes served; the rate limit
   admits `burst + rate x time` within 6% (measured 1199 against an expected 1200) with every
   rejection a 429 carrying `Retry-After`; a forged `X-Forwarded-For` does not evade it; unlimited
@@ -839,11 +850,10 @@ Where the code differs from, or narrows, the design above:
   answers, one visitor taking more than their share, a page of 150 pictures, WebSockets that stay quiet or are abandoned,
   the sign-in cookie, unsigned webhooks, and running out of files.
 - **Verification:** `cargo test --workspace` (122 unit tests); `scripts/smoke.sh` (184 end-to-end
-  checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
-  script against the real systemd runner inside a throwaway privileged Debian container (needs
-  Docker on the machine running the test; Rhino Serve itself never uses it). Last results: 184 checks in dev mode, 212 under real
-  systemd, and the 43-check load test under real systemd (`TESTS="smoke load"`), all passing. The script covers login, static and Node
-  deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
+  checks in dev mode against local git repos); and the same script with `RHINOSERVE_MODE=system`,
+  which CI runs as root on a Linux machine with real systemd. Last results: 184 checks in dev mode,
+  212 under real systemd, and the 43-check load test under real systemd, all passing. The script
+  covers login, static and Node deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
   the swap, a failed deploy keeping the old release, rollback, upgrade tunnelling, 429/404/503/400,
   untrusted-repo symlinks, signed webhooks (wrong secret, missing header, tampered body, wrong
   content type, replay), polling, a failing commit not redeploying, previews (production variable
@@ -863,4 +873,4 @@ Where the code differs from, or narrows, the design above:
 4. **Triggers (done):** GitHub webhook + polling, branch auto-deploy, previews.
 5. **Observability (done):** log streaming, metrics, uptime, alerts, audit log.
 6. **TLS + hardening:** ACME, encrypted variables, rate limits, `rhinoserve install` (unit + user + dirs).
-7. **Later:** workers/cron, Python stack, multi-server agent mode, services.
+7. **Later:** workers/cron, multi-server agent mode, services.

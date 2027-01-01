@@ -380,6 +380,14 @@ fn an_upload_is_run_as_it_is_and_never_built() {
     let none = ProjectConfig::default();
     let node = plan(r#"echo '{"scripts":{"build":"x","start":"node s.js"}}' >package.json"#, &none).unwrap();
     assert!(node.install.is_none() && node.build.is_empty() && matches!(node.run, RunKind::Command { .. }));
+    // An environment cannot come from another computer, so a Python app gets its packages here.
+    let python = plan("echo flask >requirements.txt && echo 'web: flask run' >Procfile", &none).unwrap();
+    assert!(python.install.unwrap().contains("pip install -r requirements.txt") && python.path == [".venv/bin"]);
+    // The command in the settings that installs something else is not for an upload, and leaves nothing behind.
+    let mut pip = ProjectConfig::default();
+    pip.build.install = Some("pip install x".into());
+    let node = plan(r#"echo '{"scripts":{"start":"node s.js"}}' >package.json"#, &pip).unwrap();
+    assert!(node.install.is_none() && node.build.is_empty() && node.path.is_empty());
     let one = plan("echo x >my-api && chmod +x my-api && echo x >config.json", &none).unwrap();
     assert!(matches!(one.run, RunKind::Command { cmd } if cmd == "./my-api"));
     // Not with a name that would mean something to a shell, and not when there is a choice.

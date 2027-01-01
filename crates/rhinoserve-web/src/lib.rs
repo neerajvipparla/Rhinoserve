@@ -27,6 +27,7 @@ pub mod sources;
 mod sources_tests;
 pub mod state;
 pub mod tokens;
+pub mod tools;
 pub mod ui;
 pub mod uploads;
 pub mod views;

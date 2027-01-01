@@ -704,6 +704,10 @@ impl Drop for PgBackend {
     }
 }
 
+pub(crate) fn schema_version() -> i64 {
+    MIGRATIONS.len() as i64
+}
+
 fn migrate(c: &Conn) -> anyhow::Result<()> {
     // Databases from before the project was renamed keep their history.
     c.batch("ALTER TABLE IF EXISTS serveit_schema RENAME TO rhinoserve_schema")?;
@@ -1069,7 +1073,7 @@ mod tests {
         }
     }
 
-    /// Needs a TLS-enabled server with a self-signed certificate (see scripts/test-postgres.sh):
+    /// Needs a TLS-enabled server with a self-signed certificate (see scripts/test-postgres-tls.sh):
     /// `RHINOSERVE_TEST_TLS_URL` is its URL without `sslmode`, `RHINOSERVE_TEST_TLS_CA` its certificate.
     #[test]
     fn tls_modes_behave_like_libpq() {

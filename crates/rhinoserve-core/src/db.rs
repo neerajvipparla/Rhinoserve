@@ -1,8 +1,8 @@
 use crate::pg::{PgBackend, PgTarget};
 use crate::secrets::{SecretKey, process_key};
 use crate::sql::{Conn, Kind};
-use anyhow::{Context, Result};
-use rusqlite::Connection;
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -130,8 +130,57 @@ impl Db {
     }
 }
 
+/// How many migrations this build knows, for SQLite and for PostgreSQL. `rhinoserve update` compares
+/// them, so that an older build is never put on top of a newer database by accident.
+pub fn schema_versions() -> (i64, i64) {
+    (MIGRATIONS.len() as i64, crate::pg::schema_version())
+}
+
+/// Open an existing SQLite file as it is: no migration, and never creating one.
+fn open_as_is(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("opening {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+/// How many migrations a SQLite file has had, without changing it. This reads the whole file, and
+/// fails if any of it is damaged: the number is on the first page, which can be fine when others are not.
+pub fn sqlite_schema_version(path: &Path) -> Result<i64> {
+    let conn = open_as_is(path)?;
+    let version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let verdict: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if verdict != "ok" {
+        bail!("it is damaged: {}", verdict.trim());
+    }
+    Ok(version)
+}
+
+/// Write a complete copy of a SQLite database to `to`, readable only by this user. SQLite makes
+/// the copy itself, so it includes the write-ahead log and is consistent even if the database is in
+/// use (copying the file would be neither). `to` appears only once it is complete.
+pub fn copy_sqlite(from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut partial = to.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = std::path::PathBuf::from(partial);
+    let _ = std::fs::remove_file(&partial);
+    // SQLite accepts an existing empty file, which is how the copy gets its permissions up front.
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial)?;
+    let name = partial.to_str().context("the path of the copy must be valid UTF-8")?;
+    open_as_is(from)?
+        .execute("VACUUM INTO ?1", [name])
+        .with_context(|| format!("copying {} to {name}", from.display()))?;
+    std::fs::File::open(&partial)?.sync_all()?;
+    std::fs::rename(&partial, to)?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current > MIGRATIONS.len() as i64 {
+        bail!("this database was created by a newer rhinoserve (schema version {current}, this build knows {})", MIGRATIONS.len());
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)
@@ -159,6 +208,48 @@ mod tests {
         assert_eq!(v, MIGRATIONS.len() as i64);
         assert!(db.describe().starts_with("SQLite "));
         assert!(!db.is_postgres());
+    }
+
+    #[test]
+    fn a_database_from_a_newer_version_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        Db::open(&path).unwrap();
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 9999).unwrap();
+        let err = Db::open(&path).err().expect("must not open").to_string();
+        assert!(err.contains("newer rhinoserve"), "{err}");
+        assert_eq!(sqlite_schema_version(&path).unwrap(), 9999);
+
+        // One bad page in the middle, as after a bad sector. The first page still looks fine.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t (x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO t SELECT hex(randomblob(50)) FROM n;").unwrap();
+        drop(conn);
+        assert!(sqlite_schema_version(&path).is_ok());
+        let mut bytes = std::fs::read(&path).unwrap();
+        let middle = bytes.len() / 4096 - 3;
+        bytes[middle * 4096..(middle + 1) * 4096].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(sqlite_schema_version(&path).unwrap_err().to_string().contains("damaged"));
+    }
+
+    #[test]
+    fn a_copy_includes_what_is_still_in_the_write_ahead_log_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (live, copy) = (dir.path().join("live.db"), dir.path().join("copy.db"));
+        // Still open, so its last writes are only in live.db-wal.
+        let db = Db::open(&live).unwrap();
+        db.set_setting("k", "v").unwrap();
+        assert!(std::fs::metadata(dir.path().join("live.db-wal")).unwrap().len() > 0);
+
+        copy_sqlite(&live, &copy).unwrap();
+        copy_sqlite(&live, &copy).unwrap(); // again, over the first one
+
+        assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(sqlite_schema_version(&copy).unwrap(), schema_versions().0);
+        assert_eq!(Db::open(&copy).unwrap().get_setting("k").unwrap().as_deref(), Some("v"));
+        assert!(copy_sqlite(&dir.path().join("missing.db"), &copy).is_err());
+        assert!(!dir.path().join("missing.db").exists(), "asking about a file must not create it");
     }
 
     #[test]

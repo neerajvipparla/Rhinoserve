@@ -54,6 +54,8 @@ pub struct Inner {
     pub(crate) uploads: Mutex<Vec<(i64, i64, Option<i64>)>>,
     /// Why the last look for new commits failed, by project.
     pub(crate) source_problems: Mutex<HashMap<i64, String>>,
+    /// Held while tools are installed or cleared out, so neither happens twice or to the other.
+    pub(crate) tools_lock: tokio::sync::Mutex<()>,
     /// Serializes preview creation so two webhooks for one new branch make one preview.
     pub(crate) preview_lock: Mutex<()>,
     /// (window start, events) for audit entries anyone can cause without logging in.
@@ -107,6 +109,7 @@ impl AppState {
             build_turn: Arc::new(tokio::sync::Semaphore::new(1)),
             uploads: Mutex::default(),
             source_problems: Mutex::default(),
+            tools_lock: Default::default(),
             preview_lock: Mutex::default(),
             unauth_audit: Mutex::new((Instant::now(), 0)),
             passwords: Default::default(),

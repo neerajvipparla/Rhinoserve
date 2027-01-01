@@ -78,6 +78,20 @@ pub fn fetch_name(deploy: i64) -> String {
     format!("d{deploy}")
 }
 
+/// One run of the program that installs tools (Node.js, Python, Go) for a deploy.
+#[derive(Clone, Debug)]
+pub struct ToolStep {
+    pub deploy: i64,
+    /// Just made, and closed to everyone else. The only place the program can write; its home is `work` in here.
+    pub dir: PathBuf,
+    /// An absolute path and its arguments. No shell reads them.
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// Output is appended here.
+    pub log: PathBuf,
+    pub timeout: Duration,
+}
+
 /// How a command that was run to its end finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepEnd {
@@ -161,6 +175,18 @@ pub trait Runner: Send + Sync {
     async fn run_fetch(&self, step: FetchStep) -> Result<StepEnd> {
         fetch::on_a_thread(step).await?;
         Ok(StepEnd::Success)
+    }
+
+    /// Where tools are installed for every project to share. `None`: this runner uses what the
+    /// machine has.
+    fn tools_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Run the tool installer and wait for it, as a user of its own. It counts as the deploy's build
+    /// step: [`stop_build`](Self::stop_build) and [`stop_all_builds`](Self::stop_all_builds) stop it.
+    async fn run_tool_step(&self, _step: ToolStep) -> Result<StepEnd> {
+        anyhow::bail!("this runner does not install tools")
     }
 
     /// Stop a deploy's fetch or build step, if one is running, with everything it started. An error

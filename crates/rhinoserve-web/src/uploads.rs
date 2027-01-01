@@ -212,7 +212,8 @@ async fn replace_waiting(state: &AppState, project_id: i64, deploy_id: i64) {
     }
 }
 
-/// How to run what was uploaded. It is built already, so there is nothing to install or build.
+/// How to run what was uploaded. It is built already, so there is nothing to install or build, except for
+/// a Python app: an environment names folders of the computer it was made on, so none can be uploaded.
 pub fn plan(release: &std::path::Path, cfg: &ProjectConfig) -> Result<Plan> {
     let mut plan = match rhinoserve_build::detect(release, cfg) {
         Ok(plan) => plan,
@@ -229,7 +230,9 @@ pub fn plan(release: &std::path::Path, cfg: &ProjectConfig) -> Result<Plan> {
             }
         }
     };
-    (plan.install, plan.build) = (None, Vec::new());
+    if plan.stack != "python" {
+        (plan.install, plan.build, plan.path) = (None, Vec::new(), Vec::new());
+    }
     Ok(plan)
 }
 

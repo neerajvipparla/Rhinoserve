@@ -404,18 +404,29 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
 
     // ---- plan + build ----
     db.set_deploy_status(deploy_id, status::BUILDING)?;
-    let mut cfg = read_config(&release, log)?;
-    let mut overrides = command_overrides(state, &project)?;
-    if uploaded {
-        (overrides.install, overrides.build) = (None, None);
-    }
-    if !overrides.is_empty() {
+    let overrides = command_overrides(state, &project)?;
+    let mut own = overrides.set_fields();
+    // How long this takes is up to the repository, and the proxy runs on the async threads.
+    let (dir, to) = (release.clone(), log.to_path_buf());
+    let (mut plan, tools, own_install) = tokio::task::spawn_blocking(move || {
+        let mut cfg = read_config(&dir, &to)?;
         cfg.apply_overrides(&overrides);
-        append_log(log, &format!("using the project's own {} command(s) from its settings", overrides.set_fields().join(", ")));
+        let plan = if uploaded { uploads::plan(&dir, &cfg)? } else { rhinoserve_build::detect(&dir, &cfg)? };
+        let mut tools = rhinoserve_build::wanted_tools(&dir, &plan)?;
+        // A Go program that was built elsewhere needs nothing to run.
+        tools.retain(|t| !uploaded || t.tool != "go" || rhinoserve_build::runs(&plan, &["go"]));
+        anyhow::Ok((plan, tools, cfg.build.install.is_some()))
+    })
+    .await??;
+    own.retain(|field| !uploaded || plan.stack == "python" || !["install", "build"].contains(field));
+    if !own.is_empty() {
+        append_log(log, &format!("using the project's own {} command(s) from its settings", own.join(", ")));
     }
-    let plan = if uploaded { uploads::plan(&release, &cfg)? } else { rhinoserve_build::detect(&release, &cfg)? };
     db.set_deploy_plan(deploy_id, &serde_json::to_string(&plan)?)?;
     append_log(log, &format!("detected {} ({})", plan.stack, describe(&plan)));
+    if !plan.path.is_empty() && (own_install || plan.stack != "python") {
+        append_log(log, "`python3` and `pip` in this project's commands are those of the release's own environment, .venv, which does not see Python packages from apt. To use those, write /usr/bin/python3 instead");
+    }
     if let (Some(setting), Some(file)) = (settings_of(state, &project)?.memory_limit_mb, plan.memory_mb)
         && setting != file {
             append_log(log, &format!("the memory limit is {setting} MB, from the project's settings; rhinoserve.toml says {file} MB"));
@@ -426,7 +437,8 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         hand_over(&release, sb.uid, sb.gid)?;
     }
 
-    let mut build_env = env.clone();
+    crate::tools::provide(state, project_id, deploy_id, &mut plan, &tools, &env, log).await?;
+    let mut build_env = crate::tools::environment(state, &plan, &release, env.clone())?;
     build_env.push(("CI".into(), "1".into()));
     let memory_mb = state.runner.build_memory_mb();
     let node_heap_mb = node_heap_mb(&env, memory_mb);
@@ -449,6 +461,9 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         });
         let end = crate::logs::capped(log, end).await.map_err(|e| anyhow!("`{step}`: {e:#}"))?;
         if let Some(problem) = build_problem(step, end, memory_mb, node_heap_mb) {
+            if let Some(hint) = crate::tools::hint(state, &tools, step) {
+                append_log(log, hint);
+            }
             bail!(problem);
         }
     }
@@ -505,6 +520,7 @@ async fn start_and_gate(
     let reservation = alloc_port()?;
     let port = reservation.port();
     let memory_mb = memory_limit(state, project, plan)?;
+    let env = crate::tools::environment(state, plan, &state.paths.release_dir(project.id, deploy_id), env)?;
     let started = state
         .runner
         .start(StartSpec {
@@ -631,11 +647,13 @@ pub fn command_overrides(state: &AppState, project: &Project) -> Result<config::
 }
 
 fn read_config(release: &Path, log: &Path) -> Result<ProjectConfig> {
-    let path = release.join("rhinoserve.toml");
-    if !path.is_file() {
+    if !release.join("rhinoserve.toml").is_file() {
+        if release.join("serveit.toml").is_file() {
+            append_log(log, "WARNING: this repo has a serveit.toml, which is no longer read, so its settings are NOT applied. Rename it to rhinoserve.toml and deploy again");
+        }
         return Ok(ProjectConfig::default());
     }
-    let text = rhinoserve_core::util::read_regular(&path)?;
+    let text = rhinoserve_core::util::read_regular(release, "rhinoserve.toml")?;
     let (cfg, warnings) = config::parse(&text).map_err(|e| anyhow!(e))?;
     for w in warnings {
         append_log(log, &format!("warning: {w}"));
@@ -659,13 +677,14 @@ fn describe(plan: &Plan) -> String {
 ///
 /// Needs the project's lock: a rollback could be starting one of the releases this deletes.
 async fn prune(state: &AppState, project_id: i64, _lock: &tokio::sync::MutexGuard<'_, ()>) {
-    let state = state.clone();
+    let (state, for_tools) = (state.clone(), state.clone());
     let _ = tokio::task::spawn_blocking(move || {
         if let Err(e) = prune_now(&state, project_id) {
             tracing::warn!("clearing out old files of project {project_id}: {e:#}");
         }
     })
     .await;
+    crate::tools::prune(&for_tools).await;
 }
 
 fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
@@ -751,6 +770,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
     state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).remove(&project_id);
+    crate::tools::prune(state).await;
     // The project is gone either way; someone has to know that not everything of it is.
     if let Err(e) = removed {
         tracing::error!("project {project_id} was deleted, but not completely: {e:#}");
@@ -918,6 +938,21 @@ mod tests {
         state.db.promote_deploy(project, deploy).unwrap();
         state.proxy.set_upstream(project, Some(Upstream::new(deploy, 1)), None);
         (project, deploy)
+    }
+
+    #[test]
+    fn a_repo_that_still_has_serveit_toml_is_told_to_rename_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(dir.path().join("serveit.toml"), "[app]\nstart = \"./old\"\n").unwrap();
+        assert!(read_config(dir.path(), &log).unwrap().app.start.is_none());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("Rename it to rhinoserve.toml"), "{text}");
+
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(dir.path().join("rhinoserve.toml"), "[app]\nstart = \"./new\"\n").unwrap();
+        assert_eq!(read_config(dir.path(), &log).unwrap().app.start.as_deref(), Some("./new"));
+        assert!(!log.exists(), "nothing to say once it is there");
     }
 
     #[tokio::test]
@@ -1128,6 +1163,39 @@ mod tests {
         assert!(state.db.get_deploy(queued).unwrap().is_none() && state.deploy_tasks.lock().unwrap().is_empty());
         assert!(!state.paths.project_dir(p).exists(), "and nothing writes there again: {:?}", state.db.recent_audit(1, None));
         assert_eq!(state.build_turn.available_permits(), 1, "the next project can build");
+    }
+
+    #[tokio::test]
+    async fn a_build_gets_the_version_the_repo_asks_for() {
+        let fake = crate::tools::tests::FakeMise::new();
+        let state = crate::state::test_state_with_runner(fake.clone());
+        let files = repo(&[("rhinoserve.toml", "[build]\ncommands = [\"node > version\"]\n"), ("index.html", "x"), (".nvmrc", "1.1.0")]);
+        let p = project(&state, "web", &files);
+        let d = trigger(&state, p, "test").await.unwrap();
+        assert_eq!(finished(&state, d).await.status, status::LIVE, "{}", log_of(&state, p, d));
+        assert_eq!(std::fs::read_to_string(state.paths.release_dir(p, d).join("version")).unwrap(), "fake 1.1.0\n");
+        let bin = fake.base().join("node-1.1.0/tool/bin");
+        assert!(deploy_row(&state, d).plan.unwrap().contains(&*bin.to_string_lossy()), "kept with the release, for its next start");
+    }
+
+    #[tokio::test]
+    async fn packages_that_do_not_install_lead_to_a_hint_when_nothing_asks_for_a_python_version() {
+        let state = crate::state::test_state_with_runner(crate::tools::tests::FakeMise::new());
+        let config = ("rhinoserve.toml", "[build]\ninstall = \"echo install; exit 3\"\n[app]\nstart = \"gunicorn app:app\"\n");
+        let files = repo(&[config, ("requirements.txt", "numpy==1.26.4\n")]);
+        let p = project(&state, "api", &files);
+        let d = trigger(&state, p, "test").await.unwrap();
+        assert!(finished(&state, d).await.error.unwrap().contains("exited with code 3"));
+        let log = log_of(&state, p, d);
+        assert!(log.contains("To use those, write /usr/bin/python3"), "{log}");
+        assert!(log.contains("write 3.12 in a file named .python-version"), "{log}");
+
+        let files = repo(&[config, ("requirements.txt", "numpy==1.26.4\n"), (".python-version", "1.1.0")]);
+        let p = project(&state, "named", &files);
+        let d = trigger(&state, p, "test").await.unwrap();
+        finished(&state, d).await;
+        let log = log_of(&state, p, d);
+        assert!(log.contains("Python 1.1.0 (.python-version asks for 1.1.0)") && !log.contains("write 3.12"), "{log}");
     }
 
     /// A runner whose apps run out of memory and whose clean-up fails, which records what it was asked.

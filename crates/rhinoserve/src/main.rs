@@ -1,4 +1,13 @@
+mod install;
 mod owner;
+mod service;
+mod serveit;
+mod swap;
+mod sys;
+#[cfg(test)]
+mod testing;
+mod uninstall;
+mod update;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -60,6 +69,15 @@ enum DbCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Set up this server: run Rhino Serve as a service that starts by itself. Safe to run again.
+    Install(install::Args),
+    /// Update to the newest version, and go back by itself if that one does not start.
+    Update(update::Args),
+    /// Remove Rhino Serve from this server. Your data stays unless you say otherwise.
+    Uninstall(uninstall::Args),
+    /// Internal: what another version needs to know before it installs this one.
+    #[command(hide = true)]
+    ReleaseInfo,
     /// Create the first admin user.
     Init {
         #[arg(long)]
@@ -71,9 +89,10 @@ enum Command {
     /// Print a new link for setting up Rhino Serve in the browser. It makes the first account, works
     /// once and for an hour, and replaces any earlier link.
     SetupLink {
-        /// Where the dashboard listens (`serve --bind`).
-        #[arg(long, default_value = "127.0.0.1:8080", env = "RHINOSERVE_BIND")]
-        bind: SocketAddr,
+        /// Where the dashboard listens (`serve --bind`). Defaults to what the installed service uses,
+        /// otherwise 127.0.0.1:8080.
+        #[arg(long, env = "RHINOSERVE_BIND")]
+        bind: Option<SocketAddr>,
     },
     /// Print a Caddyfile that puts HTTPS (Let's Encrypt certificates) in front of rhinoserve.
     CaddyConfig {
@@ -134,7 +153,7 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8080", env = "RHINOSERVE_BIND")]
         bind: SocketAddr,
         /// Mark the session cookie Secure. Only enable when serving over HTTPS.
-        #[arg(long)]
+        #[arg(long, env = "RHINOSERVE_SECURE_COOKIES", value_parser = clap::builder::FalseyValueParser::new())]
         secure_cookies: bool,
         /// Run the host-routed reverse proxy for your apps on this address (e.g. 0.0.0.0:80).
         #[arg(long, env = "RHINOSERVE_PROXY_BIND")]
@@ -166,10 +185,10 @@ enum Command {
         /// A TLS terminator (Caddy, nginx) runs on this machine in front of rhinoserve: believe the
         /// X-Forwarded-For and X-Forwarded-Proto it sends, but only on connections from this machine.
         /// Without it every visitor looks like 127.0.0.1 (one shared rate limit) and apps are told "http".
-        #[arg(long)]
+        #[arg(long, env = "RHINOSERVE_TRUST_LOCAL_PROXY", value_parser = clap::builder::FalseyValueParser::new())]
         trust_local_proxy: bool,
         /// Do not suggest local repositories on the new-project form.
-        #[arg(long, conflicts_with = "repos_dir")]
+        #[arg(long, conflicts_with = "repos_dir", env = "RHINOSERVE_NO_REPOS_DIR", value_parser = clap::builder::FalseyValueParser::new())]
         no_repos_dir: bool,
     },
 }
@@ -221,18 +240,39 @@ async fn main() -> Result<()> {
         // SAFETY: umask has no preconditions and we have not spawned threads that depend on it.
         unsafe { libc::umask(0o077) };
     }
-    let data_dir = cli.data_dir.unwrap_or_else(|| {
+    let sys = sys::Sys::real();
+    let mut data = install::Data { dir: cli.data_dir, url: cli.database_url, url_file: cli.database_url_file, key_file: cli.secret_key_file };
+    let another = data.names_database();
+    match &cli.command {
+        Command::Install(args) => return install::run(&sys, args, &data, &std::env::current_exe()?),
+        Command::Update(args) => return update::run(&sys, args),
+        Command::Uninstall(args) => return uninstall::run(&sys, args),
+        Command::ReleaseInfo => {
+            print!("{}", service::Release::this().describe());
+            return Ok(());
+        }
+        // On an installed server these work on the service's data, wherever its settings say that is.
+        // Otherwise `init` could create the admin in a database nobody looks at.
+        Command::Init { .. } | Command::SetupLink { .. } | Command::Db { .. } | Command::User { .. } | Command::Key { .. } if !cli.dev => {
+            data = data.or_installed(&sys).context("run this as root (sudo)")?;
+        }
+        _ => {}
+    }
+    let data_dir = data.dir.unwrap_or_else(|| {
         if cli.dev { PathBuf::from("./.rhinoserve") } else { PathBuf::from("/srv/rhinoserve") }
     });
+    let database_url = database_url(data.url.as_deref(), data.url_file.as_deref())?;
+    if database_url.is_none() && serveit::left_behind(&sys, &data_dir) {
+        bail!("{}", serveit::refusal(&data_dir, cli.dev));
+    }
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("creating data dir {}", data_dir.display()))?;
     let data_dir = data_dir.canonicalize()?;
     let paths = Paths::new(data_dir);
-    let secret_key_file = cli.secret_key_file.unwrap_or_else(|| paths.secret_key(cli.dev));
+    let secret_key_file = data.key_file.unwrap_or_else(|| paths.secret_key(cli.dev));
     if let Command::Key { command: owner::KeyCommand::Export } = &cli.command {
         return owner::export_key(&secret_key_file);
     }
-    let database_url = database_url(cli.database_url.as_deref(), cli.database_url_file.as_deref())?;
     if let Command::Db { command } = &cli.command {
         return db_command(command, database_url.as_deref(), &paths);
     }
@@ -245,6 +285,12 @@ async fn main() -> Result<()> {
         Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::SetupLink { bind } => {
+            let bind = match bind {
+                Some(bind) => bind,
+                // Not the installed service's data, so not its address either.
+                None if cli.dev || another => sys::Settings::default().bind()?,
+                None => sys::Settings::load(&sys).context("run this as root (sudo)")?.unwrap_or_default().bind()?,
+            };
             println!("{}", owner::setup_link(&db, bind)?);
             Ok(())
         }
@@ -253,7 +299,7 @@ async fn main() -> Result<()> {
             owner::clear_unreadable(&db, &secret_key_file, delete, key_is_lost)
         }
         Command::Key { .. } => owner::import_key(&db, &secret_key_file),
-        Command::StaticServer { .. } | Command::FetchWorker { .. } | Command::CaddyConfig { .. } => unreachable!("handled above"),
+        Command::StaticServer { .. } | Command::FetchWorker { .. } | Command::CaddyConfig { .. } | Command::Install(_) | Command::Update(_) | Command::Uninstall(_) | Command::ReleaseInfo => unreachable!("handled above"),
         Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, build_memory_mb, check_interval, repos_dir, trust_local_proxy, no_repos_dir } => {
             // An explicit directory must exist; the home default is used only if it can be read.
             let repos_dir = match repos_dir {
