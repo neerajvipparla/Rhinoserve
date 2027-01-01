@@ -302,7 +302,7 @@ Where the code differs from, or narrows, the design above:
 - **API tokens:** `rhs_` and 64 hex digits, SHA-256 stored, for everything or one project with its
   previews. `ApiAuth` (`tokens.rs`) is the only way into `/api/`; what a project's token may reach
   is decided there from the form of the route, and anything it does not know is refused.
-- **Not built yet:** TLS, `rhinoserve install` (unit file, firewall, directories), private-repo
+- **Not built yet:** TLS, firewall rules (`rhinoserve install` only names the ports), private-repo
   credentials (deploy keys, tokens), pull-request previews, email alerts (needs TLS, so it
   arrives with ACME), per-app CPU limits, webhooks and auto-deploy,
   stop/start buttons, `max_body` / `max_connections` limits.
@@ -382,8 +382,8 @@ Where the code differs from, or narrows, the design above:
     project deleted last, so a project's first deploy clears away anything already there under its number.
   - Filesystem: `umask 077` in non-dev mode; data root `0711`, `projects/<id>` `0711`, everything
     else private to root, database files forced to `0600`.
-  - Known gaps: apps may bind `0.0.0.0` (the firewall that hides direct ports is part of
-    `rhinoserve install`, milestone 6); the data directory must not contain whitespace and must not be
+  - Known gaps: apps may bind `0.0.0.0` (hiding those ports is up to the owner's
+    firewall; `rhinoserve install` changes none); the data directory must not contain whitespace and must not be
     under `/tmp`, `/home` or `/run`; no per-app CPU limits yet. A local mail server that runs commands
     from `~/.forward` (Postfix does by default) would run a project's outside its unit.
 - **Auto-deploy (webhooks and polling):**
