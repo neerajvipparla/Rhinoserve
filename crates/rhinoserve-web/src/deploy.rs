@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::FutureExt;
 use rhinoserve_core::config::{self, ProjectConfig};
 use rhinoserve_core::models::{Plan, Project, status};
-use rhinoserve_run::exec::{append_log, hand_over, private_dir, run_capture, run_logged};
+use rhinoserve_run::exec::{append_log, hand_over, private_dir, remove_dir, run_capture, run_logged};
 use rhinoserve_proxy::{DASHBOARD, Upstream};
 use rhinoserve_run::{BuildStep, StartSpec, StepEnd, alloc_port, health, stats};
 use std::collections::{HashMap, HashSet};
@@ -38,6 +38,10 @@ const STOP_GRACE: Duration = Duration::from_secs(15);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Release directories kept per project: the live one plus the newest others, as rollback targets.
 const KEEP_RELEASES: usize = 3;
+/// Deploys whose build and app logs are kept, per project, besides those of the releases above.
+pub const KEEP_LOGS: i64 = 10;
+/// How often, a second apart, to try to record that a deploy failed.
+const RECORD_TRIES: u32 = 30;
 
 /// Queue a deploy of the project's configured branch and return its id immediately.
 pub async fn trigger(state: &AppState, project_id: i64, source: &str) -> Result<i64> {
@@ -106,41 +110,93 @@ async fn abandon(state: &AppState, project_id: i64, deploy_id: i64, task: JoinHa
     // be writing. What systemd runs for it goes on until it is stopped.
     task.abort();
     let _ = task.await;
-    state.runner.stop_build(deploy_id).await;
+    let stopped = state.runner.stop_build(deploy_id).await.map_err(|e| {
+        anyhow!("the deploy was cancelled, but its build could not be stopped and may still be running: {e:#}. Restarting Rhino Serve tries again")
+    });
     state.runner.stop(deploy_id, STOP_GRACE).await;
-    append_log(&state.paths.build_log(project_id, deploy_id), "deploy cancelled");
+    let note = stopped.as_ref().map_or_else(|e| format!("{e:#}"), |()| "deploy cancelled".into());
+    append_log(&state.paths.build_log(project_id, deploy_id), &note);
     state.db.cancel_deploy(deploy_id)?;
     remove_dirs(vec![state.paths.release_dir(project_id, deploy_id)]).await;
-    Ok(())
+    stopped
 }
 
-/// rhinoserve is stopping: end every build. Deploys that were waiting stay queued and run after the
-/// next start; the ones at work are reported then (see [`reconcile`]).
+/// rhinoserve is stopping: let no new build begin, and end the one at work. Deploys that were waiting
+/// stay queued and run after the next start; the ones at work are reported then (see [`reconcile`]).
 pub async fn stop_builds(state: &AppState) {
-    let mut tasks: Vec<_> = std::mem::take(&mut *state.deploy_tasks.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
-    // Newest first, so that ending the one at work does not let a waiting one begin.
-    tasks.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
-    for (_, task) in &tasks {
+    state.build_turn.close();
+    let tasks: Vec<_> = std::mem::take(&mut *state.deploy_tasks.lock().unwrap_or_else(|e| e.into_inner())).into_values().collect();
+    for task in &tasks {
         task.abort();
     }
-    for (_, task) in tasks {
+    for task in tasks {
         let _ = task.await;
     }
-    state.runner.stop_all_builds().await;
+    if let Err(e) = state.runner.stop_all_builds().await {
+        tracing::error!("stopping builds: {e:#}");
+    }
 }
 
-/// Delete release directories, off the async threads: they can hold a huge `node_modules`. The
-/// standard library does not follow links out of them, even if something is still changing them.
+/// Delete release directories, off the async threads: they can hold a huge `node_modules`.
 async fn remove_dirs(dirs: Vec<PathBuf>) {
     let _ = tokio::task::spawn_blocking(move || {
         for dir in dirs {
-            match std::fs::remove_dir_all(&dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!("deleting {}: {e}", dir.display()),
-                _ => {}
+            if let Err(e) = remove_dir(&dir) {
+                tracing::warn!("{e:#}");
             }
         }
     })
     .await;
+}
+
+/// End, delete and give back everything a project has on this machine. Goes on after a failure, and
+/// reports every one of them.
+async fn remove_from_machine(state: &AppState, project_id: i64) -> Result<()> {
+    // First, or they could go on writing files while those are deleted.
+    state.runner.end_processes(project_id).await;
+    let _ = std::fs::remove_file(state.paths.doppler_cache(project_id));
+    let dir = state.paths.project_dir(project_id);
+    let files = tokio::task::spawn_blocking(move || {
+        remove_dir(&dir).inspect_err(|_| {
+            // The number of the user that owns them will be given to another project one day.
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        })
+    })
+    .await?;
+    // Last: until its files are gone, nobody else may get the user's number.
+    let user = state.runner.release_project(project_id).await;
+    let problems: Vec<String> = [files, user].into_iter().filter_map(|r| r.err()).map(|e| format!("{e:#}")).collect();
+    if !problems.is_empty() {
+        bail!(problems.join("; "));
+    }
+    Ok(())
+}
+
+/// SQLite gives the number of the project deleted last to the next one. Whatever that deletion left
+/// behind (it was cut short, or done by an older version) must not become part of the new project,
+/// so it is cleared away before the first deploy that gets to start. Until then a project has nothing
+/// of its own here, except for a few lines in the logs of deploys that did not start.
+async fn clear_predecessor(state: &AppState, project_id: i64) -> Result<()> {
+    // Deleting a real project's files would be far worse than keeping somebody else's, so any sign that
+    // this one was deployed before counts.
+    let never_ran = |status: &str| matches!(status, status::QUEUED | status::FAILED | status::CANCELLED);
+    let has_started = || {
+        let deploys = state.db.list_deploys(project_id, i64::MAX)?;
+        Ok::<_, anyhow::Error>(deploys.iter().any(|d| d.started_at.is_some() || !never_ran(&d.status)))
+    };
+    if has_started()? {
+        return Ok(());
+    }
+    let lock = state.project_lock(project_id);
+    let _guard = lock.lock().await;
+    // Asked again: the lock may have been held by a deploy that has gone live since.
+    if has_started()? {
+        return Ok(());
+    }
+    remove_from_machine(state, project_id)
+        .await
+        .map_err(|e| anyhow!("something that belonged to a deleted project is in the way and could not be removed: {e:#}"))
 }
 
 /// The variables a project's processes get. A preview runs whatever was pushed to a branch, so
@@ -177,11 +233,20 @@ async fn run(
     must_wait: bool,
     turn: impl Future<Output = Result<OwnedSemaphorePermit, AcquireError>>,
 ) {
+    if let Err(e) = clear_predecessor(&state, project_id).await {
+        fail(&state, project_id, deploy_id, &format!("{e:#}")).await;
+        take_task(&state, deploy_id);
+        return;
+    }
     let log = state.paths.build_log(project_id, deploy_id);
     if must_wait {
         append_log(&log, &format!("waiting: only one build runs at a time, and {} is building now", building_now(&state)));
     }
-    let turn = turn.await.expect("the semaphore is never closed");
+    let Ok(turn) = turn.await else {
+        // rhinoserve is stopping. This deploy stays queued and runs after the next start.
+        take_task(&state, deploy_id);
+        return;
+    };
     let lock = state.project_lock(project_id);
     let _guard = match lock.try_lock() {
         Ok(guard) => guard,
@@ -191,25 +256,42 @@ async fn run(
         }
     };
     // Gone if the project was deleted meanwhile; then there is nothing to report and nowhere to log.
-    if matches!(state.db.get_deploy(deploy_id), Ok(Some(_))) {
+    // Not being able to tell is different: the deploy has to end one way or the other.
+    if !matches!(state.db.get_deploy(deploy_id), Ok(None)) {
         match execute(&state, project_id, deploy_id, &log, turn).await {
             Ok(()) => crate::alerts::notify_deploy(&state, project_id, deploy_id, None),
             Err(e) => fail(&state, project_id, deploy_id, &format!("{e:#}")).await,
         }
+        prune(&state, project_id).await;
     }
     take_task(&state, deploy_id);
 }
 
 /// Record that a deploy failed, tell people, and clean up after it.
 async fn fail(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
-    append_log(&state.paths.build_log(project_id, deploy_id), &format!("deploy failed: {why}"));
-    if let Err(e) = state.db.fail_deploy(deploy_id, why) {
-        tracing::error!("recording failed deploy {deploy_id}: {e:#}");
+    end_failed(state, project_id, deploy_id, why).await;
+    remove_dirs(vec![state.paths.release_dir(project_id, deploy_id)]).await;
+}
+
+/// [`fail`], without deleting the release's files.
+async fn end_failed(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
+    let log = state.paths.build_log(project_id, deploy_id);
+    append_log(&log, &format!("deploy failed: {why}"));
+    // A deploy left "in progress" with nothing working on it could not be cancelled, and every later
+    // push would wait for it. So a database that is away for a moment gets another chance.
+    for attempt in 1..=RECORD_TRIES {
+        match state.db.fail_deploy(deploy_id, why) {
+            Ok(()) => break,
+            Err(e) => tracing::error!("recording failed deploy {deploy_id} (try {attempt} of {RECORD_TRIES}): {e:#}"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     crate::alerts::notify_deploy(state, project_id, deploy_id, Some(why));
-    state.runner.stop_build(deploy_id).await;
+    if let Err(e) = state.runner.stop_build(deploy_id).await {
+        tracing::error!("deploy {deploy_id} failed, but {e:#}");
+        append_log(&log, &format!("its build may still be running: {e:#}"));
+    }
     state.runner.stop(deploy_id, STOP_GRACE).await;
-    remove_dirs(vec![state.paths.release_dir(project_id, deploy_id)]).await;
 }
 
 /// The project whose build others are waiting for, for their logs.
@@ -267,7 +349,12 @@ fn build_problem(step: &str, end: StepEnd, memory_mb: Option<u32>, node_heap_mb:
                        or build the project somewhere else, such as in GitHub Actions, and deploy the result";
     Some(match (end, memory_mb) {
         (StepEnd::Success, _) => return None,
-        (StepEnd::OutOfMemory, Some(mb)) => format!("`{step}` ran out of memory: a build on this server may use {mb} MB. {more_memory}"),
+        // systemd reports both the same way, and the right answer to one makes the other worse.
+        (StepEnd::OutOfMemory, Some(mb)) => format!(
+            "`{step}` ran out of memory. Either it reached the {mb} MB a build may use on this server, or the server itself had none left. \
+             If the server has memory to spare, start Rhino Serve with a higher --build-memory-mb. If not, stop something else that runs on it, \
+             or build the project somewhere else, such as in GitHub Actions, and deploy the result"
+        ),
         (StepEnd::OutOfMemory, None) => format!(
             "`{step}` ran out of memory: the whole server had none left. Stop something else that runs on it, or build the project somewhere else, such as in GitHub Actions, and deploy the result"
         ),
@@ -366,13 +453,14 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     }
     check_disk(state)?; // the clone may have taken what was left
     let deadline = Instant::now() + build_timeout();
-    for step in plan.install.iter().chain(plan.build.iter()) {
+    for (i, step) in plan.install.iter().chain(plan.build.iter()).enumerate() {
         append_log(log, &format!("$ {step}"));
         let end = state.runner.run_build_step(BuildStep {
             deploy: deploy_id,
             project: project_id,
             cwd: release.clone(),
             script: step.clone(),
+            first: i == 0,
             env: build_env.clone(),
             log: log.to_path_buf(),
             timeout: deadline.saturating_duration_since(Instant::now()),
@@ -464,7 +552,10 @@ async fn start_and_gate(
 
 fn app_out_of_memory(memory_mb: Option<u32>) -> String {
     match memory_mb {
-        Some(mb) => format!("the app ran out of memory. Its limit is {mb} MB; to raise it, change the memory limit in the project's settings, then deploy again"),
+        Some(mb) => format!(
+            "the app ran out of memory. Either it reached its limit of {mb} MB, or the server itself had none left. If the server has memory to spare, \
+             raise the limit in the project's settings, then deploy again. If not, stop something else that runs on it"
+        ),
         None => "the app ran out of memory. It has no limit of its own, so the whole server had none left; stop something else that runs on it".into(),
     }
 }
@@ -502,7 +593,6 @@ async fn go_live(
         state.runner.stop(previous, STOP_GRACE).await;
         append_log(log, &format!("stopped previous release {previous}"));
     }
-    prune(state, project_id);
     Ok(())
 }
 
@@ -543,6 +633,7 @@ pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Resu
     if let Err(e) = &result {
         append_log(&log, &format!("rollback failed: {e:#}"));
     }
+    prune(state, project_id).await;
     result
 }
 
@@ -590,30 +681,45 @@ fn describe(plan: &Plan) -> String {
     }
 }
 
-/// Delete release directories beyond what rollback needs. The live release is always kept
-/// (after a rollback it may not be the newest id), plus the newest others.
-fn prune(state: &AppState, project_id: i64) {
-    let Ok(Some(project)) = state.db.get_project(project_id) else {
-        return;
+/// Delete what a project no longer needs: release directories beyond what rollback needs, and old
+/// logs. The live release is always kept (after a rollback it may not be the newest id), plus the
+/// newest others; logs are kept for those, the newest [`KEEP_LOGS`] deploys and any still going.
+async fn prune(state: &AppState, project_id: i64) {
+    let state = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = prune_now(&state, project_id) {
+            tracing::warn!("clearing out old files of project {project_id}: {e:#}");
+        }
+    })
+    .await;
+}
+
+fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
+    let Some(project) = state.db.get_project(project_id)? else {
+        return Ok(());
     };
-    let Ok(deploys) = state.db.runnable_deploys(project_id) else {
-        return;
-    };
-    let others = deploys.iter().filter(|d| Some(d.id) != project.current_deploy_id);
-    for old in others.skip(KEEP_RELEASES - 1) {
-        let dir = state.paths.release_dir(project_id, old.id);
-        if dir.exists()
-            && let Err(e) = std::fs::remove_dir_all(&dir) {
-                tracing::warn!("pruning {}: {e}", dir.display());
-            }
-        // The release's output goes with it (build logs stay: they are small and are the
-        // history shown on the deploy page).
-        let app_log = state.paths.app_log(project_id, old.id);
-        let mut rotated = app_log.clone().into_os_string();
-        rotated.push(".1");
-        let _ = std::fs::remove_file(&app_log);
-        let _ = std::fs::remove_file(rotated);
+    let runnable = state.db.runnable_deploys(project_id)?;
+    let mut others = runnable.iter().map(|d| d.id).filter(|id| Some(*id) != project.current_deploy_id);
+    let mut keep: HashSet<i64> = others.by_ref().take(KEEP_RELEASES - 1).chain(project.current_deploy_id).collect();
+    for old in others {
+        if let Err(e) = remove_dir(&state.paths.release_dir(project_id, old)) {
+            tracing::warn!("{e:#}");
+        }
     }
+    keep.extend(state.db.list_deploys(project_id, KEEP_LOGS)?.iter().map(|d| d.id));
+    keep.extend(state.db.unfinished_deploys()?.iter().map(|d| d.id));
+    for entry in std::fs::read_dir(state.paths.logs_dir(project_id)).into_iter().flatten().flatten() {
+        if log_owner(&entry.file_name().to_string_lossy()).is_some_and(|id| !keep.contains(&id)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// The deploy a log file belongs to: `build-7.log`, `app-7.log`, or a rotated `app-7.log.1`.
+fn log_owner(name: &str) -> Option<i64> {
+    let rest = name.strip_prefix("build-").or_else(|| name.strip_prefix("app-"))?;
+    rest.split_once(".log")?.0.parse().ok()
 }
 
 /// Take the project's live release down without deleting anything. The release stays the
@@ -662,22 +768,18 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     if let Some(current) = project.as_ref().and_then(|p| p.current_deploy_id) {
         state.runner.stop(current, STOP_GRACE).await;
     }
+    // The row goes last. If this is cut short the project is still listed, and can be deleted again.
+    let removed = remove_from_machine(state, project_id).await;
     state.db.delete_project(project_id)?;
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
-    sync_hosts(state)?;
-    let _ = std::fs::remove_file(state.paths.doppler_cache(project_id));
-    let dir = state.paths.project_dir(project_id);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
-    }
-    // The project is gone either way; someone has to know that its user is not.
-    if let Err(e) = state.runner.release_project(project_id).await {
-        tracing::error!("project {project_id} was deleted, but {e:#}");
+    // The project is gone either way; someone has to know that not everything of it is.
+    if let Err(e) = removed {
+        tracing::error!("project {project_id} was deleted, but not completely: {e:#}");
         let name = project.map_or_else(|| format!("#{project_id}"), |p| p.name);
         state.audit("system", "", "project.delete", &name, &format!("deleted, but not completely: {e:#}"));
     }
-    Ok(())
+    sync_hosts(state)
 }
 
 /// Rebuild the proxy's host table from the database (plus the dashboard's own hostname).
@@ -697,7 +799,9 @@ pub async fn reconcile(state: &AppState) {
     if let Err(e) = sync_hosts(state) {
         tracing::error!("loading domains: {e:#}");
     }
-    state.runner.stop_all_builds().await;
+    if let Err(e) = state.runner.stop_all_builds().await {
+        tracing::error!("stopping builds from before the restart: {e:#}");
+    }
     let unfinished = state.db.unfinished_deploys().unwrap_or_else(|e| {
         tracing::error!("listing unfinished deploys: {e:#}");
         Vec::new()
@@ -705,7 +809,8 @@ pub async fn reconcile(state: &AppState) {
     let (queued, interrupted): (Vec<_>, Vec<_>) = unfinished.into_iter().partition(|d| d.status == status::QUEUED);
     for d in &interrupted {
         tracing::warn!("deploy {} was {} when rhinoserve stopped; marking it as failed", d.id, d.status);
-        fail(state, d.project_id, d.id, &format!("Rhino Serve was restarted while this deploy was {}. Deploy again to retry", d.status)).await;
+        // Its files go below, in the background: visitors of every app are waiting for this to end.
+        end_failed(state, d.project_id, d.id, &format!("Rhino Serve was restarted while this deploy was {}. Deploy again to retry", d.status)).await;
     }
     let projects = match state.db.list_projects() {
         Ok(p) => p,
@@ -716,7 +821,13 @@ pub async fn reconcile(state: &AppState) {
     };
     // Listed before anything is deployed again, so it cannot include a release being made.
     let stale = stale_releases(state, &projects);
-    tokio::spawn(remove_dirs(stale));
+    let (cleaning, ids) = (state.clone(), projects.iter().map(|p| p.id).collect::<Vec<_>>());
+    tokio::spawn(async move {
+        remove_dirs(stale).await;
+        for id in ids {
+            prune(&cleaning, id).await;
+        }
+    });
     // What to bring back: each project's current release, unless the user stopped it.
     let mut relaunch_these = Vec::new();
     for project in projects {
@@ -990,7 +1101,12 @@ mod tests {
         assert!(state.deploy_tasks.lock().unwrap().is_empty());
         let statuses = [building, waiting, waiting_too].map(|d| deploy_row(&state, d).status);
         assert_eq!(statuses, [status::BUILDING, status::QUEUED, status::QUEUED], "left for the next start to sort out");
+        // One that comes in while the last connections are being closed waits for the next start too.
+        let late = trigger(&state, b, "test").await.unwrap();
+        until("it is put aside", || state.deploy_tasks.lock().unwrap().is_empty()).await;
+        assert_eq!(deploy_row(&state, late).status, status::QUEUED);
         assert!(!ok.exists());
+        let state = crate::state::test_state_after_restart(&state);
 
         // The next start. What a crash left of older deploys goes too; what can be rolled back to stays.
         let rollback = state.db.create_deploy(b, "main", "test").unwrap();
@@ -1005,7 +1121,7 @@ mod tests {
         assert_eq!(interrupted.status, status::FAILED);
         assert!(interrupted.error.unwrap().contains("restarted while this deploy was building. Deploy again"));
         assert!(log_of(&state, a, building).contains("deploy failed: Rhino Serve was restarted"));
-        assert!(!state.paths.release_dir(a, building).exists());
+        until("its files are deleted", || !state.paths.release_dir(a, building).exists()).await;
         assert_eq!(finished(&state, waiting).await.status, status::LIVE, "{:?}", deploy_row(&state, waiting).error);
         assert!(ok.exists());
         until("leftovers are deleted", || !state.paths.release_dir(b, 9999).exists()).await;
@@ -1040,6 +1156,8 @@ mod tests {
         steps: std::sync::Mutex<Vec<BuildStep>>,
         limits: std::sync::Mutex<Vec<Option<u32>>>,
         stopped_builds: std::sync::Mutex<Vec<i64>>,
+        builds_go_on: std::sync::Mutex<bool>,
+        user_stays: std::sync::Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -1061,8 +1179,12 @@ mod tests {
             self.steps.lock().unwrap().push(step.clone());
             self.dev.run_build_step(step).await
         }
-        async fn stop_build(&self, deploy: i64) {
+        async fn stop_build(&self, deploy: i64) -> Result<()> {
             self.stopped_builds.lock().unwrap().push(deploy);
+            if *self.builds_go_on.lock().unwrap() {
+                bail!("systemd did not stop rhinoserve-build-{deploy}.service: Connection timed out");
+            }
+            Ok(())
         }
         fn build_memory_mb(&self) -> Option<u32> {
             Some(1000)
@@ -1071,7 +1193,10 @@ mod tests {
             true
         }
         async fn release_project(&self, _: i64) -> Result<()> {
-            bail!("removing the system user sv-1: userdel: user sv-1 is currently used by process 42")
+            if *self.user_stays.lock().unwrap() {
+                bail!("removing the system user sv-1: userdel: user sv-1 is currently used by process 42")
+            }
+            Ok(())
         }
     }
 
@@ -1087,7 +1212,7 @@ mod tests {
         let p = project(&state, "api", &files);
         let d = trigger(&state, p, "test").await.unwrap();
         let error = finished(&state, d).await.error.unwrap();
-        assert!(error.contains("ran out of memory. Its limit is 512 MB") && error.contains("project's settings"), "{error}");
+        assert!(error.contains("ran out of memory. Either it reached its limit of 512 MB, or the server itself had none left") && error.contains("project's settings"), "{error}");
         assert!(log_of(&state, p, d).contains("the memory limit is 512 MB, from the project's settings; rhinoserve.toml says 300 MB"));
         let node_options = |step: &BuildStep| step.env.iter().filter(|(k, _)| k == "NODE_OPTIONS").map(|(_, v)| v.clone()).collect::<Vec<_>>();
         {
@@ -1122,9 +1247,145 @@ mod tests {
         assert_eq!(*runner.stopped_builds.lock().unwrap(), vec![d]);
         assert!(!state.paths.release_dir(p, d).exists());
 
+        // Neither a file that cannot be deleted nor a user that cannot be removed stops the rest.
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, locked) = (state.paths.project_dir(p), state.paths.project_dir(p).join("home/locked"));
+        let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file"), "x").unwrap();
+        mode(&locked, 0o500);
+        *runner.user_stays.lock().unwrap() = true;
         delete_project(&state, p).await.unwrap();
+        assert!(state.db.get_project(p).unwrap().is_none());
         let audit = state.db.recent_audit(5, None).unwrap();
-        assert!(audit.iter().any(|e| e.actor == "system" && e.target == "slow" && e.detail.contains("sv-1 is currently used")), "{audit:?}");
+        let note = audit.iter().find(|e| e.actor == "system" && e.target == "slow").unwrap();
+        assert!(note.detail.contains("not completely: deleting ") && note.detail.contains("sv-1 is currently used"), "{}", note.detail);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "what is left is closed to everyone");
+        mode(&locked, 0o700);
+    }
+
+    #[tokio::test]
+    async fn a_build_that_goes_on_after_a_cancel_is_not_passed_off_as_stopped() {
+        let runner = std::sync::Arc::new(TroubledRunner::default());
+        let state = crate::state::test_state_with_runner(runner.clone());
+        let slow = site("sleep 60");
+        let p = project(&state, "slow", &slow);
+        let d = trigger(&state, p, "test").await.unwrap();
+        until("it builds", || !runner.steps.lock().unwrap().is_empty()).await;
+        *runner.builds_go_on.lock().unwrap() = true;
+        let error = format!("{:#}", cancel_deploy(&state, p, d).await.unwrap_err());
+        assert!(error.contains("could not be stopped and may still be running") && error.contains("timed out"), "{error}");
+        assert!(log_of(&state, p, d).contains(&error));
+        assert_eq!(deploy_row(&state, d).status, status::CANCELLED, "it will not go live");
+    }
+
+    #[tokio::test]
+    async fn a_new_project_starts_without_what_a_deleted_one_left_under_its_number() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = test_state();
+        let quick = site("echo built");
+        let p = project(&state, "next", &quick);
+        let (home, logs) = (state.paths.project_dir(p).join("home"), state.paths.logs_dir(p));
+        let mode = |mode| std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(home.join(".npmrc"), "token").unwrap();
+        std::fs::write(state.paths.build_log(p, 1), "of somebody else\n").unwrap();
+
+        // While it cannot be removed nothing is deployed on top of it, however often one tries.
+        mode(0o500);
+        for _ in 0..2 {
+            let d = trigger(&state, p, "test").await.unwrap();
+            let error = finished(&state, d).await.error.unwrap();
+            assert!(error.contains("belonged to a deleted project is in the way"), "{error}");
+        }
+        mode(0o700);
+        let (first, second) = (trigger(&state, p, "test").await.unwrap(), trigger(&state, p, "test").await.unwrap());
+        for d in [first, second] {
+            assert_ne!(finished(&state, d).await.status, status::FAILED, "{:?}", deploy_row(&state, d).error);
+        }
+        assert!(!home.exists());
+        for d in state.db.list_deploys(p, 9).unwrap() {
+            assert!(!log_of(&state, p, d.id).contains("somebody else"));
+        }
+        assert!(state.paths.release_dir(p, first).exists() && state.paths.release_dir(p, second).exists(), "its own files stay");
+
+        // One that waits for the project's first deploy must not take that one's files for somebody else's.
+        let q = project(&state, "busy", &quick);
+        let lock = state.project_lock(q);
+        let guard = lock.lock().await;
+        let d = trigger(&state, q, "test").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let live = state.db.create_deploy(q, "main", "test").unwrap();
+        state.db.promote_deploy(q, live).unwrap();
+        std::fs::create_dir_all(state.paths.release_dir(q, live)).unwrap();
+        drop(guard);
+        finished(&state, d).await;
+        assert!(state.paths.release_dir(q, live).exists());
+    }
+
+    #[tokio::test]
+    async fn a_database_that_is_away_for_a_moment_does_not_leave_a_deploy_waiting_for_good() {
+        let state = test_state();
+        let quick = site("echo built");
+        let p = project(&state, "api", &quick);
+        let turn = state.build_turn.clone().acquire_owned().await.unwrap();
+        let d = trigger(&state, p, "test").await.unwrap();
+        until("it waits", || log_of(&state, p, d).contains("only one build runs at a time")).await;
+
+        let rename = |from: &str, to: &str| state.db.with(|c| Ok(c.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ())?)).unwrap();
+        rename("deploys", "away");
+        drop(turn);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        rename("away", "deploys");
+        let row = finished(&state, d).await;
+        assert_eq!(row.status, status::FAILED, "{row:?}");
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_wait_for_files_to_be_deleted() {
+        let state = test_state();
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        let d = state.db.create_deploy(p, "main", "test").unwrap();
+        state.db.set_deploy_status(d, status::BUILDING).unwrap();
+        let release = state.paths.release_dir(p, d);
+        std::fs::create_dir_all(&release).unwrap();
+        for i in 0..5000 {
+            std::fs::write(release.join(i.to_string()), "").unwrap();
+        }
+        reconcile(&state).await;
+        assert_eq!(deploy_row(&state, d).status, status::FAILED);
+        assert!(release.exists(), "the proxy starts only after this, and apps are down until then");
+        until("they are gone", || !release.exists()).await;
+    }
+
+    #[tokio::test]
+    async fn logs_of_old_deploys_are_deleted() {
+        let state = test_state();
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        let ids: Vec<i64> = (0..16).map(|_| state.db.create_deploy(p, "main", "test").unwrap()).collect();
+        for id in &ids[2..] {
+            state.db.fail_deploy(*id, "x").unwrap();
+        }
+        state.db.promote_deploy(p, ids[1]).unwrap(); // live; the one before it is still queued
+        std::fs::create_dir_all(state.paths.logs_dir(p)).unwrap();
+        let rotated = |id| state.paths.logs_dir(p).join(format!("app-{id}.log.1"));
+        for id in &ids {
+            for path in [state.paths.build_log(p, *id), state.paths.app_log(p, *id), rotated(*id)] {
+                std::fs::write(path, "x").unwrap();
+            }
+        }
+        let unrelated = state.paths.logs_dir(p).join("notes.txt");
+        std::fs::write(&unrelated, "x").unwrap();
+
+        prune(&state, p).await;
+
+        let kept = |id: &i64| [state.paths.build_log(p, *id), state.paths.app_log(p, *id), rotated(*id)].map(|f| f.exists());
+        for (i, id) in ids.iter().enumerate() {
+            let keep = i < 2 || i >= ids.len() - KEEP_LOGS as usize;
+            assert_eq!(kept(id), [keep; 3], "deploy {} of {}", i + 1, ids.len());
+        }
+        assert!(unrelated.exists());
     }
 
     #[test]
@@ -1132,7 +1393,7 @@ mod tests {
         let why = |end, limit, heap| build_problem("npm run build", end, limit, heap).unwrap();
         assert_eq!(build_problem("x", StepEnd::Success, Some(1), None), None);
         let oom = why(StepEnd::OutOfMemory, Some(1966), Some(1474));
-        assert!(oom.contains("`npm run build` ran out of memory") && oom.contains("1966 MB") && oom.contains("--build-memory-mb") && oom.contains("somewhere else"), "{oom}");
+        assert!(oom.contains("`npm run build` ran out of memory. Either it reached the 1966 MB") && oom.contains("or the server itself had none left") && oom.contains("--build-memory-mb") && oom.contains("somewhere else"), "{oom}");
         assert!(why(StepEnd::OutOfMemory, None, None).contains("whole server"));
         for crash in [StepEnd::Exited(134), StepEnd::Killed(6)] {
             let heap = why(crash, Some(1000), Some(750));

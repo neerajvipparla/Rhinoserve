@@ -83,12 +83,25 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // The standard library removes a tree without following links, even while it is being changed.
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("clearing {}", dir.display())),
-        _ => {}
-    }
+    remove_dir(dir)?;
     std::fs::DirBuilder::new().mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))
+}
+
+/// Delete a directory with everything in it, if it is there. Blocks: it can take a while.
+///
+/// With `rm`, because the standard library keeps a file open for every level it goes down. A build
+/// that nests a thousand directories would make that fail for good, and leave the whole server
+/// without files to open while it tries. `rm` does not follow links either.
+pub fn remove_dir(dir: &Path) -> Result<()> {
+    if matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let out = std::process::Command::new("rm").args(["-rf", "--"]).arg(dir).stdin(Stdio::null()).output().context("running `rm`")?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        bail!("deleting {}: {}", dir.display(), why.lines().next().unwrap_or("`rm` failed"));
+    }
+    Ok(())
 }
 
 /// Give a release to the project's user.
@@ -304,6 +317,33 @@ mod tests {
         assert_eq!(std::fs::read_dir(&release).unwrap().count(), 0);
         assert_eq!(std::fs::metadata(&release).unwrap().permissions().mode() & 0o777, 0o700);
         assert!(outside.join("keep").exists(), "clearing it does not follow links");
+    }
+
+    #[test]
+    fn a_very_deep_tree_is_deleted_with_few_files_open() {
+        // Runs itself again with a small limit, which would otherwise apply to every other test too.
+        if let Some(deep) = std::env::var_os("RHINOSERVE_TEST_DEEP_DIR") {
+            return remove_dir(Path::new(&deep)).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // From the inside out, as the full path of the innermost one is too long to use.
+        let (deep, next) = (dir.path().join("deep"), dir.path().join("next"));
+        std::fs::create_dir(&deep).unwrap();
+        for _ in 0..600 {
+            std::fs::create_dir(&next).unwrap();
+            std::fs::rename(&deep, next.join("d")).unwrap();
+            std::fs::rename(&next, &deep).unwrap();
+        }
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"ulimit -n 256; exec "$0" --exact exec::tests::a_very_deep_tree_is_deleted_with_few_files_open"#])
+            .arg(std::env::current_exe().unwrap())
+            .env("RHINOSERVE_TEST_DEEP_DIR", &deep)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success() && !deep.exists());
+        remove_dir(&deep).unwrap(); // one that is not there is fine
     }
 
     #[tokio::test]

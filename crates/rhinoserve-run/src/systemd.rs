@@ -8,6 +8,10 @@
 //! * **One unprivileged user per project** (`sv-<project id>`). Builds and the app both run as
 //!   it, and its units are sandboxed (read-only system, private /tmp and /dev, no capabilities,
 //!   a syscall filter, no access to the cloud metadata address).
+//! * **Nothing else runs things for that user.** A unit only holds what it starts itself, so the
+//!   ways to have some other service start a process are closed: units do not see the system's
+//!   D-Bus (logind would start the user's own systemd), and the account has expired, which SSH and
+//!   everything else that uses PAM respects.
 //! * **Secrets stay out of argv.** Variables go in a root-only `EnvironmentFile`, which
 //!   systemd reads itself; `ps` and `systemctl show` never see the values.
 //! * **Static sites are units too**, running `rhinoserve static-server` as the project user, so a
@@ -69,6 +73,13 @@ const HARDENING: &[&str] = &[
     // Refuse a blocked call instead of killing the app. Programs probe for features at startup and
     // fall back when told no: Node tries io_uring, and under systemd's default it died on the spot.
     "SystemCallErrorNumber=EPERM",
+    // Services that do things for whoever asks: logind and everything else on D-Bus, snapd. (`ProtectHome`
+    // covers `/run/user`.)
+    "InaccessiblePaths=-/run/dbus -/run/snapd.socket -/run/snapd-snap.socket",
+    // systemd's own sockets, whatever a later version adds. Only DNS (`/etc/resolv.conf` is often a
+    // link into `resolve`) and logging are put back.
+    "TemporaryFileSystem=/run/systemd:ro",
+    "BindReadOnlyPaths=-/run/systemd/resolve -/run/systemd/journal",
     // The cloud metadata service hands out instance credentials; apps must not reach it.
     "IPAddressDeny=169.254.169.254",
 ];
@@ -294,7 +305,10 @@ fn shell(script: &str) -> Vec<String> {
 fn explain_out_of_memory(memory_mb: Option<u32>) -> String {
     // Inside single and double quotes: no quotes, backslashes, `$` or `%` in these.
     let why = match memory_mb {
-        Some(mb) => format!("Its limit is {mb} MB. To raise it, change the memory limit in Settings on the project page, then deploy again."),
+        Some(mb) => format!(
+            "Either it reached its limit of {mb} MB, or the server itself had none left. If the server has memory to spare, \
+             raise the limit in Settings on the project page, then deploy again. If not, stop something else that runs on it."
+        ),
         None => "It has no limit of its own, so the server itself was out of memory.".to_string(),
     };
     format!(
@@ -359,12 +373,15 @@ pub fn build_args(step: &BuildStep, sb: &Sandbox, env_file: &Path, memory_mb: Op
         // If memory runs out anywhere, a build is what the kernel should end, and all of it.
         "OOMPolicy=kill".to_string(),
         "OOMScoreAdjust=500".to_string(),
-        // `/tmp` can be a small RAM disk. Created by the project's user, not by root: the home
-        // belongs to that user, who could have put a link there.
-        format!("ExecStartPre=-/bin/mkdir -p {}", tmp.display()),
         format!("Environment=TMPDIR={}", tmp.display()),
         "Environment=TERM=dumb".to_string(),
     ];
+    // `/tmp` can be a small RAM disk. Emptied and created by the project's user, not by root: the
+    // home belongs to that user, who could have put a link there.
+    if step.first {
+        props.push(format!("ExecStartPre=-/bin/rm -rf {}", tmp.display()));
+    }
+    props.push(format!("ExecStartPre=-/bin/mkdir -p {}", tmp.display()));
     props.extend(BUILD_HARDENING.iter().map(|p| p.to_string()));
     Unit {
         name: build_unit_name(step.deploy),
@@ -434,16 +451,40 @@ async fn run_to_end(name: &str, args: &[String], timeout: Duration) -> Result<St
 }
 
 async fn ctl(program: &str, args: &[&str]) -> Result<Output> {
-    let fut = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    output_of(cmd, program).await
+}
+
+async fn output_of(mut cmd: Command, program: &str) -> Result<Output> {
+    let fut = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output();
     tokio::time::timeout(CTL_TIMEOUT, fut)
         .await
         .map_err(|_| anyhow::anyhow!("`{program}` timed out"))?
         .with_context(|| format!("running `{program}`"))
+}
+
+/// Stop the units with this name or pattern and make sure that they did stop.
+async fn stop_units(pattern: &str) -> Result<()> {
+    // Fails for a unit that does not exist as well, so the state is what counts.
+    let stop = ctl("systemctl", &["stop", pattern]).await;
+    let show = ctl("systemctl", &["show", "-p", "ActiveState", "--value", pattern]).await?;
+    if !show.status.success() || !all_stopped(&String::from_utf8_lossy(&show.stdout)) {
+        let why = stop.map_or_else(|e| format!("{e:#}"), |o| stderr_of(&o));
+        bail!("systemd did not stop {pattern}: {why}");
+    }
+    let _ = ctl("systemctl", &["reset-failed", pattern]).await;
+    Ok(())
+}
+
+/// Reads `systemctl show -p ActiveState --value` for any number of units.
+fn all_stopped(show: &str) -> bool {
+    show.lines().all(|state| matches!(state.trim(), "" | "inactive" | "failed"))
+}
+
+/// While the machine shuts down, systemd ends builds itself and refuses to start anything.
+async fn machine_is_stopping() -> bool {
+    ctl("systemctl", &["is-system-running"]).await.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "stopping")
 }
 
 fn stderr_of(out: &Output) -> String {
@@ -460,11 +501,12 @@ impl Runner for SystemdRunner {
         let env_file = self.write_env_file(&format!("{}.env", spec.instance), &spec.env, Some(port))?;
 
         append_log(&spec.log, &format!("starting unit {unit}.service on port {port}"));
-        let args = app_args(&spec, port, &sb, &env_file, &self.exe);
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut run = Command::new("systemd-run");
+        // If the deploy is cancelled now, this must not start the app later on.
+        run.args(app_args(&spec, port, &sb, &env_file, &self.exe)).kill_on_drop(true);
         // Hold the port until the last moment; the unit binds it as soon as it starts.
         spec.port.release();
-        let out = ctl("systemd-run", &argv).await;
+        let out = output_of(run, "systemd-run").await;
         match out {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
@@ -519,11 +561,10 @@ impl Runner for SystemdRunner {
         let _ = ctl("systemctl", &["stop", &unit]).await;
         let _ = ctl("systemctl", &["reset-failed", &unit]).await;
         let _ = std::fs::remove_file(self.env_dir().join(format!("{instance}.env")));
-        // A deploy cancelled while starting its app may have a request still on its way to systemd.
-        // From here on that fails for want of the file just removed; this is for one that got in.
-        if self.is_running(instance).await {
-            let _ = ctl("systemctl", &["stop", &unit]).await;
-        }
+        // A deploy cancelled while starting its app may have had a request on its way to systemd. If it
+        // came after the first stop, the unit now waits to be restarted, over and over, for want of
+        // the file just removed. Such a unit is not active, so there is no point in asking first.
+        let _ = ctl("systemctl", &["stop", &unit]).await;
     }
 
     async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd> {
@@ -532,26 +573,28 @@ impl Runner for SystemdRunner {
         let args = build_args(&step, &sb, &env_file, self.build_memory_mb);
         let end = run_to_end(&build_unit_name(step.deploy), &args, step.timeout).await;
         let _ = std::fs::remove_file(&env_file);
+        if !matches!(end, Ok(StepEnd::Success)) && machine_is_stopping().await {
+            // Not the build's fault, and the next one would end the same way. Rhino Serve is about to be
+            // told to stop as well; the next start sorts it out.
+            std::future::pending::<()>().await;
+        }
         end
     }
 
-    async fn stop_build(&self, deploy: i64) {
+    async fn stop_build(&self, deploy: i64) -> Result<()> {
         // The file goes first. Without it a start request still on its way to systemd fails, so
         // the build either is there to be stopped or never runs.
         let _ = std::fs::remove_file(self.env_dir().join(build_env_name(deploy)));
-        let unit = format!("{}.service", build_unit_name(deploy));
-        let _ = ctl("systemctl", &["stop", &unit]).await;
-        let _ = ctl("systemctl", &["reset-failed", &unit]).await;
+        stop_units(&format!("{}.service", build_unit_name(deploy))).await
     }
 
-    async fn stop_all_builds(&self) {
+    async fn stop_all_builds(&self) -> Result<()> {
         for file in std::fs::read_dir(self.env_dir()).into_iter().flatten().flatten() {
             if file.file_name().to_string_lossy().starts_with("build-") {
                 let _ = std::fs::remove_file(file.path());
             }
         }
-        let _ = ctl("systemctl", &["stop", "rhinoserve-build-*.service"]).await;
-        let _ = ctl("systemctl", &["reset-failed", "rhinoserve-build-*.service"]).await;
+        stop_units("rhinoserve-build-*.service").await
     }
 
     fn build_memory_mb(&self) -> Option<u32> {
@@ -623,6 +666,13 @@ impl Runner for SystemdRunner {
                 bail!("creating user {user}: {}", stderr_of(&out));
             }
         }
+        // Builds can write an SSH key to log in with into the home, and a login makes logind start the
+        // user's own systemd, outside every limit. PAM turns an expired account away. Units that
+        // systemd starts for rhinoserve do not ask PAM. Every time, for users made by older versions.
+        let out = ctl("usermod", &["--expiredate", "1", &user]).await?;
+        if !out.status.success() {
+            bail!("closing the account {user} for logins: {}", stderr_of(&out));
+        }
         let sb = self.sandbox_for(project)?;
         // Traverse-only for everyone, so the project user can reach its own subdirectories
         // without being able to list the others.
@@ -636,17 +686,42 @@ impl Runner for SystemdRunner {
         Ok(Some(sb))
     }
 
+    async fn end_processes(&self, project: i64) {
+        let Ok(sb) = self.sandbox_for(project) else {
+            return; // never deployed, so there is no user
+        };
+        // Would bring the user's own systemd back at the next boot.
+        let _ = std::fs::remove_file(Path::new("/var/lib/systemd/linger").join(&sb.user));
+        if sb.uid == 0 {
+            return; // as root the next line would end everything on the machine
+        }
+        // -1 is every process this user may signal. It is a single system call, so unlike a list of
+        // processes it cannot be outrun by starting new ones.
+        let mut kill = Command::new("/bin/sh");
+        kill.args(["-c", "kill -KILL -1"]).uid(sb.uid).gid(sb.gid);
+        let _ = output_of(kill, "kill").await;
+    }
+
     async fn release_project(&self, project: i64) -> Result<()> {
         let user = project_user(project);
         // A project that was never deployed has no user.
         if parse_passwd(&std::fs::read_to_string("/etc/passwd")?, &user).is_none() {
             return Ok(());
         }
-        let out = ctl("userdel", &[&user]).await?;
-        if !out.status.success() {
-            bail!("removing the system user {user}: {}", stderr_of(&out));
+        let mut tries = 0;
+        loop {
+            self.end_processes(project).await;
+            let out = ctl("userdel", &[&user]).await?;
+            if out.status.success() {
+                return Ok(());
+            }
+            // 8: it still has processes. They were just ended, which can take a moment.
+            tries += 1;
+            if out.status.code() != Some(8) || tries == 20 {
+                bail!("removing the system user {user}: {}", stderr_of(&out));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(())
     }
 }
 
@@ -685,6 +760,7 @@ mod tests {
             project: 7,
             cwd: PathBuf::from("/srv/rhinoserve/projects/7/releases/42"),
             script: script.into(),
+            first: true,
             env: vec![("TOKEN".into(), "hunter2".into())],
             log: PathBuf::from("/srv/rhinoserve/projects/7/logs/build-42.log"),
             timeout: Duration::from_secs(90),
@@ -726,6 +802,8 @@ mod tests {
             "NoNewPrivileges=yes",
             "CapabilityBoundingSet=",
             "IPAddressDeny=169.254.169.254",
+            "InaccessiblePaths=-/run/dbus -/run/snapd.socket -/run/snapd-snap.socket",
+            "TemporaryFileSystem=/run/systemd:ro",
             "ReadWritePaths=/srv/rhinoserve/projects/7/releases/42 /srv/rhinoserve/projects/7/home",
             "ProcSubset=pid",
             "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
@@ -791,6 +869,13 @@ mod tests {
         assert_eq!(command(&args), ["/bin/sh", "-c", "npm ci && echo $$HOME $${X} $$$$"]);
         assert!(!args.iter().any(|a| a.contains("hunter2")), "values stay out of the command line");
 
+        // Temporary files last for the whole build, so only its first step clears them.
+        let before = |args: &[String]| args.iter().filter_map(|a| a.strip_prefix("ExecStartPre=-").map(str::to_string)).collect::<Vec<_>>();
+        let (clear, make) = ("/bin/rm -rf /srv/rhinoserve/projects/7/home/tmp", "/bin/mkdir -p /srv/rhinoserve/projects/7/home/tmp");
+        assert_eq!(before(&args), [clear, make]);
+        let second = build_args(&BuildStep { first: false, ..step("x") }, &sandbox(), Path::new("/e"), None);
+        assert_eq!(before(&second), [make]);
+
         let unlimited = build_args(&BuildStep { timeout: Duration::from_millis(3), ..step("x") }, &sandbox(), Path::new("/e"), None);
         assert!(!unlimited.iter().any(|a| a.starts_with("Memory")));
         assert!(unlimited.contains(&"TimeoutStartSec=1".to_string()), "0 would switch the time limit off");
@@ -811,8 +896,16 @@ mod tests {
     }
 
     #[test]
+    fn only_units_that_ended_count_as_stopped() {
+        assert!(all_stopped("inactive\n") && all_stopped("") && all_stopped("inactive\n\nfailed\n"));
+        for state in ["active", "activating", "deactivating", "reloading"] {
+            assert!(!all_stopped(&format!("inactive\n\n{state}\n")), "{state}");
+        }
+    }
+
+    #[test]
     fn the_out_of_memory_note_names_the_limit_and_survives_its_quoting() {
-        for (limit, want) in [(Some(512), "Its limit is 512 MB"), (None, "no limit of its own")] {
+        for (limit, want) in [(Some(512), "Either it reached its limit of 512 MB, or the server itself had none left"), (None, "no limit of its own")] {
             let prop = explain_out_of_memory(limit);
             let script = prop.strip_prefix("ExecStopPost=-/bin/sh -c '").unwrap().strip_suffix('\'').unwrap();
             assert!(!script.contains(['\'', '\\', '%']), "{script}");

@@ -48,6 +48,8 @@ pub struct BuildStep {
     pub cwd: PathBuf,
     /// A shell command line.
     pub script: String,
+    /// The build's first step: what earlier builds left in their temporary directory goes before it.
+    pub first: bool,
     pub env: Vec<(String, String)>,
     /// Output is appended here.
     pub log: PathBuf,
@@ -118,7 +120,11 @@ pub trait Runner: Send + Sync {
         None
     }
 
-    /// The project was deleted: release whatever `prepare_project` created for it.
+    /// End every process the project's user still has, wherever it runs. For a project that is being
+    /// deleted, after its app was stopped.
+    async fn end_processes(&self, _project: i64) {}
+
+    /// The project was deleted, files and all: release whatever `prepare_project` created for it.
     async fn release_project(&self, _project: i64) -> Result<()> {
         Ok(())
     }
@@ -127,12 +133,17 @@ pub trait Runner: Send + Sync {
     /// Dropping the future does not stop the command there: call [`stop_build`](Self::stop_build).
     async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd>;
 
-    /// Stop a deploy's build step, if one is running, with everything it started.
-    async fn stop_build(&self, _deploy: i64) {}
+    /// Stop a deploy's build step, if one is running, with everything it started. An error means
+    /// that it may still be running.
+    async fn stop_build(&self, _deploy: i64) -> Result<()> {
+        Ok(())
+    }
 
     /// Stop every build, whichever deploy it belongs to: for shutting down, and for what a crash
     /// left running.
-    async fn stop_all_builds(&self) {}
+    async fn stop_all_builds(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// The most memory a build may use. `None` means no limit is enforced.
     fn build_memory_mb(&self) -> Option<u32> {

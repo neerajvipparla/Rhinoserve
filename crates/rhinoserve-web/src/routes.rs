@@ -1465,6 +1465,9 @@ async fn deploy_stream(
     let stream = async_stream::stream! {
         let mut offset = 0u64;
         let mut last_status = String::new();
+        if let Some(note) = log_was_deleted(&log, &db, did) {
+            yield Ok(Event::default().data(serde_json::to_string(&note).unwrap_or_default()));
+        }
         loop {
             // Read the status *before* the log: a terminal status means every log line was
             // written already, so an empty read after it really is the end.
@@ -1487,6 +1490,14 @@ async fn deploy_stream(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+/// What to show in place of a build log that was cleared out. Every deploy that ended had one.
+fn log_was_deleted(path: &FsPath, db: &rhinoserve_core::db::Db, deploy: i64) -> Option<String> {
+    let ended = || db.get_deploy(deploy).ok().flatten().is_some_and(|d| status::is_terminal(&d.status));
+    (!path.exists() && ended()).then(|| {
+        format!("[rhinoserve] this log was deleted to save space: logs are kept for the newest {} deploys of a project\n", deploy::KEEP_LOGS)
+    })
+}
+
 fn text(body: String) -> Response {
     ([("content-type", "text/plain; charset=utf-8")], body).into_response()
 }
@@ -1506,7 +1517,8 @@ fn tail(path: &FsPath) -> String {
 
 async fn build_log(State(state): State<AppState>, _u: AuthUser, Path((id, did)): Path<(i64, i64)>) -> Res {
     state.db.get_deploy(did)?.filter(|d| d.project_id == id).ok_or(AppError::NotFound)?;
-    Ok(text(tail(&state.paths.build_log(id, did))))
+    let log = state.paths.build_log(id, did);
+    Ok(text(log_was_deleted(&log, &state.db, did).unwrap_or_else(|| tail(&log))))
 }
 
 async fn app_log(State(state): State<AppState>, _u: AuthUser, Path((id, did)): Path<(i64, i64)>) -> Res {

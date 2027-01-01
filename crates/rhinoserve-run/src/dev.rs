@@ -206,6 +206,7 @@ mod tests {
                 project: 1,
                 cwd: dir.path().to_path_buf(),
                 script: script.to_string(),
+                first: true,
                 env: vec![("WHO".into(), "a b".into())],
                 log: dir.path().join("build.log"),
                 timeout: Duration::from_millis(timeout_ms),
