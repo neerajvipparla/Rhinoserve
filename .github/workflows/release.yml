@@ -104,7 +104,12 @@ jobs:
           name: dist
           path: dist
       - run: cd dist && sha256sum --check SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "Rhino Serve $GITHUB_REF_NAME" --generate-notes
+      # GitHub offers the newest release that is not marked as a pre-release as the latest one, and
+      # that is what `rhinoserve update` installs everywhere.
+      - run: |
+          kind=
+          case "$GITHUB_REF_NAME" in *-*) kind=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag $kind --title "Rhino Serve $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

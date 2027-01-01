@@ -7,7 +7,10 @@
 #
 #   curl -fsSL https://.../install.sh | sudo sh -s -- --swap 2G
 #
-# RHINOSERVE_VERSION=0.1.0 installs that version instead of the newest.
+# To install a certain version instead of the newest, name it after sudo, which would drop a variable
+# set before it:
+#
+#   curl -fsSL https://.../install.sh | sudo RHINOSERVE_VERSION=0.1.0 sh
 #
 # Everything is in a function that the last line calls, so a download that was cut off does nothing.
 

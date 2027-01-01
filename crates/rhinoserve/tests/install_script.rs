@@ -113,3 +113,32 @@ fn it_explains_what_is_wrong_with_the_machine() {
         assert_eq!(m.log("installed.log"), "");
     }
 }
+
+#[test]
+fn the_documented_way_to_choose_a_version_gets_past_sudo() {
+    let m = Machine::new();
+    // Like the real one, it keeps only the variables named after it.
+    m.tool("sudo", "exec env -i PATH=\"$PATH\" TMPDIR=\"$TMPDIR\" \"$@\"");
+    std::fs::write(m.path("script"), script()).unwrap();
+    let text = String::from_utf8(script()).unwrap();
+    let documented = text.lines().find_map(|l| l.strip_prefix("#   curl ")?.split_once("| ").map(|(_, c)| c).filter(|c| c.contains("RHINOSERVE_VERSION"))).expect("the script's own help shows how");
+    let out = Command::new("sh").arg("-c").arg(format!("cat \"$0\" | {documented}")).arg(m.path("script")).env_clear().env("PATH", format!("{}:/usr/bin:/bin", m.path("tools").display())).env("TMPDIR", m.path("tmp")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!m.log("curl.log").is_empty() && m.log("curl.log").lines().all(|l| l.contains("/releases/download/v0.1.0/")), "{}", m.log("curl.log"));
+}
+
+/// The shell commands of the release workflow's last step, run with a stand-in for `gh`.
+#[test]
+fn a_pre_release_is_marked_as_one_so_that_it_is_never_the_newest() {
+    let m = Machine::new();
+    m.tool("gh", &format!("echo \"$*\" >>{}", m.path("gh.log").display()));
+    let workflow = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml")).unwrap();
+    let step = workflow.split("- run: ").find(|s| s.contains("gh release create")).unwrap();
+    let step: String = step.trim_start_matches('|').lines().take_while(|l| !l.trim_start().starts_with("env:")).map(|l| format!("{}\n", l.trim())).collect();
+    for (tag, marked) in [("v1.0.0", false), ("v1.0.0-rc.1", true)] {
+        let status = Command::new("sh").args(["-e", "-c", &step]).env_clear().env("PATH", format!("{}:/usr/bin:/bin", m.path("tools").display())).env("GITHUB_REF_NAME", tag).status().unwrap();
+        let call = m.log("gh.log").lines().last().unwrap().to_string();
+        assert!(status.success() && call.starts_with(&format!("release create {tag} ")) && call.contains(" --draft "), "{call}");
+        assert_eq!(call.contains(" --prerelease "), marked, "{call}");
+    }
+}
