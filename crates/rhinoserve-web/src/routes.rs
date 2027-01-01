@@ -842,6 +842,8 @@ async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser,
 struct Settings {
     branch: String,
     env: String,
+    /// Blank: no limit here. Missing (a script that does not know the field): leave it as it is.
+    memory: Option<String>,
 }
 
 async fn save_settings(
@@ -856,10 +858,16 @@ async fn save_settings(
     let branch = f.branch.trim();
     // Browsers submit textareas with CRLF; keep the stored text LF-only.
     let env = f.env.replace("\r\n", "\n");
+    let memory = match f.memory.as_deref().map(str::trim) {
+        None => Ok(p.memory_limit_mb),
+        Some("") => Ok(None),
+        Some(text) => config::parse_memory_mb(text).map(Some).map_err(|e| format!("the memory limit {e}")),
+    };
     let invalid = util::validate_branch(branch)
         .err()
         .map(str::to_string)
-        .or_else(|| config::parse_env(&env).err());
+        .or_else(|| config::parse_env(&env).err())
+        .or_else(|| memory.clone().err());
     if let Some(msg) = invalid {
         return Ok(html_status(
             StatusCode::BAD_REQUEST,
@@ -867,8 +875,14 @@ async fn save_settings(
         ));
     }
     state.db.update_project_settings(id, branch, &env)?;
-    let branch_note = if branch == p.branch { String::new() } else { format!("branch {} -> {branch}; ", p.branch) };
-    state.audit(&user.username, &ip, "project.settings", &p.name, &format!("{branch_note}{}", env_key_changes(&p.env, &env)));
+    let memory = memory.unwrap_or(p.memory_limit_mb);
+    let mut note = if branch == p.branch { String::new() } else { format!("branch {} -> {branch}; ", p.branch) };
+    if memory != p.memory_limit_mb {
+        state.db.set_memory_limit(id, memory)?;
+        let show = |mb: Option<u32>| mb.map_or_else(|| "none".to_string(), |mb| format!("{mb} MB"));
+        note.push_str(&format!("memory limit {} -> {}; ", show(p.memory_limit_mb), show(memory)));
+    }
+    state.audit(&user.username, &ip, "project.settings", &p.name, &format!("{note}{}", env_key_changes(&p.env, &env)));
     Ok(Redirect::to(&format!("/projects/{id}")).into_response())
 }
 
@@ -1722,6 +1736,44 @@ mod tests {
         let page = body(call("", "", "", "").await).await;
         assert!(page.contains("Back to the detected commands"));
         assert!(crate::deploy::command_overrides(&state, &state.db.get_project(id).unwrap().unwrap()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_memory_limit_is_shown_validated_saved_and_audited() {
+        let state = crate::state::test_state();
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        let user = state.db.user_for_session("tok").unwrap().unwrap();
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        let save = |memory: Option<&str>| {
+            let (state, user) = (state.clone(), user.clone());
+            let form = Settings { branch: "main".into(), env: "A=1".into(), memory: memory.map(str::to_string) };
+            async move {
+                save_settings(State(state), AuthUser(user), ClientIp("127.0.0.1".into()), Path(id), HeaderMap::new(), Form(form)).await.ok().unwrap()
+            }
+        };
+        let body = |r: Response| async move { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() };
+        let limit = || state.db.get_project(id).unwrap().unwrap().memory_limit_mb;
+
+        for bad in ["lots", "0", "-1", "1.5", "99999999"] {
+            let r = save(Some(bad)).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let page = body(r).await;
+            assert!(page.contains("the memory limit must be a whole number of MB"), "{page}");
+            assert!(page.contains(r#"name="memory" value="512""#), "the page shows the limit in force");
+            assert_eq!(limit(), Some(512));
+            assert_eq!(state.db.get_project(id).unwrap().unwrap().env, "", "a refused form saves nothing");
+        }
+        assert_eq!(save(None).await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(limit(), Some(512), "a form without the field leaves it alone");
+        save(Some(" 1024 ")).await;
+        assert_eq!(limit(), Some(1024));
+        save(Some("")).await;
+        assert_eq!(limit(), None);
+        let audit = state.db.recent_audit(20, None).unwrap();
+        for change in ["memory limit 512 MB -> 1024 MB", "memory limit 1024 MB -> none"] {
+            assert!(audit.iter().any(|e| e.action == "project.settings" && e.detail.contains(change)), "{audit:?}");
+        }
     }
 
     #[test]
