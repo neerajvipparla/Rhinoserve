@@ -13,6 +13,7 @@ use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use postgres::{Client, Config, Statement};
 use std::collections::HashMap;
 use std::error::Error as StdError;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -406,6 +407,124 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
+// ---- checking an address someone typed ----
+
+/// A database address from a form, to try out. Whoever fills in the form must not be able to make
+/// this server read its own files or knock on doors only it can reach, so this takes nothing but what
+/// a hosted database needs: one host over TCP. The caller decides which addresses may be tried.
+///
+/// Messages are for the person who typed the address. None of them repeats any of it, because a part
+/// of a password can end up anywhere in an address that was typed wrong.
+pub struct PgCheck {
+    target: PgTarget,
+    config: tokio_postgres::Config,
+    host: String,
+}
+
+impl PgCheck {
+    pub fn parse(url: &str) -> std::result::Result<Self, String> {
+        let url = url.trim();
+        if !(url.starts_with("postgresql://") || url.starts_with("postgres://")) {
+            return Err("That is not a PostgreSQL address: it does not start with postgresql://. Copy the whole connection string from your database provider.".into());
+        }
+        if url.contains("[YOUR-PASSWORD]") || url.contains("[YOUR_PASSWORD]") {
+            return Err("The address still says [YOUR-PASSWORD]. Put your database password there, without the brackets.".into());
+        }
+        let (rest, _, root) = split_options(url);
+        if root.is_some() {
+            return Err("The address names a certificate file (sslrootcert), which cannot be used here. Take that part out.".into());
+        }
+        let unreadable = || "That address cannot be read. If the password has characters such as @ / ? # or %, write them in percent form: @ is %40, / is %2F, ? is %3F, # is %23 and % is %25.".to_string();
+        // The driver makes sense of some of these, but most of the libraries apps use do not.
+        let typed = url.split_once("://").map_or("", |(_, rest)| rest);
+        let server = &typed[..typed.find(['/', '?', '#']).unwrap_or(typed.len())];
+        if typed.matches('@').count() > 1 || (typed.contains('@') && !server.contains('@')) {
+            return Err(unreadable());
+        }
+        let target = PgTarget::parse(url).map_err(|_| unreadable())?;
+        let mut config = tokio_postgres::Config::from_str(&rest).map_err(|_| unreadable())?;
+        let host = match config.get_hosts() {
+            [tokio_postgres::config::Host::Tcp(host)] if !host.is_empty() && config.get_hostaddrs().is_empty() && config.get_ports().len() <= 1 => host.clone(),
+            _ => return Err("The address must name one database server, such as db.example.com:5432.".into()),
+        };
+        config.application_name("rhinoserve");
+        config.ssl_mode(match target.tls {
+            Tls::Disable => tokio_postgres::config::SslMode::Disable,
+            Tls::Prefer => tokio_postgres::config::SslMode::Prefer,
+            Tls::Require | Tls::Verify => tokio_postgres::config::SslMode::Require,
+        });
+        Ok(Self { target, config, host })
+    }
+
+    /// Look the host up, sign in to the database and hang up, all of it within `limit`: a server can
+    /// take the connection, or start an answer, and then say nothing more. Only an address that
+    /// `allowed` accepts is connected to. One that is refused gets the same answer as a name that does
+    /// not exist, so that nobody can use this to find out which names the network here knows.
+    pub async fn run(&self, limit: Duration, allowed: impl Fn(IpAddr) -> bool) -> std::result::Result<(), String> {
+        let check = async {
+            let port = self.config.get_ports().first().copied().unwrap_or(5432);
+            let found: Vec<IpAddr> = tokio::net::lookup_host((self.host.as_str(), port)).await.map(|all| all.map(|a| a.ip().to_canonical()).collect()).unwrap_or_default();
+            // All of them: a name that also points inside is not a hosted database's.
+            if found.is_empty() || !found.iter().all(|ip| allowed(*ip)) {
+                return Err("No database server with a public address was found under that name. Check the host in the address. For safety, addresses inside a private network are not tried.".to_string());
+            }
+            // IPv4 first: many small servers have no IPv6.
+            let ip = found.iter().find(|ip| ip.is_ipv4()).unwrap_or(&found[0]);
+            self.connect(*ip).await
+        };
+        tokio::time::timeout(limit, check).await.unwrap_or_else(|_| {
+            Err(format!("The database server did not answer within {} seconds. Check the host and the port, and that the database allows connections from this server.", limit.as_secs()))
+        })
+    }
+
+    /// Sign in at `ip`, whatever the host name points to by now.
+    async fn connect(&self, ip: IpAddr) -> std::result::Result<(), String> {
+        let mut config = self.config.clone();
+        config.hostaddr(ip);
+        let done = match self.target.tls {
+            Tls::Disable => config.connect(tokio_postgres::NoTls).await.map(drop),
+            _ => {
+                let tls = self.target.tls_config().map_err(|_| "No secure connection could be set up on this server.".to_string())?;
+                config.connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls)).await.map(drop)
+            }
+        };
+        done.map_err(|e| self.explain(&e))
+    }
+
+    fn explain(&self, e: &tokio_postgres::Error) -> String {
+        if let Some(db) = e.as_db_error() {
+            return match db.code().code() {
+                "28P01" | "28000" => "The database refused the user name or the password.".into(),
+                "3D000" => "The server answered, but it has no database of that name.".into(),
+                "53300" => "The server answered, but it has no free connections left. Close some, or use your provider's pooled address.".into(),
+                // What it says helps ("Tenant or user not found"), unless it quotes the password.
+                code => {
+                    let quotes_it = self.config.get_password().is_some_and(|p| !p.is_empty() && db.message().contains(&*String::from_utf8_lossy(p)));
+                    let said: String = db.message().chars().filter(|c| !c.is_control()).take(200).collect();
+                    if quotes_it { format!("The database refused the connection (code {code}).") } else { format!("The database refused the connection: {said} (code {code}).") }
+                }
+            };
+        }
+        let mut source: Option<&(dyn StdError + 'static)> = Some(e);
+        while let Some(e) = source {
+            if let Some(io) = e.downcast_ref::<std::io::Error>() {
+                use std::io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkUnreachable, TimedOut};
+                match io.kind() {
+                    ConnectionRefused => return "The database server refused the connection. Check the port in the address.".into(),
+                    TimedOut => return "The database server did not answer. Check the address, and that the database allows connections from this server.".into(),
+                    HostUnreachable | NetworkUnreachable => return "This server has no route to the database server. Some providers' direct addresses work only over IPv6: use the pooled address instead (Supabase calls it the session pooler).".into(),
+                    _ => {}
+                }
+            }
+            source = e.source();
+        }
+        match self.target.tls {
+            Tls::Verify => "No secure connection could be made: the database server does not offer one, or its certificate is not valid for this name.".into(),
+            _ => "The server answered, but not like a PostgreSQL database that takes secure connections. Check the host and the port.".into(),
+        }
+    }
+}
+
 // ---- the backend ----
 
 /// Close a connection on a thread of its own: dropping the blocking client runs async code, which
@@ -604,6 +723,119 @@ mod tests {
         let (rest, mode, _) = split_options("host=h user=u sslmode=disable dbname=d");
         assert_eq!((rest.as_str(), mode.as_deref()), ("host=h user=u dbname=d", Some("disable")));
         assert_eq!(split_options("postgres://h/db").0, "postgres://h/db");
+    }
+
+    #[test]
+    fn a_typed_address_may_only_name_one_server_and_is_never_repeated() {
+        let good = PgCheck::parse("  postgresql://u:s3cret@db.example.com:6543/app?sslmode=require&connect_timeout=5 ").unwrap();
+        assert_eq!(good.host, "db.example.com");
+        for bad in [
+            "",
+            "mysql://u:s3cret@db.example.com/app",
+            "host=/tmp user=u password=s3cret",
+            "postgresql://u:s3cret@/app",
+            "postgresql://u:s3cret@%2Fvar%2Frun%2Fpostgresql/app",
+            "postgresql://u:s3cret@/app?host=/var/run/postgresql",
+            "postgresql://u:s3cret@a.example.com,10.0.0.1/app",
+            "postgresql://u:s3cret@a.example.com:5432,b.example.com:5433/app",
+            "postgresql://u:s3cret@a.example.com/app?host=10.0.0.1",
+            "postgresql://u:s3cret@a.example.com/app?hostaddr=169.254.169.254",
+            "postgresql://u:s3cret@a.example.com/app?port=1&port=2",
+            "postgresql://u:s3cret@a.example.com/app?sslrootcert=/etc/shadow&sslmode=verify-full",
+            "postgresql://u:[YOUR-PASSWORD]@a.example.com/app",
+            // A question mark and a slash in the password, typed as they are.
+            "postgresql://u:pa?s3cret@a.example.com/app",
+            "postgresql://u:pa/s3cret@a.example.com/app",
+            "postgresql://u:pa@s3cret@a.example.com/app",
+        ] {
+            let why = PgCheck::parse(bad).err().unwrap_or_else(|| panic!("accepted {bad}"));
+            assert!(!why.contains("s3cret") && !why.contains("example.com/"), "{why}");
+        }
+    }
+
+    /// Answers one connection the way a PostgreSQL server without TLS would, with `reply`.
+    async fn fake_server(reply: Vec<u8>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            s.read(&mut buf).await.unwrap();
+            s.write_all(&reply).await.unwrap();
+            // Then says nothing more until the other side hangs up.
+            while s.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        });
+        addr
+    }
+
+    fn error_reply(code: &str, message: &str) -> Vec<u8> {
+        let fields = format!("SFATAL\0C{code}\0M{message}\0\0");
+        let mut out = vec![b'E'];
+        out.extend(u32::try_from(fields.len() + 4).unwrap().to_be_bytes());
+        out.extend(fields.as_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn a_check_connects_to_the_address_it_is_given_and_explains_what_went_wrong() {
+        // The name does not exist: only the address that was approved is used.
+        let at = |addr: std::net::SocketAddr, options: &str| PgCheck::parse(&format!("postgresql://u:s3cret@db.invalid:{}/app?{options}", addr.port())).unwrap();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+
+        // AuthenticationOk, then ReadyForQuery.
+        let ok = fake_server(vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']).await;
+        assert_eq!(at(ok, "sslmode=disable").connect(ip).await, Ok(()));
+
+        for (reply, expect) in [
+            (error_reply("28P01", "password authentication failed"), "refused the user name or the password"),
+            (error_reply("3D000", "database does not exist"), "no database of that name"),
+            (error_reply("XX000", "Tenant or user not found"), "Tenant or user not found"),
+            (error_reply("XX000", "bad password s3cret"), "(code XX000)"),
+            (vec![b'Z', 0, 0, 0, 5, b'I'], "not like a PostgreSQL database"),
+        ] {
+            let check = at(fake_server(reply).await, "sslmode=disable");
+            let why = tokio::time::timeout(Duration::from_secs(20), check.connect(ip)).await.expect("the server hung up").unwrap_err();
+            assert!(why.contains(expect) && !why.contains("s3cret"), "{why}");
+        }
+        // Encryption is asked for unless the address says otherwise, and "no" is not accepted.
+        let why = at(fake_server(vec![b'N']).await, "").connect(ip).await.unwrap_err();
+        assert!(why.contains("secure connections"), "{why}");
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let why = at(closed, "").connect(ip).await.unwrap_err();
+        assert!(why.contains("Check the port"), "{why}");
+    }
+
+    /// The time limit covers every step, because a server can stop answering at any of them.
+    #[tokio::test]
+    async fn a_check_ends_in_time_when_the_server_goes_silent() {
+        for (reply, options) in [
+            (vec![], "sslmode=disable"),                                 // says nothing at all
+            (vec![], ""),                                                // the same, when asked for TLS
+            (vec![b'S'], ""),                                            // agrees to TLS, then nothing
+            (vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0], "sslmode=disable"),     // signs in, and is never ready
+            (b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(), "sslmode=disable"), // looks like the start of a very long message
+        ] {
+            let addr = fake_server(reply.clone()).await;
+            let check = PgCheck::parse(&format!("postgresql://u:s3cret@127.0.0.1:{}/app?{options}", addr.port())).unwrap();
+            let started = std::time::Instant::now();
+            // The outer limit is the test's own, so that it fails where it would otherwise hang.
+            let why = tokio::time::timeout(Duration::from_secs(20), check.run(Duration::from_secs(1), |_| true)).await.expect("the check has a limit of its own").unwrap_err();
+            assert!(why.contains("did not answer within 1 seconds"), "{reply:?}: {why}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_not_allowed_is_not_connected_to_and_looks_like_an_unknown_name() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let limit = Duration::from_secs(10);
+        let inside = PgCheck::parse(&format!("postgresql://u:p@localhost:{port}/app")).unwrap().run(limit, |ip| !ip.is_loopback()).await.unwrap_err();
+        let unknown = PgCheck::parse("postgresql://u:p@db.invalid/app").unwrap().run(limit, |_| true).await.unwrap_err();
+        assert_eq!(inside, unknown);
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "nobody connected");
     }
 
     #[test]
