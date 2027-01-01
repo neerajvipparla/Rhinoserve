@@ -227,8 +227,8 @@ cat "$WORK/out"
 [ "$(version)" = "$V2" ] && healthy && pass "version $V2 is installed and running" || fail "version is $(version)"
 [ "$("$DATA/previous/rhinoserve" --version)" = "rhinoserve $V1" ] && [ "$(mode $DATA/previous) $(mode $DATA/previous/rhinoserve.db)" = "700 600" ] && pass "version $V1 and its database are kept, for root only" || fail "no previous version"
 check "sign-in works as before" login
-# What a power cut just before the last step leaves behind. The server may have worked like that for weeks.
-mv "$DATA/previous" "$DATA/updating"; before=$(main_pid rhinoserve)
+# What a power cut just before the last steps leaves behind. The server may have worked like that for weeks.
+rm "$DATA/previous/spare"; mv "$DATA/previous" "$DATA/updating"; before=$(main_pid rhinoserve)
 "$BIN" update >"$WORK/out" 2>&1 </dev/null || fail "could not finish the update"
 has "version $V2 works, so it stays" <"$WORK/out" && [ "$(version)" = "$V2" ] && [ "$(main_pid rhinoserve)" = "$before" ] && [ -e "$DATA/previous/rhinoserve" ] && [ ! -e "$DATA/updating" ] && pass "an update that was cut short but works stays, and is not restarted" || fail "$(cat "$WORK/out"; ls -A $DATA)"
 
@@ -254,6 +254,7 @@ cat "$WORK/out"
 echo "rollback"
 "$BIN" update --rollback >"$WORK/out" 2>&1 </dev/null || fail "the rollback failed"
 [ "$(version)" = "$V1" ] && healthy && login && pass "version $V1 is back" || fail "version is $(version)"
+has "Kept the database of version $V1 in $DATA/set-aside/" <"$WORK/out" && pass "the database from before the update that was cut short is kept" || fail "$(cat "$WORK/out"; ls -lR $DATA/set-aside $DATA/previous)"
 touch "$WORK/stop"; sleep 0.5
 lost=$(grep -c LOST "$WORK/answers" || true); total=$(wc -l <"$WORK/answers")
 [ "$lost" = 0 ] && [ "$total" -gt 50 ] && [ "$(main_pid "rhinoserve-$DEPLOY")" = "$APP_PID" ] && pass "the app answered all $total times, from the same process, through every restart" || fail "the app did not answer $lost of $total times"
@@ -367,6 +368,7 @@ kill -9 $KILLED; wait $KILLED 2>/dev/null || true
 "$WORK/v1" install --from-serveit --no-swap >"$WORK/out" 2>&1 </dev/null || fail "the move failed"
 cat "$WORK/out"
 healthy && login && [ ! -e "$DATA/moving" ] && pass "running it again finishes it: Rhino Serve runs with the same account" || fail "not running, or other data"
+[ -s "$DATA/previous/serveit.db" ] && has "$DATA/previous/serveit.db. The secrets in it are not encrypted. The move was cut short" <"$WORK/out" && pass "it says where the old database is, and that updates do not delete it" || fail "the old database: $(ls -la $DATA/previous)"
 ! grep -q 'evil\|127.0.0.1:9"' /etc/rhinoserve/rhinoserve.env && pass "with the settings of serveit, not those of the app that is called serveit" || fail "the app's settings: $(cat /etc/rhinoserve/rhinoserve.env)"
 visitor_gets_app && systemctl is-active --quiet "rhinoserve-$DEPLOY" && pass "the app answers again, though it contains its old full path" || fail "the app did not come back"
 ! systemctl is-active --quiet serveit && ! systemctl is-enabled --quiet serveit && [ -z "$(systemctl list-units --plain --no-legend 'serveit*')" ] && pass "serveit is off and stays off" || fail "serveit is still there"

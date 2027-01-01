@@ -96,7 +96,7 @@ curl -fsSL https://github.com/neerajvipparla/rhinoserve/releases/latest/download
 
 - The dashboard listens on `127.0.0.1:8080`, which only the server itself can reach. Open it through `ssh -L 8080:127.0.0.1:8080 <server>`, or serve it on a domain with `install --dashboard-host rhinoserve.example.com`. Apps are on port 80.
 - Settings are in `/etc/rhinoserve/rhinoserve.env` (see [Configuration](#configuration)). After a change, run `systemctl restart rhinoserve`. Apps run in units of their own, so they keep running.
-- Data goes in `/srv/rhinoserve` unless you give `rhinoserve --data-dir <folder> install`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`.
+- Data goes in `/srv/rhinoserve` unless you give `rhinoserve --data-dir <folder> install`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`. Databases that Rhino Serve took out of use, and that may have something the current one does not, are kept in its folder `set-aside`; only you delete those.
 - For previews, point a wildcard DNS record at the server. Add each project's domains in the dashboard.
 - For HTTPS, use the dashboard's *HTTPS* page instead of putting anything in front of Rhino Serve yourself (see Features). It moves Rhino Serve's proxy off ports 80 and 443 on its own.
 
