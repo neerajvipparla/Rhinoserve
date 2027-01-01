@@ -480,8 +480,8 @@ pub async fn watch_build<T>(state: &AppState, deploy: i64, peak: &mut u64, step:
 /// Remember what a build needed. Only of one that got to its end, or that ran out of memory: another may
 /// have stopped before it came to the big part.
 pub fn record_build(state: &AppState, project: i64, peak: u64) {
-    if state.runner.build_memory_mb().is_none() {
-        return; // nothing measures builds here
+    if peak == 0 {
+        return; // over before the first look, or nothing measures builds here: still a guess
     }
     let point = MetricPoint { ts: now(), mem_bytes: i64::try_from(peak).ok(), ..Default::default() };
     if let Err(e) = state.db.record_metric(&build_scope(project), &point) {
@@ -830,7 +830,8 @@ mod tests {
         };
         use Fits::*;
         // What it is, another app, the next deploy of the first one, and a part of the reason for the latter.
-        let cases: Vec<(&str, Numbers, Fits, Option<(Fits, &str)>)> = vec![
+        type Case = (&'static str, Numbers, Fits, Option<(Fits, &'static str)>);
+        let cases: Vec<Case> = vec![
             ("1 GB, empty", server(960, 0, vec![]), Yes, None),
             ("1 GB, three apps: a first build is a guess", server(960, 0, several(3, 90, 120)), Tight, Some((Yes, "Building it needs about 250 MB, and 490 MB"))),
             ("1 GB, five apps: a build may fit or not", server(960, 0, several(5, 90, 120)), Tight, Some((Tight, "only just enough"))),
