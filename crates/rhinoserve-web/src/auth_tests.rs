@@ -837,6 +837,78 @@ async fn a_project_with_a_damaged_secret_fails_clearly_and_the_others_work() {
     assert_eq!(text(res).await, r#"{"error":"internal error"}"#);
 }
 
+/// A webhook receiver. Returns its address and the requests it gets, headers and all.
+fn receiver() -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/hook", server.local_addr().unwrap());
+    let (got, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut connection in server.incoming().flatten() {
+            let (mut request, mut part) = (String::new(), [0; 4096]);
+            // The body is one JSON object, and nothing in the headers ends like one.
+            while !request.ends_with('}') {
+                let n = connection.read(&mut part).unwrap();
+                assert!(n > 0, "the request ended early: {request}");
+                request.push_str(std::str::from_utf8(&part[..n]).unwrap());
+            }
+            let _ = connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = got.send(request);
+        }
+    });
+    (address, requests)
+}
+
+#[tokio::test]
+async fn a_project_with_a_damaged_secret_is_cleaned_up_at_the_start_and_can_be_deleted() {
+    let state = with_admin();
+    let (broken, good) = (state.db.create_project("broken", "/r", "main").unwrap(), state.db.create_project("good", "/r", "main").unwrap());
+    let preview = state.db.create_preview(broken, "broken-x", "/r", "x").unwrap();
+    // More deploys than logs are kept for, and then one that was being built when the server stopped.
+    let deploys: Vec<i64> = (0..12).map(|_| state.db.create_deploy(broken, "main", "manual").unwrap()).collect();
+    for d in &deploys {
+        rhinoserve_run::exec::append_log(&state.paths.build_log(broken, *d), "built");
+        state.db.fail_deploy(*d, "x").unwrap();
+    }
+    let interrupted = state.db.create_deploy(broken, "main", "manual").unwrap();
+    state.db.set_deploy_status(interrupted, rhinoserve_core::models::status::BUILDING).unwrap();
+    std::fs::create_dir_all(state.paths.release_dir(broken, interrupted)).unwrap();
+    state.db.with(|c| Ok(c.execute("UPDATE projects SET env = 'rhs:v1:00' WHERE id = ?1", [broken])?)).unwrap();
+    let (address, requests) = receiver();
+    state.db.set_setting(crate::alerts::K_URL, &address).unwrap();
+    state.db.set_setting(crate::alerts::K_SECRET, "s").unwrap();
+
+    crate::deploy::reconcile(&state).await;
+    let told = tokio::task::spawn_blocking(move || requests.recv_timeout(std::time::Duration::from_secs(10))).await.unwrap().unwrap();
+    assert!(told.contains("deploy.failed") && told.contains(r#""project":"broken""#), "{told}");
+    let left = || (state.paths.build_log(broken, deploys[0]).exists(), state.paths.release_dir(broken, interrupted).exists());
+    for _ in 0..500 {
+        if left() == (false, false) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(left(), (false, false), "the oldest log, and the files of the interrupted deploy");
+
+    // A token for another project is not told that this one exists, let alone what is wrong with it.
+    let owner = Client::new(&state, "203.0.113.5").signed_in().await;
+    let (api, _) = token(&owner, &format!("name=ci&project={good}&days=")).await;
+    for path in [format!("/api/v1/projects/{broken}"), format!("/api/v1/deploys/{interrupted}")] {
+        let res = api.get(&path).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}: {}", text(res).await);
+    }
+
+    let path = format!("/projects/{broken}");
+    assert!(text(owner.get(&path).await).await.contains(&format!("action=\"{path}/delete\"")), "its page has the button");
+    let res = owner.post(&format!("{path}/delete"), "").await;
+    assert_eq!((res.status(), location(&res)), (StatusCode::SEE_OTHER, "/"));
+    assert_eq!(state.db.list_projects().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), [good]);
+    for gone in [broken, preview] {
+        assert!(!state.paths.project_dir(gone).exists());
+    }
+    assert!(state.db.recent_audit(5, None).unwrap().iter().any(|e| e.action == "project.delete" && e.target == "broken" && e.detail.is_empty()));
+}
+
 #[tokio::test]
 async fn the_alerts_page_works_with_a_damaged_webhook_address_and_says_so() {
     let state = with_admin();

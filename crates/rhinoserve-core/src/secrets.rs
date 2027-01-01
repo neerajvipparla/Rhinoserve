@@ -869,6 +869,7 @@ mod tests {
             assert!(list.iter().find(|p| p.id == b).unwrap().secrets_ok().is_ok());
         }
         assert!(is_unreadable(db.get_project(a)));
+        assert!(db.find_project(a).unwrap().unwrap().secrets_ok().is_err());
         assert!(is_unreadable(db.get_setting("alert_webhook_url")));
 
         // Saving anything next to it, or over it, is refused.
@@ -1054,7 +1055,6 @@ mod tests {
         assert!(db.clear_unreadable(&key, true, true).unwrap().removed);
         assert!(db.clone().unlock(&key).unwrap().1.is_empty());
         assert_eq!(all_raw(&db).len(), before.len(), "there is a new one");
-    }
 
         let others = |db: &Db| all_raw(db).into_iter().filter(|(name, _)| !name.contains("the mark")).collect::<Vec<_>>();
         for (damaged, said) in [("rhs:v1:00", 1), ("", 0)] {
@@ -1069,6 +1069,7 @@ mod tests {
         // So the next value to be damaged does not stop the start.
         damage(&db, "projects", "env", &format!("id = {p}"));
         assert!(db.unlock(&key).is_ok());
+    }
 
     #[test]
     fn a_clean_up_that_failed_or_was_interrupted_is_done_at_the_next_start() {

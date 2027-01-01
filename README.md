@@ -277,10 +277,10 @@ wrong, Rhino Serve does not start and changes nothing; `rhinoserve key import` p
 recovery key. Running apps still get their variables from a root-only file on the server.
 Stop Rhino Serve before you restore a backup of its database, and if it comes from another server,
 import that server's recovery key before you start again.
-A single damaged value does not stop the server: only what needs it fails, and says so. To list such
-values, or to start over if the key and its copy are both lost, run `rhinoserve key clear-unreadable`.
-It removes nothing unless you add `--delete`. Copy the database before you do: another recovery key may
-still read what this one cannot.
+A single damaged value does not stop the server: only what needs it fails, and says so. A project with
+one can still be deleted. To list such values, or to start over if the key and its copy are both lost,
+run `rhinoserve key clear-unreadable`. It removes nothing unless you add `--delete`. Copy the database
+before you do: another recovery key may still read what this one cannot.
 
 Locked out? As root on the server: `rhinoserve user reset-password --username <name>`, and
 `rhinoserve user disable-two-factor --username <name>` if the phone is gone.

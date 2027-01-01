@@ -122,7 +122,7 @@ async fn in_scope(parts: &mut Parts, state: &AppState, project: i64) -> anyhow::
     } else {
         return Ok(false);
     };
-    Ok(about == project || state.db.get_project(about)?.is_some_and(|p| p.parent_id == Some(project)))
+    Ok(about == project || state.db.find_project(about)?.is_some_and(|p| p.parent_id == Some(project)))
 }
 
 #[cfg(test)]

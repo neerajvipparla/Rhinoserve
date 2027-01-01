@@ -776,7 +776,10 @@ async fn project_page(
     Query(q): Query<RoutesQuery>,
     headers: HeaderMap,
 ) -> Res {
-    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let p = state.db.find_project(id)?.ok_or(AppError::NotFound)?;
+    if let Some(why) = &p.unreadable {
+        return Ok(html_status(StatusCode::INTERNAL_SERVER_ERROR, views::damaged_project(&user.username, &p, why)));
+    }
     let hours = q.routes.filter(|h| ROUTE_WINDOWS.contains(h)).unwrap_or(24);
     Ok(html(render_project_in(&state, &user, &p, &headers, None, None, hours)?))
 }
@@ -1158,7 +1161,7 @@ async fn stop_project(
 }
 
 async fn delete_project(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
-    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let p = state.db.find_project(id)?.ok_or(AppError::NotFound)?;
     deploy::delete_project(&state, id).await?;
     let kind = if p.parent_id.is_some() { "preview.delete" } else { "project.delete" };
     state.audit(&user.username, &ip, kind, &p.name, "");

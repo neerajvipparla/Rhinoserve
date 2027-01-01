@@ -705,14 +705,21 @@ impl Db {
 
     /// An error if one of its secrets cannot be decrypted, so that nothing mistakes it for empty.
     pub fn get_project(&self, id: i64) -> Result<Option<Project>> {
-        readable(self.with(|c| {
+        readable(self.find_project(id)?)
+    }
+
+    /// Like [`get_project`](Self::get_project), but a project with a damaged secret is returned the
+    /// way the lists do it: marked, and without its secrets. For what does not need them, such as
+    /// deleting it.
+    pub fn find_project(&self, id: i64) -> Result<Option<Project>> {
+        self.with(|c| {
             Ok(c.query_row(
                 &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
                 [id],
                 |r| project_row(self.key(), r),
             )
             .optional()?)
-        })?)
+        })
     }
 
     pub fn update_project_settings(&self, id: i64, branch: &str, env: &str) -> Result<()> {

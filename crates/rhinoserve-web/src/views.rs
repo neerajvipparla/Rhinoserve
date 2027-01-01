@@ -404,12 +404,7 @@ pub fn project(v: &ProjectPage) -> Markup {
 
             section.card style="border-color:color-mix(in oklab,var(--destructive) 40%,transparent)" {
                 div.card-header { h2.card-title { "Danger zone" } p.card-description { "Stops the app and deletes its releases, logs and metrics." } }
-                div.card-content {
-                    form method="post" action=(format!("/projects/{}/delete", p.id))
-                        onsubmit="return confirm('Stop and delete this project, its releases and logs?')" {
-                        button.btn.destructive type="submit" { (icon("trash")) "Delete project" }
-                    }
-                }
+                div.card-content { (delete_project_form(p.id)) }
             }
         }
     })
@@ -951,6 +946,28 @@ pub fn error_page(user: Option<&str>, code: u16, message: &str) -> Markup {
         div.auth { div.card {
             div.card-header { h1.card-title style="font-size:20px" { "Error " (code) } p.card-description { (message) } }
             div.card-content { a.btn.outline href="/" { (icon("back")) "Back to the dashboard" } }
+        } }
+    })
+}
+
+fn delete_project_form(id: i64) -> Markup {
+    html! {
+        form method="post" action=(format!("/projects/{id}/delete"))
+            onsubmit="return confirm('Stop and delete this project, its releases and logs?')" {
+            button.btn.destructive type="submit" { (icon("trash")) "Delete project" }
+        }
+    }
+}
+
+/// In place of the page of a project that has a secret which cannot be read. Deleting it still works.
+pub fn damaged_project(user: &str, p: &Project, why: &str) -> Markup {
+    page(&p.name, Some(user), Nav::None, false, html! {
+        div.auth { div.card {
+            div.card-header { h1.card-title style="font-size:20px" { (p.name) } p.card-description { "Something stored here is damaged: " (why) "." } }
+            div.card-content { div.row {
+                a.btn.outline href="/" { (icon("back")) "Back to the dashboard" }
+                (delete_project_form(p.id))
+            } }
         } }
     })
 }

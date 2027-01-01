@@ -701,7 +701,7 @@ async fn prune(state: &AppState, project_id: i64, _lock: &tokio::sync::MutexGuar
 }
 
 fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
-    let Some(project) = state.db.get_project(project_id)? else {
+    let Some(project) = state.db.find_project(project_id)? else {
         return Ok(());
     };
     let runnable = state.db.runnable_deploys(project_id)?;
@@ -773,7 +773,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     let _guard = lock.lock().await;
     // Stop routing to it before stopping it, so no request lands on a dying process.
     state.proxy.remove_project(project_id);
-    let project = state.db.get_project(project_id)?;
+    let project = state.db.find_project(project_id)?;
     if let Some(current) = project.as_ref().and_then(|p| p.current_deploy_id) {
         state.runner.stop(current, STOP_GRACE).await;
     }

@@ -295,7 +295,8 @@ Where the code differs from, or narrows, the design above:
   With the right key, a value that cannot be opened is reported at the start and then left alone:
   reading it is an error, nothing is saved over it, and only `rhinoserve key clear-unreadable
   --delete` removes it. Lists of projects still include such a project (`Project::secrets_ok`), so
-  that its running app is kept and the others start. Plain text from older versions is encrypted at
+  that its running app is kept and the others start, and `find_project` returns it for what needs no
+  secrets: deleting it, and clearing out its old files. Plain text from older versions is encrypted at
   the first start, and the database file is then rewritten; `secrets.cleanup_pending` is set until
   that has worked.
 - **API tokens:** `rhs_` and 64 hex digits, SHA-256 stored, for everything or one project with its

@@ -296,7 +296,7 @@ pub async fn send_test(state: &AppState) -> Result<()> {
 /// Announce how a deploy ended. Failures always go out; successes only if enabled, and never
 /// for previews (they would be noise).
 pub fn notify_deploy(state: &AppState, project_id: i64, deploy_id: i64, error: Option<&str>) {
-    let (Ok(Some(project)), Ok(Some(deploy))) = (state.db.get_project(project_id), state.db.get_deploy(deploy_id)) else {
+    let (Ok(Some(project)), Ok(Some(deploy))) = (state.db.find_project(project_id), state.db.get_deploy(deploy_id)) else {
         return;
     };
     match error {
