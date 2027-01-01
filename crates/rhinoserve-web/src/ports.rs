@@ -10,7 +10,6 @@ use crate::state::AppState;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 struct Listener {
@@ -106,7 +105,8 @@ pub async fn sync(state: &AppState) -> Vec<(i64, String)> {
             continue;
         }
         let addr = SocketAddr::new(proxy_bind.ip(), port);
-        match TcpListener::bind(addr).await {
+        // Briefly, as the project's old port is closed meanwhile, and is opened again if this fails.
+        match crate::https::listen_within(addr, std::time::Duration::from_millis(200)).await {
             Ok(listener) => {
                 tracing::info!("project {project} is also served on http://{addr}");
                 let proxy = state.proxy.clone();
@@ -150,6 +150,21 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_free_a_moment_later_is_opened() {
+        let state = crate::state::test_state_with_proxy("127.0.0.1:0".parse().unwrap());
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        let port = test_port();
+        let held = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        state.db.set_public_port(p, Some(port)).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        assert_eq!(sync(&state).await, []);
+        assert_eq!(state.public_ports.open(), [port]);
     }
 
     #[tokio::test]

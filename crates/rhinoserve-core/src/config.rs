@@ -19,6 +19,48 @@ pub struct AppConfig {
     pub start: Option<String>,
     pub health: Option<String>,
     pub rate_limit: Option<RateLimitConfig>,
+    pub memory: Option<MemoryConfig>,
+}
+
+/// The limit a new project starts with. Enough for a typical web app, small enough that one with a
+/// leak cannot take the others down.
+pub const DEFAULT_MEMORY_MB: u32 = 512;
+
+/// Less than this and nothing starts; more than this is a typing mistake.
+const MEMORY_MB: std::ops::RangeInclusive<u64> = 32..=1_048_576;
+
+/// A memory limit as people write it: `512`, `512M`, `512 MB`, `1G`. A bare number is MB.
+pub fn parse_memory_mb(text: &str) -> Result<u32, String> {
+    let text = text.trim().to_ascii_uppercase();
+    let digits = text.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let per_unit = match text[digits.len()..].trim() {
+        "" | "M" | "MB" => Some(1),
+        "G" | "GB" => Some(1024),
+        _ => None,
+    };
+    per_unit
+        .and_then(|unit| digits.parse::<u64>().ok()?.checked_mul(unit))
+        .filter(|mb| MEMORY_MB.contains(mb))
+        .and_then(|mb| u32::try_from(mb).ok())
+        .ok_or_else(|| format!("must be a whole number of MB between {} and {}, for example 512", MEMORY_MB.start(), MEMORY_MB.end()))
+}
+
+/// `app.memory`: a number of MB, or text such as `"512M"`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged, expecting = "app.memory must be a size such as \"512M\"")]
+pub enum MemoryConfig {
+    Mb(u32),
+    Text(String),
+}
+
+impl MemoryConfig {
+    pub fn resolve(&self) -> Result<u32, String> {
+        let text = match self {
+            Self::Mb(mb) => mb.to_string(),
+            Self::Text(text) => text.clone(),
+        };
+        parse_memory_mb(&text).map_err(|e| format!("rhinoserve.toml: app.memory {e}"))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -143,6 +185,7 @@ pub struct StaticConfig {
 const IMPLEMENTED: &[&str] = &[
     "app.start",
     "app.health",
+    "app.memory",
     "app.rate_limit.requests_per_second",
     "app.rate_limit.burst",
     "build.install",
@@ -154,7 +197,6 @@ const IMPLEMENTED: &[&str] = &[
 /// Keys from the design doc that a later milestone will honour.
 const PLANNED: &[&str] = &[
     "domains",
-    "app.memory",
     "app.port",
     "workers",
     "cron",
@@ -261,7 +303,7 @@ mod tests {
             r#"
             domains = ["a.example.com"]
             [app]
-            memory = "512M"
+            port = 3000
             bogus = 1
             [cron.nightly]
             run = "x"
@@ -287,6 +329,25 @@ mod tests {
         assert!(cfg.app.rate_limit.unwrap().resolve().is_err());
         let (_, warns) = parse("[app.rate_limit]\nrequests_per_second = 5\nkey = \"ip\"\n").unwrap();
         assert_eq!(warns.len(), 1, "{warns:?}");
+    }
+
+    #[test]
+    fn memory_limits_are_read_as_people_write_them() {
+        for (text, mb) in [("512", 512), (" 512 MB ", 512), ("256m", 256), ("1G", 1024), ("2gb", 2048)] {
+            assert_eq!(parse_memory_mb(text), Ok(mb), "{text}");
+        }
+        for bad in ["", "M", "abc", "-5", "1.5G", "31", "0", "512K", "1048577", "99999999999999999999", "5 5", "9999999999G", "512é"] {
+            assert!(parse_memory_mb(bad).unwrap_err().contains("whole number of MB"), "{bad}");
+        }
+        let memory = |text: &str| {
+            let (cfg, warns) = parse(text).unwrap();
+            assert!(warns.is_empty(), "{warns:?}");
+            cfg.app.memory.unwrap().resolve()
+        };
+        assert_eq!(memory("[app]\nmemory = 300\n"), Ok(300));
+        assert_eq!(memory("[app]\nmemory = \"1G\"\n"), Ok(1024));
+        assert!(memory("[app]\nmemory = \"lots\"\n").unwrap_err().contains("app.memory must be"));
+        assert!(parse("[app]\nmemory = -1\n").unwrap_err().contains("app.memory must be a size"));
     }
 
     #[test]

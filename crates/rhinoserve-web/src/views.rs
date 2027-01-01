@@ -391,6 +391,9 @@ pub fn project(v: &ProjectPage) -> Markup {
                         div.field { label for="b" { "Branch to deploy" } input.input #b type="text" name="branch" value=(p.branch) required; }
                         div.field { label for="e" { "Environment variables (KEY=VALUE per line)" } textarea #e name="env" spellcheck="false" { (p.env) }
                             p.help { "Stored in plaintext for now; encryption lands in milestone 6. Applied on the next deploy." } }
+                        div.field { label for="m" { "Memory limit (MB)" }
+                            input.input #m type="number" min="32" step="1" name="memory" value=(p.memory_limit_mb.map(|mb| mb.to_string()).unwrap_or_default()) placeholder="No limit";
+                            p.help { "An app that uses more is stopped and started again, so it cannot take the others down. Empty: what " code { "app.memory" } " in " code { "rhinoserve.toml" } " says, or no limit. Previews use the same limit. Applied the next time the app starts, so deploy again after changing it." } }
                         div.field { button.btn type="submit" { "Save" } }
                     }
                 }))

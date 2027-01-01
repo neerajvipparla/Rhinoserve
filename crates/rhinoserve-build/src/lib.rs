@@ -22,6 +22,7 @@ pub fn detect(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
             },
             health: None,
             rate_limit: None,
+            memory_mb: None,
         },
         Err(e) => return Err(e),
     };
@@ -52,6 +53,7 @@ pub fn detect(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
         Some(rl) => Some(rl.resolve().map_err(|e| anyhow::anyhow!(e))?),
         None => None,
     };
+    plan.memory_mb = cfg.app.memory.as_ref().map(|m| m.resolve()).transpose().map_err(|e| anyhow::anyhow!(e))?;
 
     if let RunKind::Static { dir: sub, .. } = &plan.run
         && !dir.join(sub).is_dir() {
@@ -86,6 +88,7 @@ fn detect_stack(dir: &Path) -> Result<Plan> {
             },
             health: None,
             rate_limit: None,
+            memory_mb: None,
         });
     }
     if dir.join("package.json").is_file() {
@@ -102,6 +105,7 @@ fn detect_stack(dir: &Path) -> Result<Plan> {
             },
             health: None,
             rate_limit: None,
+            memory_mb: None,
         });
     }
     bail!(
@@ -143,6 +147,7 @@ fn rust(dir: &Path) -> Result<Plan> {
         },
         health: None,
             rate_limit: None,
+            memory_mb: None,
     })
 }
 
@@ -189,6 +194,7 @@ fn node(dir: &Path) -> Result<Plan> {
         run: RunKind::Command { cmd },
         health: None,
             rate_limit: None,
+            memory_mb: None,
     })
 }
 

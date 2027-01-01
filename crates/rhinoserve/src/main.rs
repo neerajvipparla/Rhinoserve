@@ -126,6 +126,10 @@ enum Command {
         /// Rotate an app's log once it exceeds this many megabytes (the last quarter is kept).
         #[arg(long, default_value_t = 10, env = "RHINOSERVE_LOG_MAX_MB", value_parser = clap::value_parser!(u64).range(1..))]
         log_max_mb: u64,
+        /// The most memory one build may use, in MB. Defaults to half of the machine's. Builds run one
+        /// at a time.
+        #[arg(long, env = "RHINOSERVE_BUILD_MEMORY_MB", value_parser = clap::value_parser!(u32).range(32..))]
+        build_memory_mb: Option<u32>,
         /// Seconds between uptime checks of each live app (0 = never).
         #[arg(long, default_value_t = 60, env = "RHINOSERVE_CHECK_INTERVAL")]
         check_interval: u64,
@@ -200,7 +204,7 @@ async fn main() -> Result<()> {
         Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::StaticServer { .. } | Command::CaddyConfig { .. } => unreachable!("handled above"),
-        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval, repos_dir, trust_local_proxy, no_repos_dir } => {
+        Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, build_memory_mb, check_interval, repos_dir, trust_local_proxy, no_repos_dir } => {
             // An explicit directory must exist; the home default is used only if it can be read.
             let repos_dir = match repos_dir {
                 Some(d) => Some(d.canonicalize().with_context(|| format!("--repos-dir {}", d.display()))?),
@@ -220,7 +224,7 @@ async fn main() -> Result<()> {
                 if !db.is_postgres() {
                     restrict_db_permissions(&paths)?;
                 }
-                Arc::new(SystemdRunner::new(paths.root().to_path_buf())?)
+                Arc::new(SystemdRunner::new(paths.root().to_path_buf(), build_memory_mb)?)
             };
             let proxy = Proxy::new("http");
             let state = AppState::new(
