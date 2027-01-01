@@ -747,22 +747,23 @@ impl Db {
     ) -> Result<AutoTrigger> {
         self.with(|c| {
             c.transaction(|tx| {
-                let latest: Option<Option<String>> = tx
-                    .query_row(
-                        "SELECT commit_sha FROM deploys WHERE project_id = ?1 AND branch = ?2
-                         ORDER BY id DESC LIMIT 1",
-                        params![project_id, branch],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                match &latest {
-                    None if !allow_first => {
-                        return Ok(AutoTrigger::Skipped("never deployed; deploy it once by hand first"))
-                    }
-                    Some(Some(seen)) if seen == sha => {
-                        return Ok(AutoTrigger::Skipped("this commit already has a deploy"))
-                    }
-                    _ => {}
+                // The newest deploy, and the newest that was built from the repository. An upload says
+                // nothing about the branch: without the second one, the next poll would take the branch
+                // for changed and deploy it over the upload.
+                let latest: Vec<(Option<String>, String)> = tx.query_all(
+                    "SELECT commit_sha, source FROM deploys WHERE project_id = ?1 AND branch = ?2 AND (source <> ?3
+                       OR id = (SELECT MAX(id) FROM deploys WHERE project_id = ?1 AND branch = ?2))
+                     ORDER BY id DESC LIMIT 2",
+                    params![project_id, branch, Deploy::UPLOAD],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if !allow_first && latest.iter().all(|(_, source)| source == Deploy::UPLOAD) {
+                    return Ok(AutoTrigger::Skipped("never deployed; deploy it once by hand first"));
+                }
+                // With an upload as the newest, both count. Otherwise only the newest: a push can go back.
+                let both = latest.first().is_some_and(|(_, source)| source == Deploy::UPLOAD);
+                if latest.iter().take(if both { 2 } else { 1 }).any(|(seen, _)| seen.as_deref() == Some(sha)) {
+                    return Ok(AutoTrigger::Skipped("this commit already has a deploy"));
                 }
                 // A queued deploy has not cloned yet, so it will pick up the branch tip anyway. An
                 // upload will not: it brings files of its own.
@@ -2178,11 +2179,29 @@ mod tests {
         let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/tmp/r", "main").unwrap();
         let upload = db.create_upload_deploy(p, "main", Some("aaaaaaaa"), None).unwrap();
-        let Ok(AutoTrigger::Created(push)) = db.create_auto_deploy(p, "main", "bbbbbbbb", "poll", false) else { panic!("no deploy for the push") };
+        let Ok(AutoTrigger::Created(push)) = db.create_auto_deploy(p, "main", "bbbbbbbb", "webhook", true) else { panic!("no deploy for the push") };
         // The next push joins the one before it, not the upload.
         assert!(matches!(db.create_auto_deploy(p, "main", "cccccccc", "webhook", true), Ok(AutoTrigger::Skipped(_))));
         let commit = |id| db.get_deploy(id).unwrap().unwrap().commit_sha.unwrap();
         assert_eq!((commit(upload), commit(push)), ("aaaaaaaa".into(), "cccccccc".into()));
+    }
+
+    #[test]
+    fn an_upload_is_not_replaced_by_a_branch_that_has_not_changed() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/tmp/r", "main").unwrap();
+        let look = |sha: &str| matches!(db.create_auto_deploy(p, "main", sha, "poll", false).unwrap(), AutoTrigger::Created(_));
+        let upload = |sha| db.promote_deploy(p, db.create_upload_deploy(p, "main", sha, None).unwrap()).unwrap();
+        upload(None);
+        assert!(!look("aaaaaaaa"), "nothing was ever built from the branch");
+        let built = db.create_deploy(p, "main", "manual").unwrap();
+        db.set_deploy_commit(built, "aaaaaaaa").unwrap();
+        db.promote_deploy(p, built).unwrap();
+        upload(None);
+        assert!(!look("aaaaaaaa"), "no push since the last build");
+        upload(Some("bbbbbbbb"));
+        assert!(!look("bbbbbbbb"), "the upload was built from this push");
+        assert!(look("cccccccc"), "a new push");
     }
 
     #[test]
