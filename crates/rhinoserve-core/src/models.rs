@@ -102,6 +102,22 @@ pub struct Project {
     pub health_path: Option<String>,
     /// A fixed port the proxy listens on for this project, whatever the host. `None`: host routing only.
     pub public_port: Option<u16>,
+    /// Why one of the secrets above could not be decrypted, if so. They are then left out, which is
+    /// not the same as being empty: see [`secrets_ok`](Self::secrets_ok).
+    #[serde(skip)]
+    pub unreadable: Option<String>,
+}
+
+impl Project {
+    /// An error if one of this project's secrets could not be decrypted. The lists of projects
+    /// include such a project, so that one damaged value does not take the others down with it:
+    /// call this before using the secrets of a project from a list. `get_project` has done so.
+    pub fn secrets_ok(&self) -> crate::sql::Result<()> {
+        match &self.unreadable {
+            Some(why) => Err(crate::sql::SqlError::Unreadable(why.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

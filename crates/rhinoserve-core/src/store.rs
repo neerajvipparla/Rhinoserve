@@ -14,13 +14,15 @@ const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_depl
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
-/// A project with its secrets opened.
+/// A project with its secrets opened, or marked `unreadable`.
 fn project_row(key: Option<&SecretKey>, r: &Row) -> crate::sql::Result<Project> {
     let id: i64 = r.get(0)?;
-    let open = |column: &'static str, i: usize| -> crate::sql::Result<Option<String>> {
-        r.get::<Option<String>>(i)?.map(|v| secrets::open(key, "projects", column, id, v)).transpose()
+    let mut unreadable = None;
+    let mut open = |column: &'static str, i: usize| -> crate::sql::Result<Option<String>> {
+        let Some(stored) = r.get::<Option<String>>(i)? else { return Ok(None) };
+        Ok(secrets::open(key, "projects", column, id, stored).map_err(|e| unreadable = Some(e.to_string())).ok())
     };
-    Ok(Project {
+    let mut project = Project {
         id,
         name: r.get(1)?,
         repo_url: r.get(2)?,
@@ -43,7 +45,18 @@ fn project_row(key: Option<&SecretKey>, r: &Row) -> crate::sql::Result<Project> 
         start_command: r.get(19)?,
         health_path: r.get(20)?,
         public_port: r.get(21)?,
-    })
+        unreadable: None,
+    };
+    project.unreadable = unreadable;
+    Ok(project)
+}
+
+/// For loading one project: unlike in a list, an unreadable secret is an error.
+fn readable(project: Option<Project>) -> Result<Option<Project>> {
+    if let Some(p) = &project {
+        p.secrets_ok()?;
+    }
+    Ok(project)
 }
 
 /// The columns of a metrics row, in the order they are bound, and the `DO UPDATE` that replaces
@@ -466,14 +479,14 @@ impl Db {
     }
 
     pub fn preview_for_branch(&self, parent_id: i64, branch: &str) -> Result<Option<Project>> {
-        self.with(|c| {
+        readable(self.with(|c| {
             Ok(c.query_row(
                 &format!("SELECT {PROJECT_COLS} FROM projects WHERE parent_id = ?1 AND branch = ?2"),
                 params![parent_id, branch],
                 |r| project_row(self.key(), r),
             )
             .optional()?)
-        })
+        })?)
     }
 
     /// Projects (and previews) that deploy themselves when their branch moves.
@@ -514,6 +527,7 @@ impl Db {
     }
 
     pub fn set_webhook_secret(&self, id: i64, secret: &str) -> Result<()> {
+        self.get_project(id)?; // never write over a secret that cannot be read
         self.with(|c| {
             let sealed = secrets::seal(self.key(), "projects", "webhook_secret", id, secret)?;
             c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, sealed])?;
@@ -570,6 +584,7 @@ impl Db {
     /// Set (or clear, with `None`) a project's Doppler service tokens. `None` leaves a token
     /// as it is; `Some("")` removes it.
     pub fn set_doppler_tokens(&self, id: i64, token: Option<&str>, preview_token: Option<&str>) -> Result<()> {
+        self.get_project(id)?; // never write over a secret that cannot be read
         let clean = |column, t: Option<&str>| t.map(|t| secrets::seal(self.key(), "projects", column, id, t.trim())).transpose();
         let (token, preview_token) = (clean("doppler_token", token)?, clean("doppler_preview_token", preview_token)?);
         self.with(|c| {
@@ -594,6 +609,7 @@ impl Db {
         preview_env: &str,
         inherit_env: bool,
     ) -> Result<()> {
+        self.get_project(id)?; // never write over a secret that cannot be read
         let preview_env = secrets::seal(self.key(), "projects", "preview_env", id, preview_env)?;
         self.with(|c| {
             c.execute(
@@ -677,18 +693,20 @@ impl Db {
         })
     }
 
+    /// An error if one of its secrets cannot be decrypted, so that nothing mistakes it for empty.
     pub fn get_project(&self, id: i64) -> Result<Option<Project>> {
-        self.with(|c| {
+        readable(self.with(|c| {
             Ok(c.query_row(
                 &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
                 [id],
                 |r| project_row(self.key(), r),
             )
             .optional()?)
-        })
+        })?)
     }
 
     pub fn update_project_settings(&self, id: i64, branch: &str, env: &str) -> Result<()> {
+        self.get_project(id)?; // never write over a secret that cannot be read
         let env = secrets::seal(self.key(), "projects", "env", id, env)?;
         self.with(|c| {
             c.execute(
@@ -1149,7 +1167,10 @@ impl Db {
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let value = match SECRET_SETTINGS.contains(&key) {
-            true => secrets::seal(self.key(), "settings", "value", key, value)?,
+            true => {
+                self.get_setting(key)?; // never write over a secret that cannot be read
+                secrets::seal(self.key(), "settings", "value", key, value)?
+            }
             false => value.to_string(),
         };
         self.with(|c| {

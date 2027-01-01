@@ -278,6 +278,13 @@ Where the code differs from, or narrows, the design above:
   store, bound to table, column and row (`rhs:v1:<nonce, data and tag as hex>`). The key file holds
   the recovery key itself: 128 bits and a checksum in base32. It is never overwritten, and a new one
   is made only for a database with nothing encrypted in it. `Db::unlock` runs before anything else.
+  A key that opens at least one value is the right one; if it opens none, the server does not start.
+  With the right key, a value that cannot be opened is reported at the start and then left alone:
+  reading it is an error, nothing is saved over it, and only `rhinoserve key clear-unreadable
+  --delete` removes it. Lists of projects still include such a project (`Project::secrets_ok`), so
+  that its running app is kept and the others start. Plain text from older versions is encrypted at
+  the first start, and the database file is then rewritten; `secrets.cleanup_pending` is set until
+  that has worked.
 - **API tokens:** `rhs_` and 64 hex digits, SHA-256 stored, for everything or one project with its
   previews. `ApiAuth` (`tokens.rs`) is the only way into `/api/`; what a project's token may reach
   is decided there from the form of the route, and anything it does not know is refused.

@@ -79,6 +79,7 @@ pub async fn cancel_deploy(state: &AppState, project_id: i64, deploy_id: i64) ->
 /// it gets only the project's *preview* variables unless the owner opted in to also passing
 /// production's (previews' own values then win).
 pub fn effective_env(state: &AppState, project: &Project) -> Result<Vec<(String, String)>> {
+    project.secrets_ok()?; // never start an app without the variables it should have
     let parse = |text: &str| config::parse_env(text).map_err(|e| anyhow!("project variables: {e}"));
     match project.parent_id {
         None => parse(&project.env),

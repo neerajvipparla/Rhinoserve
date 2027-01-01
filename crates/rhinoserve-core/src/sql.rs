@@ -30,6 +30,8 @@ pub enum SqlError {
     Postgres(postgres::Error),
     /// Anything else the backend reports (connection setup, TLS, ...).
     Other(String),
+    /// A stored secret that cannot be decrypted. Says which, and what to do about it.
+    Unreadable(String),
 }
 
 pub type Result<T> = std::result::Result<T, SqlError>;
@@ -38,7 +40,7 @@ impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SqlError::NoRows => write!(f, "query returned no rows"),
-            SqlError::Convert(m) | SqlError::Other(m) => write!(f, "{m}"),
+            SqlError::Convert(m) | SqlError::Other(m) | SqlError::Unreadable(m) => write!(f, "{m}"),
             SqlError::Sqlite(e) => write!(f, "{e}"),
             SqlError::Postgres(e) => {
                 // The driver's Display is just "db error"; the server's message is in `source`.

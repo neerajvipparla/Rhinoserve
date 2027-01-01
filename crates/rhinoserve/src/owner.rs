@@ -35,6 +35,16 @@ pub enum KeyCommand {
     Export,
     /// Put the secret key back from its recovery key, which is read from stdin.
     Import,
+    /// List the stored secrets that cannot be read, and with --delete remove them so that they can be
+    /// entered again. Without it, nothing is changed.
+    ClearUnreadable {
+        /// Remove the values listed. This cannot be undone.
+        #[arg(long)]
+        delete: bool,
+        /// Needed as well when the key file is missing or reads nothing: then every stored secret goes.
+        #[arg(long)]
+        key_is_lost: bool,
+    },
 }
 
 pub fn user(db: &Db, command: UserCommand) -> Result<()> {
@@ -112,5 +122,38 @@ pub fn import_key(db: &Db, path: &Path) -> Result<()> {
         println!("the key that was there is kept as {}", old.display());
     }
     println!("restart rhinoserve to use it");
+    Ok(())
+}
+
+pub fn clear_unreadable(db: &Db, path: &Path, delete: bool, key_is_lost: bool) -> Result<()> {
+    let found = db.clear_unreadable(path, delete, key_is_lost)?;
+    if found.values.is_empty() {
+        println!("every secret in {} can be read with {}; nothing to do", db.describe(), path.display());
+        return Ok(());
+    }
+    println!("in {}, these cannot be read with {} (a project's number is the one in its address on the dashboard):", db.describe(), path.display());
+    for value in &found.values {
+        println!("  {value}");
+    }
+    if found.removed {
+        db.audit("command line", "", "secrets.clear", "unreadable secrets", &found.values.join(", "))?;
+        println!("they are removed. Enter them again on the dashboard before the next deploy of those projects");
+        if let Some(moved) = found.moved_key {
+            println!("the damaged key file is kept as {}", moved.display());
+        }
+        return Ok(());
+    }
+    if found.key_works {
+        println!("nothing was changed. The key is right, so these values are damaged. If a backup of the database has good ones, use that.");
+        println!("to remove them for good: rhinoserve key clear-unreadable --delete");
+        println!("removing a user's two-factor key turns two-factor sign-in off for them.");
+        return Ok(());
+    }
+    println!("nothing was changed. That is every secret there, so the key file is missing, damaged or the wrong one.");
+    println!("if you have the recovery key, `rhinoserve key import` brings all of them back.");
+    println!("if the key is lost for good, make a copy of the database, then run `rhinoserve key clear-unreadable --delete --key-is-lost`. It removes all of them, and turns two-factor sign-in off.");
+    if delete {
+        bail!("nothing was removed, because --key-is-lost was not given");
+    }
     Ok(())
 }

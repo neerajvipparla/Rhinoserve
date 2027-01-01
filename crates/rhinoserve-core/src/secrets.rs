@@ -7,7 +7,8 @@
 //!
 //! Losing the key loses every secret, so the rules about the file are strict: it is written whole or
 //! not at all, it is never overwritten, and a new one is only ever made for a database that holds
-//! nothing encrypted.
+//! nothing encrypted. In the same way, a stored value that cannot be opened is an error wherever it
+//! is needed, never an empty value, and stays where it is until the owner removes it.
 
 use crate::db::Db;
 use crate::sql::{Conn, OptionalExtension, params};
@@ -26,15 +27,16 @@ use std::sync::{Arc, OnceLock};
 const PREFIX: &str = "rhs:v1:";
 const NONCE: usize = aead::NONCE_LEN;
 
-/// Columns that hold secrets. Their tables all have an `id`. Adding one here is enough to have
-/// existing rows encrypted at the next start; the store must seal and open it.
-const COLUMNS: &[(&str, &str)] = &[
-    ("projects", "env"),
-    ("projects", "preview_env"),
-    ("projects", "webhook_secret"),
-    ("projects", "doppler_token"),
-    ("projects", "doppler_preview_token"),
-    ("users", "totp_secret"),
+/// Columns that hold secrets, what to call them, and what is there when there is none. Their tables
+/// all have an `id`. Adding one here is enough to have existing rows encrypted at the next start;
+/// the store must seal and open it.
+const COLUMNS: &[(&str, &str, &str, &str)] = &[
+    ("projects", "env", "the variables of project", "''"),
+    ("projects", "preview_env", "the preview variables of project", "''"),
+    ("projects", "webhook_secret", "the webhook secret of project", "NULL"),
+    ("projects", "doppler_token", "the Doppler token of project", "NULL"),
+    ("projects", "doppler_preview_token", "the Doppler token for previews of project", "NULL"),
+    ("users", "totp_secret", "the two-factor key of user", "NULL"),
 ];
 
 /// Settings that are secrets. `get_setting` and `set_setting` open and seal exactly these.
@@ -43,6 +45,10 @@ pub const SECRET_SETTINGS: &[&str] = &["alert_webhook_url", "alert_webhook_secre
 /// Written when a database first gets a key, so that a wrong key is noticed even while there is
 /// no other secret to try it on.
 const KEY_CHECK: &str = "secrets.key_check";
+
+/// Set while traces of plain text may be left in the database file, so that a clean-up that failed
+/// or was interrupted is done at the next start.
+const CLEANUP_PENDING: &str = "secrets.cleanup_pending";
 
 pub fn is_sealed(stored: &str) -> bool {
     stored.starts_with(PREFIX)
@@ -262,7 +268,11 @@ impl Place {
 
 impl Display for Place {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{} of {}", self.table, self.column, self.row)
+        match COLUMNS.iter().find(|(table, column, ..)| *table == self.table && *column == self.column) {
+            Some((_, _, what, _)) => write!(f, "{what} {}", self.row),
+            None if self.row == KEY_CHECK => write!(f, "the mark that shows which key belongs here"),
+            None => write!(f, "the setting {}", self.row),
+        }
     }
 }
 
@@ -282,15 +292,17 @@ pub(crate) fn open(key: Option<&SecretKey>, table: &'static str, column: &'stati
         return Ok(stored);
     }
     let place = Place { table, column, row: row.to_string() };
-    let fail = |why: &str| crate::sql::SqlError::Other(format!("{place} cannot be read: {why}"));
+    let fail = |why: &str| crate::sql::SqlError::Unreadable(format!("{place} cannot be read: {why}"));
     let key = key.ok_or_else(|| fail("the secret key is not loaded"))?;
-    key.open(&place, &stored).ok_or_else(|| fail("it was not encrypted here with this server's key"))
+    key.open(&place, &stored).ok_or_else(|| {
+        fail("what is stored is damaged, or was encrypted with another key. Nothing was changed. To see all such values, and to remove them so that they can be entered again, run `rhinoserve key clear-unreadable` on the server as root")
+    })
 }
 
 /// Every secret the database holds that is not empty, sealed or not.
 fn stored_secrets(c: &Conn) -> Result<Vec<(Place, String)>> {
     let mut out = Vec::new();
-    for (table, column) in COLUMNS {
+    for (table, column, ..) in COLUMNS {
         let sql = format!("SELECT id, {column} FROM {table} WHERE {column} IS NOT NULL AND {column} <> ''");
         out.extend(c.query_all(&sql, (), |r| Ok((Place { table, column, row: r.get::<i64>(0)?.to_string() }, r.get(1)?)))?);
     }
@@ -299,6 +311,41 @@ fn stored_secrets(c: &Conn) -> Result<Vec<(Place, String)>> {
         out.extend(value.map(|v| (Place { table: "settings", column: "value", row: key.to_string() }, v)));
     }
     Ok(out)
+}
+
+/// The sealed values that `key` cannot open. An error if it opens none at all, which is what a wrong
+/// key looks like. Opening a single one proves that it is the right key, because values are
+/// authenticated: then the others are damaged, or were moved.
+fn unreadable<'a>(key: &SecretKey, sealed: &'a [(Place, String)]) -> std::result::Result<Vec<&'a (Place, String)>, WrongKey> {
+    let bad: Vec<_> = sealed.iter().filter(|(p, v)| key.open(p, v).is_none()).collect();
+    if !bad.is_empty() && bad.len() == sealed.len() { Err(WrongKey) } else { Ok(bad) }
+}
+
+struct WrongKey;
+
+fn names(places: &[&(Place, String)]) -> String {
+    places.iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// Move a key file out of the way without losing it. Returns where it is now.
+fn move_aside(path: &Path) -> Result<PathBuf> {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".replaced-{}-{:04x}", crate::util::now(), OsRng.next_u32() as u16));
+    let aside = PathBuf::from(aside);
+    std::fs::rename(path, &aside).with_context(|| format!("moving {} out of the way", path.display()))?;
+    Ok(aside)
+}
+
+/// What [`Db::clear_unreadable`] found.
+pub struct Cleared {
+    /// The values that cannot be read, by name.
+    pub values: Vec<String>,
+    /// Whether the key file is there and can read at least one value (or there are none).
+    pub key_works: bool,
+    /// Whether the values were removed.
+    pub removed: bool,
+    /// Where a key file that could not be used at all was moved.
+    pub moved_key: Option<PathBuf>,
 }
 
 /// Replace a plain value with its sealed form, unless it changed in the meantime.
@@ -324,12 +371,15 @@ impl Db {
     /// missing key file is created. In every other case of a missing, damaged or wrong key this is
     /// an error and neither the database nor the file has been changed.
     ///
+    /// With the right key, single values that cannot be read do not stop the server and every site
+    /// on it: they are left alone, and using them is an error.
+    ///
     /// The strings returned are for the log: what was done that the owner should know.
     pub fn unlock(self, path: &Path) -> Result<(Db, Vec<String>)> {
         let mut notes = Vec::new();
         let secrets = self.with(stored_secrets)?;
         let (sealed, plain): (Vec<_>, Vec<_>) = secrets.into_iter().partition(|(_, v)| is_sealed(v));
-        let advice = format!("Nothing was changed. Put the right key file at {}, or restore it from your recovery key with `rhinoserve key import`, then start again", path.display());
+        let advice = format!("Nothing was changed. Put the right key file at {}, or restore it from your recovery key with `rhinoserve key import`, then start again. If both are lost for good, `rhinoserve key clear-unreadable` says what can be done", path.display());
 
         let key = match SecretKey::load(path)? {
             Some(key) => key,
@@ -345,12 +395,14 @@ impl Db {
                 key
             }
         };
-        let unreadable: Vec<String> = sealed.iter().filter(|(p, v)| key.open(p, v).is_none()).map(|(p, _)| p.to_string()).collect();
-        if !unreadable.is_empty() && unreadable.len() == sealed.len() {
-            bail!("{} is not the key that {} was encrypted with. {advice}", path.display(), self.describe());
-        }
-        if !unreadable.is_empty() {
-            bail!("some stored secrets cannot be read with {}, though others can, so they were damaged or moved: {}. {advice}", path.display(), unreadable.join(", "));
+        match unreadable(&key, &sealed) {
+            Err(WrongKey) => bail!("{} is not the key that {} was encrypted with. {advice}", path.display(), self.describe()),
+            Ok(bad) if !bad.is_empty() => notes.push(format!(
+                "{} stored secret(s) cannot be read, though the key is right: {}. They were left as they are, and what needs them fails until this is solved. `rhinoserve key clear-unreadable` says how",
+                bad.len(),
+                names(&bad)
+            )),
+            Ok(_) => {}
         }
 
         let mode = std::fs::metadata(path)?.permissions().mode();
@@ -368,6 +420,10 @@ impl Db {
                     for (place, value) in &plain {
                         store_sealed(tx, &key, place, value)?;
                     }
+                    // In the same transaction, so that being killed right after it is noticed.
+                    if !plain.is_empty() {
+                        tx.execute("INSERT INTO settings (key, value) VALUES (?1, '1') ON CONFLICT DO NOTHING", [CLEANUP_PENDING])?;
+                    }
                     if !marked {
                         let place = Place { table: "settings", column: "value", row: KEY_CHECK.into() };
                         tx.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT DO NOTHING", params![KEY_CHECK, key.seal(&place, "ok")])?;
@@ -378,8 +434,12 @@ impl Db {
         }
         if !plain.is_empty() {
             notes.push(format!("encrypted {} secret(s) that were stored in plain text. Older copies of the database still hold them unencrypted", plain.len()));
-            if let Err(e) = self.scrub() {
-                notes.push(format!("traces of the plain text may remain in unused parts of the database file: {e:#}"));
+        }
+        if self.get_setting(CLEANUP_PENDING)?.is_some() {
+            match self.scrub().and_then(|()| self.delete_setting(CLEANUP_PENDING)) {
+                Ok(()) if plain.is_empty() => notes.push("removed the traces of plain text secrets that an interrupted start had left in the database file".into()),
+                Ok(()) => {}
+                Err(e) => notes.push(format!("traces of plain text secrets may remain in unused parts of the database file, and the next start tries again to remove them: {e:#}")),
             }
         }
         Ok((self.with_key(Arc::new(key)), notes))
@@ -390,16 +450,73 @@ impl Db {
         if self.is_postgres() {
             return Ok(());
         }
-        self.with(|c| Ok(c.batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?))
+        self.with(|c| {
+            // VACUUM builds a second copy of the whole database in temporary storage, which for this
+            // connection is memory. On disk it needs no more memory than any other query.
+            c.batch("PRAGMA temp_store = FILE")?;
+            let vacuumed = c.batch("VACUUM");
+            c.batch("PRAGMA temp_store = MEMORY")?;
+            vacuumed?;
+            // This reports another process reading the old contents as a result, not as an error.
+            let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |r| r.get(0))?;
+            if busy != 0 {
+                bail!("another process is using the database");
+            }
+            Ok(())
+        })
+    }
+
+    /// The stored secrets that cannot be read with the key at `path`: damaged ones, or all of them if
+    /// the key is lost. With `delete` they are removed, which cannot be undone. Nothing else ever
+    /// removes them.
+    ///
+    /// If the key file is missing or reads nothing, the likely reason is that it is not the right one,
+    /// and deleting would destroy secrets that the right one can still read. Then `delete` does nothing
+    /// unless `key_is_lost` is given as well.
+    pub fn clear_unreadable(&self, path: &Path, delete: bool, key_is_lost: bool) -> Result<Cleared> {
+        let sealed: Vec<_> = self.with(stored_secrets)?.into_iter().filter(|(_, v)| is_sealed(v)).collect();
+        let key = SecretKey::load(path);
+        let (bad, key_works) = match &key {
+            Ok(Some(key)) => match unreadable(key, &sealed) {
+                Ok(bad) => (bad, true),
+                Err(WrongKey) => (sealed.iter().collect(), false),
+            },
+            _ => (sealed.iter().collect(), sealed.is_empty()),
+        };
+        let mut result = Cleared { values: bad.iter().map(|(p, _)| p.to_string()).collect(), key_works, removed: false, moved_key: None };
+        if !delete || bad.is_empty() || !(key_works || key_is_lost) {
+            return Ok(result);
+        }
+        self.with(|c| {
+            c.transaction(|tx| {
+                for (place, value) in &bad {
+                    // Only what was looked at above, not something saved since.
+                    match COLUMNS.iter().find(|(table, column, ..)| *table == place.table && *column == place.column) {
+                        Some((table, column, _, nothing)) => {
+                            let id: i64 = place.row.parse()?;
+                            tx.execute(&format!("UPDATE {table} SET {column} = {nothing} WHERE id = ?1 AND {column} = ?2"), params![id, value])?
+                        }
+                        None => tx.execute("DELETE FROM settings WHERE key = ?1 AND value = ?2", params![place.row, value])?,
+                    };
+                }
+                Ok(())
+            })
+        })?;
+        result.removed = true;
+        // A damaged key file would stop the next start from making a new one.
+        if key.is_err() && std::fs::symlink_metadata(path).is_ok() {
+            result.moved_key = Some(move_aside(path)?);
+        }
+        Ok(result)
     }
 
     /// Put the key written down as `recovery_key` at `path`, for a restored database or a lost key
-    /// file. It must be able to read whatever this database holds encrypted. A different key file
+    /// file. It must be the key of whatever this database holds encrypted. A different key file
     /// already there is kept next to it under another name, whose path is returned.
     pub fn import_key(&self, path: &Path, recovery_key: &str) -> Result<Option<PathBuf>> {
         let key = SecretKey::from_recovery_key(recovery_key)?;
-        let secrets = self.with(stored_secrets)?;
-        if secrets.iter().any(|(p, v)| is_sealed(v) && key.open(p, v).is_none()) {
+        let sealed: Vec<_> = self.with(stored_secrets)?.into_iter().filter(|(_, v)| is_sealed(v)).collect();
+        if unreadable(&key, &sealed).is_err() {
             bail!("that recovery key does not belong to {}: it cannot read the secrets there. Nothing was changed. When restoring a backup, put the database back first", self.describe());
         }
         if matches!(SecretKey::load(path), Ok(Some(current)) if current.seed == key.seed) {
@@ -409,10 +526,7 @@ impl Db {
             key.write_new(path)?;
             return Ok(None);
         }
-        let mut aside = path.as_os_str().to_owned();
-        aside.push(format!(".replaced-{}-{:04x}", crate::util::now(), OsRng.next_u32() as u16));
-        let aside = PathBuf::from(aside);
-        std::fs::rename(path, &aside).with_context(|| format!("moving {} out of the way", path.display()))?;
+        let aside = move_aside(path)?;
         if let Err(e) = key.write_new(path) {
             std::fs::rename(&aside, path).with_context(|| format!("putting {} back after: {e:#}", path.display()))?;
             return Err(e);
@@ -601,7 +715,7 @@ mod tests {
         db.update_project_settings(a, "main", "SECRET=of-a").unwrap();
         db.with(|c| Ok(c.execute("UPDATE projects SET env = (SELECT env FROM projects WHERE id = ?1) WHERE id = ?2", [a, b])?)).unwrap();
         let err = format!("{:#}", db.get_project(b).unwrap_err());
-        assert!(err.contains("projects.env of") && !err.contains("of-a"), "{err}");
+        assert!(err.contains(&format!("the variables of project {b} cannot be read")) && !err.contains("of-a"), "{err}");
         assert_eq!(db.get_project(a).unwrap().unwrap().env, "SECRET=of-a");
     }
 
@@ -666,16 +780,202 @@ mod tests {
         assert!(all_raw(&db).iter().all(|(_, v)| is_sealed(v)));
     }
 
+    /// A database with secrets in two projects, a user and the settings, and the key file that is its.
+    /// Runs on PostgreSQL too.
+    fn with_secrets(key: &Path) -> (Db, i64, i64, i64) {
+        let (db, _) = Db::open_test().unwrap().unlock(key).unwrap();
+        let (a, b) = (db.create_project("a", "/r", "main").unwrap(), db.create_project("b", "/r", "main").unwrap());
+        for p in [a, b] {
+            db.update_project_settings(p, "main", "A=1").unwrap();
+            db.set_preview_settings(p, true, None, 3, "B=2", false).unwrap();
+            db.set_webhook_secret(p, "hook").unwrap();
+            db.set_doppler_tokens(p, Some("prod"), Some("preview")).unwrap();
+        }
+        let u = db.create_user("admin", "h").unwrap();
+        db.enable_two_factor(u, "h", "5ec2e7", 1, &["a".into()], "none").unwrap();
+        db.set_setting("alert_webhook_url", "https://hooks.example").unwrap();
+        db.set_setting("alert_webhook_secret", "s").unwrap();
+        (db, a, b, u)
+    }
+
+    /// Put a value there that no key opens.
+    fn damage(db: &Db, table: &str, column: &str, filter: &str) {
+        let changed = db.with(|c| Ok(c.execute(&format!("UPDATE {table} SET {column} = 'rhs:v1:00' WHERE {filter}"), ())?)).unwrap();
+        assert_eq!(changed, 1, "{table}.{column}");
+    }
+
+    fn is_unreadable<T: std::fmt::Debug>(result: Result<T>) -> bool {
+        matches!(result.unwrap_err().downcast_ref(), Some(crate::sql::SqlError::Unreadable(_)))
+    }
+
     #[test]
-    fn one_damaged_secret_is_named_instead_of_being_lost() {
+    fn one_damaged_secret_stops_only_what_needs_it_and_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("secret.key");
+        let (db, a, b, _) = with_secrets(&key);
+        damage(&db, "projects", "env", &format!("id = {a}"));
+        damage(&db, "settings", "value", "key = 'alert_webhook_url'");
+        db.with(|c| Ok(c.execute("UPDATE projects SET env = 'LATE=plain' WHERE id = ?1", [b])?)).unwrap();
+
+        let (db, notes) = db.unlock(&key).unwrap();
+        let note = notes.iter().find(|n| n.contains("cannot be read")).unwrap();
+        assert!(note.starts_with("2 stored") && note.contains(&format!("the variables of project {a}")) && note.contains("the setting alert_webhook_url") && note.contains("key clear-unreadable"), "{note}");
+
+        // The other project works, and plain text was still encrypted.
+        assert_eq!(db.get_project(b).unwrap().unwrap().env, "LATE=plain");
+        assert!(all_raw(&db).iter().all(|(_, v)| is_sealed(v)));
+        // The broken one is in every list, so that it keeps running, but cannot pass for one without variables.
+        for list in [db.list_projects().unwrap(), db.list_top_level_projects().unwrap()] {
+            assert_eq!(list.len(), 2);
+            let broken = list.iter().find(|p| p.id == a).unwrap();
+            assert!(broken.secrets_ok().unwrap_err().to_string().contains("the variables of project"));
+            assert!(list.iter().find(|p| p.id == b).unwrap().secrets_ok().is_ok());
+        }
+        assert!(is_unreadable(db.get_project(a)));
+        assert!(is_unreadable(db.get_setting("alert_webhook_url")));
+
+        // Saving anything next to it, or over it, is refused.
+        let before = all_raw(&db);
+        assert!(is_unreadable(db.update_project_settings(a, "main", "")));
+        assert!(is_unreadable(db.set_preview_settings(a, true, None, 3, "", false)));
+        assert!(is_unreadable(db.set_webhook_secret(a, "new")));
+        assert!(is_unreadable(db.set_doppler_tokens(a, None, None)));
+        assert!(is_unreadable(db.set_setting("alert_webhook_url", "https://new")));
+        assert_eq!(all_raw(&db), before);
+
+        // The recovery key still fits, whatever the state of single values.
+        let recovery = std::fs::read_to_string(&key).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        db.import_key(&key, &recovery).unwrap();
+        assert!(db.unlock(&key).is_ok());
+    }
+
+    #[test]
+    fn unreadable_secrets_are_removed_only_when_asked_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("secret.key");
+        let (db, a, b, u) = with_secrets(&key);
+        assert!(db.clear_unreadable(&key, true, true).unwrap().values.is_empty(), "nothing is wrong");
+        let good = all_raw(&db);
+        assert_eq!(good.len(), 14);
+
+        for (_, column) in COLUMNS.iter().filter(|(t, ..)| *t == "projects").map(|(t, c, ..)| (t, c)) {
+            damage(&db, "projects", column, &format!("id = {a}"));
+        }
+        damage(&db, "users", "totp_secret", &format!("id = {u}"));
+        damage(&db, "settings", "value", "key = 'alert_webhook_secret'");
+        let damaged = all_raw(&db);
+        let listed = db.clear_unreadable(&key, false, true).unwrap();
+        assert_eq!((listed.values.len(), listed.key_works, listed.removed), (7, true, false), "{:?}", listed.values);
+        assert!(listed.values.contains(&format!("the two-factor key of user {u}")), "{:?}", listed.values);
+        assert_eq!(all_raw(&db), damaged);
+
+        let done = db.clear_unreadable(&key, true, false).unwrap();
+        assert!(done.removed && done.moved_key.is_none() && done.values == listed.values);
+        let (db, notes) = db.unlock(&key).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let left = all_raw(&db);
+        assert!(left.len() == 7 && left.iter().all(|v| good.contains(v)), "{left:?}");
+        let p = db.get_project(a).unwrap().unwrap();
+        assert_eq!((p.env.as_str(), p.preview_env.as_str()), ("", ""));
+        assert_eq!((p.webhook_secret, p.doppler_token, p.doppler_preview_token), (None, None, None), "an empty webhook secret would let anyone sign");
+        assert_eq!(db.get_project(b).unwrap().unwrap().env, "A=1");
+        assert!(!db.two_factor_on(u).unwrap());
+        assert_eq!(db.get_setting("alert_webhook_secret").unwrap(), None);
+        db.update_project_settings(a, "main", "A=again").unwrap();
+    }
+
+    #[test]
+    fn with_a_missing_or_wrong_key_secrets_are_removed_only_if_it_is_said_to_be_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("secret.key");
+        let (db, a, ..) = with_secrets(&key);
+        let good = std::fs::read_to_string(&key).unwrap();
+        let before = all_raw(&db);
+        let other = SecretKey::generate().to_recovery_key();
+        for content in [None, Some(other.as_str()), Some("damaged")] {
+            let _ = std::fs::remove_file(&key);
+            if let Some(text) = content {
+                std::fs::write(&key, text).unwrap();
+            }
+            let found = db.clear_unreadable(&key, true, false).unwrap();
+            assert_eq!((found.values.len(), found.key_works, found.removed), (before.len(), false, false), "{content:?}");
+            assert_eq!(all_raw(&db), before, "{content:?}");
+            assert_eq!(std::fs::read_to_string(&key).ok().as_deref(), content);
+        }
+        // The right key makes it all good again.
+        std::fs::write(&key, &good).unwrap();
+        assert_eq!(db.clone().unlock(&key).unwrap().0.get_project(a).unwrap().unwrap().env, "A=1");
+
+        // Lost for good: start over, with a new key, and the damaged file is kept.
+        std::fs::write(&key, "damaged").unwrap();
+        let gone = db.clear_unreadable(&key, true, true).unwrap();
+        assert_eq!(gone.values.len(), before.len());
+        assert_eq!(std::fs::read_to_string(gone.moved_key.unwrap()).unwrap(), "damaged");
+        let (db, notes) = db.unlock(&key).unwrap();
+        assert!(notes.iter().any(|n| n.contains("created the secret key")), "{notes:?}");
+        assert_eq!(db.get_project(a).unwrap().unwrap().env, "");
+        db.update_project_settings(a, "main", "A=again").unwrap();
+    }
+
+    #[test]
+    fn a_clean_up_that_failed_or_was_interrupted_is_done_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let (file, key) = (data.join("t.db"), dir.path().join("secret.key"));
+        old_database(&file);
+        let pending = |db: &Db| db.get_setting(CLEANUP_PENDING).unwrap().is_some();
+
+        // Another process is reading the old contents, so they cannot be overwritten yet.
+        let reader = rusqlite::Connection::open(&file).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM projects;").unwrap();
+        let db = Db::open(&file).unwrap();
+        db.with(|c| Ok(c.batch("PRAGMA busy_timeout = 50")?)).unwrap();
+        let (db, notes) = db.unlock(&key).unwrap();
+        assert!(notes.iter().any(|n| n.contains("next start tries again")), "{notes:?}");
+        assert!(pending(&db) && file_contains(&data, "plain-env-value"));
+        assert_eq!(db.get_project(1).unwrap().unwrap().env, "DB=plain-env-value", "the server works meanwhile");
+        drop((db, reader));
+
+        let (db, notes) = Db::open(&file).unwrap().unlock(&key).unwrap();
+        assert!(notes.iter().any(|n| n.contains("removed the traces")), "{notes:?}");
+        assert!(!pending(&db) && !file_contains(&data, "plain-env-value"));
+
+        // As if the process was killed right after the values were encrypted.
+        db.with(|c| {
+            c.execute("INSERT INTO settings (key, value) VALUES (?1, '1')", [CLEANUP_PENDING])?;
+            c.execute("INSERT INTO settings (key, value) VALUES ('x', 'left-in-a-free-page')", ())?;
+            Ok(c.execute("DELETE FROM settings WHERE key = 'x'", ())?)
+        })
+        .unwrap();
+        drop(db);
+        assert!(file_contains(&data, "left-in-a-free-page"), "the test looks in the right place");
+        let (db, _) = Db::open(&file).unwrap().unlock(&key).unwrap();
+        assert!(!pending(&db) && !file_contains(&data, "left-in-a-free-page"));
+        drop(db);
+        assert!(Db::open(&file).unwrap().unlock(&key).unwrap().1.is_empty(), "once is enough");
+    }
+
+    #[test]
+    fn the_clean_up_does_not_hold_the_database_in_memory() {
         let dir = tempfile::tempdir().unwrap();
         let (file, key) = (dir.path().join("t.db"), dir.path().join("secret.key"));
         old_database(&file);
-        let (db, _) = Db::open(&file).unwrap().unlock(&key).unwrap();
-        db.with(|c| Ok(c.execute("UPDATE projects SET env = (SELECT preview_env FROM projects WHERE id = 1) WHERE id = 1", ())?)).unwrap();
+        let db = Db::open(&file).unwrap();
+        db.with(|c| {
+            c.batch("CREATE TABLE filler (b BLOB)")?;
+            c.transaction(|tx| (0..1000).try_for_each(|_| Ok(tx.batch("INSERT INTO filler VALUES (zeroblob(65536))")?)))
+        })
+        .unwrap();
         drop(db);
-        let err = Db::open(&file).unwrap().unlock(&key).err().unwrap().to_string();
-        assert!(err.contains("projects.env of 1") && !err.contains("is not the key"), "{err}");
+        // SQLite counts for the whole process, so the other tests are in there too, but they are small.
+        // SAFETY: reads and resets a counter, under SQLite's own lock.
+        unsafe { rusqlite::ffi::sqlite3_memory_highwater(1) };
+        let (_, notes) = Db::open(&file).unwrap().unlock(&key).unwrap();
+        let peak = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) };
+        assert!(!notes.iter().any(|n| n.contains("may remain")), "{notes:?}");
+        assert!(std::fs::metadata(&file).unwrap().len() > 60_000_000);
+        assert!((1..30_000_000).contains(&peak), "{peak} bytes");
     }
 
     #[test]

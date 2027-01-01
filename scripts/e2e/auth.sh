@@ -215,6 +215,21 @@ curl -s -H "Authorization: Bearer $ALL" "$BASE/api/v1/audit" | has 'token one #2
 if grep -q "$ALL" "$DATA"/rhinoserve.db*; then fail "a token is stored in plain text"; fi
 [ "$(post /account/tokens/1/revoke)" = 200 ] && [ "$(with "$ALL" /api/v1/projects)" = 401 ] && pass "a revoked token stops working" || fail "revoke"
 [ "$(with rhs_nonsense /api/v1/projects -b "$JAR")" = 401 ] && pass "a bad token is refused even along with a session" || fail "a bad token fell back to the session"
+# ---- damaged secrets ----
+echo "damaged secrets"
+stop_server
+sql "UPDATE projects SET env = 'rhs:v1:00' WHERE id = 2" >/dev/null
+start_server
+has "the variables of project 2" <"$LOG" && settings_page | has from-before-encryption && pass "one damaged value is named at the start, and the other projects work" || fail "start with a damaged value"
+says_damaged() { curl -s -b "$JAR" "$BASE/projects/2" | has "the variables of project 2 cannot be read"; }
+says_damaged && [ "$(post /projects/2/deploy)" = 500 ] && pass "its own project says what is wrong and does not deploy" || fail "the damaged project did not say so"
+rhinoserve key clear-unreadable >"$WORK/out" && has "nothing was changed" <"$WORK/out" && has "the variables of project 2" <"$WORK/out" && says_damaged && pass "clear-unreadable lists it, and changes nothing" || fail "clear-unreadable: $(cat "$WORK/out")"
+mv "$KEY" "$WORK/key.kept"; BEFORE="$(stored)"
+rhinoserve key clear-unreadable --delete >"$WORK/out" 2>&1 && fail "secrets were removed for a missing key file"
+has "key import" <"$WORK/out" && [ "$(stored)" = "$BEFORE" ] && pass "with the key file missing it removes nothing and points to the recovery key" || fail "clear-unreadable without a key: $(cat "$WORK/out")"
+mv "$WORK/key.kept" "$KEY"
+rhinoserve key clear-unreadable --delete >/dev/null && ! says_damaged && settings_page | has from-before-encryption && pass "with --delete it removes that value and no other" || fail "clear-unreadable --delete"
+
 if grep -q -e "$RECOVERY" -e "$ALL" -e "$SECRET" -e "$PASSWORD" "$LOG"; then fail "a secret is in the server log"; else pass "no secret is in the server log"; fi
 
 echo; echo "all sign-in checks passed"

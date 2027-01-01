@@ -779,6 +779,64 @@ async fn what_git_says_about_an_old_address_does_not_show_its_token() {
     assert!(error.contains("could not read Password for") && !error.contains("ghp_canary"), "{error}");
 }
 
+// ---------- damaged secrets ----------
+
+#[tokio::test]
+async fn a_project_with_a_damaged_secret_fails_clearly_and_the_others_work() {
+    let state = with_admin();
+    let (broken, good) = (state.db.create_project("broken", "/r", "main").unwrap(), state.db.create_project("good", "/r", "main").unwrap());
+    state.db.set_webhook_secret(broken, "hook").unwrap();
+    state.db.with(|c| Ok(c.execute("UPDATE projects SET env = 'rhs:v1:00' WHERE id = ?1", [broken])?)).unwrap();
+    let owner = Client::new(&state, "203.0.113.5").signed_in().await;
+
+    let dashboard = text(owner.get("/").await).await;
+    assert!(dashboard.contains("broken") && dashboard.contains("good"));
+    assert_eq!(owner.get(&format!("/projects/{good}")).await.status(), StatusCode::OK);
+    for (method, path) in [("GET", ""), ("POST", "/deploy"), ("POST", "/rollback/1")] {
+        let res = owner.send(method, &format!("/projects/{broken}{path}"), "").await;
+        assert!(res.status().is_server_error() || path.starts_with("/rollback"), "{path}: {}", res.status());
+        let page = text(res).await;
+        assert!(page.contains(&format!("the variables of project {broken} cannot be read")) && page.contains("rhinoserve key clear-unreadable"), "{path}: {page}");
+    }
+    assert!(text(owner.post(&format!("/api/v1/projects/{broken}/deploy"), "").await).await.contains("cannot be read"));
+    assert!(state.db.list_deploys(broken, 10).unwrap().is_empty());
+    assert_eq!(owner.post("/projects/999/deploy", "").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(owner.post("/api/v1/projects/999/deploy", "").await.status(), StatusCode::NOT_FOUND);
+
+    // Nothing is saved over it, and no app starts without its variables.
+    let stored = || state.db.with(|c| Ok(c.query_row("SELECT env FROM projects WHERE id = ?1", [broken], |r| r.get::<String>(0))?)).unwrap();
+    assert!(owner.post(&format!("/projects/{broken}/settings"), "branch=main&env=A%3D1").await.status().is_server_error());
+    assert_eq!(stored(), "rhs:v1:00");
+    let listed = state.db.list_projects().unwrap().into_iter().find(|p| p.id == broken).unwrap();
+    assert!(crate::deploy::effective_env(&state, &listed).unwrap_err().to_string().contains("cannot be read"));
+
+    // At a start the others come up, and this one says why it did not.
+    let plan = r#"{"stack":"static","install":null,"build":[],"run":{"kind":"static","dir":".","spa":false},"health":null}"#;
+    let live = [broken, good].map(|p| {
+        let d = state.db.create_deploy(p, "main", "manual").unwrap();
+        state.db.set_deploy_plan(d, plan).unwrap();
+        state.db.promote_deploy(p, d).unwrap();
+        std::fs::create_dir_all(state.paths.release_dir(p, d)).unwrap();
+        std::fs::write(state.paths.release_dir(p, d).join("index.html"), "hi").unwrap();
+        d
+    });
+    crate::deploy::reconcile(&state).await;
+    let error = || state.db.get_deploy(live[0]).unwrap().unwrap().error;
+    for _ in 0..500 {
+        if state.proxy.upstream_of(good).is_some() && error().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(state.proxy.upstream_of(good).is_some() && state.proxy.upstream_of(broken).is_none());
+    assert!(error().unwrap().contains("the variables of project"), "{:?}", error());
+
+    // Strangers learn nothing about it.
+    let res = Client::new(&state, "198.51.100.9").post(&format!("/hooks/github/{broken}"), "{}").await;
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(text(res).await, r#"{"error":"internal error"}"#);
+}
+
 /// The core encrypts settings by name, and the names are chosen here: renaming one on this side
 /// alone would quietly store it in plain text.
 #[test]

@@ -227,6 +227,9 @@ async fn main() -> Result<()> {
         Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::User { command } => owner::user(&db, command),
+        Command::Key { command: owner::KeyCommand::ClearUnreadable { delete, key_is_lost } } => {
+            owner::clear_unreadable(&db, &secret_key_file, delete, key_is_lost)
+        }
         Command::Key { .. } => owner::import_key(&db, &secret_key_file),
         Command::StaticServer { .. } | Command::CaddyConfig { .. } => unreachable!("handled above"),
         Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval, repos_dir, trust_local_proxy, no_repos_dir } => {

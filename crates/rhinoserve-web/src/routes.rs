@@ -158,6 +158,11 @@ impl IntoResponse for AppError {
             ),
             Self::Internal(e) => {
                 tracing::error!("request failed: {e:#}");
+                // Names the secret and says what to do. Only people who are signed in, or have just
+                // given the right password, get to load one.
+                if let Some(SqlError::Unreadable(why)) = e.downcast_ref() {
+                    return html_status(StatusCode::INTERNAL_SERVER_ERROR, views::error_page(None, 500, &format!("Something stored here is damaged: {why}.")));
+                }
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Html(views::error_page(None, 500, "Something went wrong. Check the server log.").into_string()),
@@ -990,7 +995,8 @@ async fn save_doppler(
 }
 
 async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
-    let did = deploy::trigger(&state, id, "manual").await.map_err(|_| AppError::NotFound)?;
+    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let did = deploy::trigger(&state, id, "manual").await?;
     state.audit(&user.username, &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, manual"));
     Ok(Redirect::to(&format!("/projects/{id}/deploys/{did}")).into_response())
 }
@@ -1681,7 +1687,8 @@ async fn api_project(State(state): State<AppState>, _auth: ApiAuth, Path(id): Pa
 }
 
 async fn api_trigger(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
-    let did = deploy::trigger(&state, id, "api").await.map_err(|_| AppError::NotFound)?;
+    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let did = deploy::trigger(&state, id, "api").await?;
     state.audit(&auth.actor(), &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, api"));
     Ok(Json(serde_json::json!({ "deploy_id": did })))
 }
