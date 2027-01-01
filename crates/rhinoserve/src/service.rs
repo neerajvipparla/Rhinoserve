@@ -1,7 +1,7 @@
 //! The systemd service: its unit, whether it is healthy, and replacing the program it runs with a
 //! way back. `install`, `update` and `update --rollback` all go through [`put_in_place`].
 
-use crate::sys::{ask, BIN, SERVICE, Settings, Sys, UNIT, Undo, copy_file, db_files, free_bytes, human, make_dir, remove_if_there, rename, same_contents, say, write_file};
+use crate::sys::{ask, BIN, SERVICE, Settings, Sys, UNIT, copy_file, db_files, free_bytes, human, make_dir, remove_if_there, rename, same_contents, say, write_file};
 use anyhow::{Context, Result, bail};
 use rhinoserve_core::db;
 use std::path::{Path, PathBuf};
@@ -134,30 +134,206 @@ pub fn recent_log(sys: &Sys) -> String {
     log.trim().lines().map(|l| format!("\n    {l}")).collect()
 }
 
-/// Where the previous version is kept, with the database as it was when that version last ran.
-pub fn previous_dir(data: &Path) -> PathBuf {
-    data.join("previous")
+// ---- the version before, and its database ----
+//
+// A version and the database it last used are kept together in one folder in the data directory. The
+// folder's NAME says what state things are in. Changing it is a single rename, so a power cut leaves
+// one state or the other, never something in between that the next command could misread.
+
+/// Being put together, or no longer needed. Always safe to delete.
+const PREPARING: &str = "preparing";
+/// What was there before a change that has begun to replace things and has not finished.
+pub const UPDATING: &str = "updating";
+/// The same, once it is being put back. That has to be finished before anything else.
+pub const RESTORING: &str = "restoring";
+/// The same, after a change that worked: what `--rollback` goes back to.
+pub const PREVIOUS: &str = "previous";
+/// Databases that were moved out of the way and exist nowhere else. Only the owner deletes these.
+pub const SET_ASIDE: &str = "set-aside";
+/// In a kept folder: its database was replaced by another one, so nothing else has what is in it.
+/// Without this mark it is a copy from just before an update, and the one in use grew out of it.
+const ONLY_COPY: &str = "only-copy";
+
+/// Is the database in `previous` one that exists nowhere else?
+pub fn previous_is_only_copy(data: &Path) -> bool {
+    data.join(PREVIOUS).join(ONLY_COPY).exists()
 }
 
-/// An update that was cut short (a power cut, `kill -9`) leaves `updating` behind. If the program
-/// had already been replaced, that is now the previous version; otherwise nothing had happened.
-pub fn settle(data: &Path, bin: &Path) -> Result<()> {
-    let (saved, previous) = (data.join("updating"), previous_dir(data));
-    if saved.join("rhinoserve").is_file() && !same_contents(&saved.join("rhinoserve"), bin) {
-        say("An earlier update was interrupted; the version from before it is kept as the previous one.");
-        remove_if_there(&previous)?;
-        rename(&saved, &previous)?;
+/// What a program calls itself, for a sentence.
+fn version_of(sys: &Sys, program: &Path, otherwise: &str) -> String {
+    Release::of(sys, program).map_or_else(|_| otherwise.to_string(), |r| format!("version {}", r.version))
+}
+
+fn version_in(sys: &Sys, dir: &Path) -> String {
+    version_of(sys, &dir.join("rhinoserve"), "the version before")
+}
+
+/// Move a database out of the way for good. Returns where it is now.
+pub fn set_aside(data: &Path, db: &Path) -> Result<PathBuf> {
+    let dir = data.join(SET_ASIDE);
+    make_dir(&dir, 0o700)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let to = (now..).map(|n| dir.join(format!("rhinoserve-{n}.db"))).find(|p| !db_files(p).iter().any(|f| f.exists())).expect("some number is free");
+    for (from, to) in db_files(db).iter().zip(db_files(&to)) {
+        if from.exists() {
+            rename(from, &to)?;
+        }
     }
-    remove_if_there(&saved)
+    Ok(to)
 }
 
-/// Put back a database copy. The service must be stopped. The old write-ahead log goes first: left
-/// next to another database file, SQLite could replay it into that one.
+/// Delete one of the kept folders. A database in it that is still needed is set aside first.
+pub fn retire(sys: &Sys, data: &Path, name: &str) -> Result<()> {
+    let dir = data.join(name);
+    let db = dir.join("rhinoserve.db");
+    // A copy from before an update is not needed once the database that grew out of it works.
+    let spare = name == PREVIOUS && !previous_is_only_copy(data) && db::sqlite_schema_version(&data.join("rhinoserve.db")).is_ok();
+    if db.exists() && !spare {
+        let version = version_in(sys, &dir);
+        let to = set_aside(data, &db)?;
+        say(format!("Kept the database of {version} in {}. Delete it when you are sure you do not need it.", to.display()));
+    }
+    discard(data, &dir)
+}
+
+/// Delete a folder that is not needed any more. It gets another name first, so that half of it is
+/// never taken for the whole.
+fn discard(data: &Path, dir: &Path) -> Result<()> {
+    let scrap = data.join(PREPARING);
+    remove_if_there(&scrap)?;
+    if dir.exists() {
+        rename(dir, &scrap)?;
+    }
+    remove_if_there(&scrap)
+}
+
+/// Save the database for a way back. One that is damaged can only be copied as it is, which is enough
+/// if it is about to be replaced.
+fn save_database(db: &Path, to: &Path, replaced: bool) -> Result<()> {
+    match db::copy_sqlite(db, to) {
+        Err(_) if replaced => db_files(db).iter().zip(db_files(to)).filter(|(from, _)| from.exists()).try_for_each(|(from, to)| copy_file(from, &to, 0o600)),
+        result => result,
+    }
+}
+
+/// Put back a saved database. The service must be stopped. The write-ahead log of the one in use goes
+/// first: left next to another database file, SQLite could replay it into that one.
 pub fn restore_database(copy: &Path, db: &Path) -> Result<()> {
-    let [wal, shm, _] = db_files(db);
-    remove_if_there(&wal)?;
-    remove_if_there(&shm)?;
-    copy_file(copy, db, 0o600)
+    for file in &db_files(db)[..2] {
+        remove_if_there(file)?;
+    }
+    db_files(copy).iter().zip(db_files(db)).filter(|(from, _)| from.exists()).try_for_each(|(from, to)| copy_file(from, &to, 0o600))
+}
+
+/// Put back everything in `restoring`, which is then gone. The database and its program belong
+/// together: if the database cannot be put back, the program is not either, and nothing is started.
+fn restore(sys: &Sys, data: &Path, keep_current: bool) -> Result<()> {
+    let from = data.join(RESTORING);
+    let (copy, db) = (from.join("rhinoserve.db"), data.join("rhinoserve.db"));
+    if copy.exists() {
+        if keep_current && db.exists() && !same_contents(&copy, &db) {
+            let to = set_aside(data, &db)?;
+            say(format!("  kept the database as it was until now in {}", to.display()));
+        }
+        restore_database(&copy, &db).context("putting the database back")?;
+        say("  put the database back");
+    }
+    if from.join("rhinoserve").is_file() {
+        let version = version_in(sys, &from);
+        copy_file(&from.join("rhinoserve"), &sys.path(BIN), 0o755)?;
+        write_file(&sys.path(UNIT), std::fs::read(from.join("rhinoserve.service"))?, 0o644)?;
+        sys.run("systemctl", &["daemon-reload"])?;
+        say(format!("  put {version} back"));
+    }
+    discard(data, &from)
+}
+
+/// Finish, or take back, what an earlier command left half done. Every command that changes the
+/// installation calls this first. True if that brought the version before back.
+pub fn recover(sys: &Sys, settings: &Settings, yes: bool) -> Result<bool> {
+    let data = sys.path(settings.data_dir());
+    let (updating, restoring, bin) = (data.join(UPDATING), data.join(RESTORING), sys.path(BIN));
+    let url = local_url(settings)?;
+    if updating.exists() && !restoring.exists() {
+        let saved = updating.join("rhinoserve");
+        if !saved.is_file() {
+            // There was no version before, only a database.
+            retire(sys, &data, UPDATING)?;
+            return Ok(false);
+        }
+        let only_copy = updating.join(ONLY_COPY).exists();
+        if same_contents(&saved, &bin) {
+            // The program is always the first thing to be replaced, so nothing was.
+            if only_copy { retire(sys, &data, UPDATING)? } else { discard(&data, &updating)? }
+            if !is_active(sys, SERVICE) {
+                say("An earlier change was cut short before it replaced anything. Starting Rhino Serve again");
+                if let Err(e) = start(sys, &url) {
+                    say(format!("It did not start: {e:#}"));
+                }
+            }
+            return Ok(false);
+        }
+        let (old, new) = (version_in(sys, &updating), version_of(sys, &bin, "another version"));
+        let works = is_active(sys, SERVICE) && wait_healthy(sys, SERVICE, &url).is_ok();
+        // If the database was being replaced too, a working service does not prove that it was.
+        let go_back = if works && !only_copy {
+            false
+        } else {
+            say(format!("An earlier change from {old} to {new} was cut short, and {}.", if works { "it is not certain that it finished" } else { "the service does not work now" }));
+            let question = format!("Go back to {old} and its database? The database in use now is kept, in {}.", settings.data_dir().join(SET_ASIDE).display());
+            match if yes { Some(true) } else { ask(&question, true) } {
+                Some(false) if !works => bail!("nothing was changed"),
+                Some(answer) => answer,
+                None => bail!("nothing was changed. To go back to {old} without being asked, add --yes"),
+            }
+        };
+        if !go_back {
+            say(format!("An earlier change to {new} was cut short, but it works. {} is kept as the previous one.", capital(&old)));
+            finish(sys, &data, false)?;
+            return Ok(false);
+        }
+        rename(&updating, &restoring)?;
+    }
+    if !restoring.exists() {
+        return Ok(false);
+    }
+    let (old, had_program) = (version_in(sys, &restoring), restoring.join("rhinoserve").is_file());
+    say(format!("Going back to {old}, which an earlier command did not finish:"));
+    sys.hold_signals();
+    if sys.path(UNIT).exists() {
+        sys.run("systemctl", &["stop", SERVICE])?;
+    }
+    restore(sys, &data, true).with_context(|| cannot_go_back(settings))?;
+    if !had_program {
+        return Ok(false);
+    }
+    start(sys, &url).with_context(|| format!("{old} and its database are in place again, but it did not start"))?;
+    say(format!("{} is running again.", capital(&old)));
+    Ok(true)
+}
+
+fn capital(text: &str) -> String {
+    text[..1].to_uppercase() + &text[1..]
+}
+
+/// The change worked: what was there before becomes `previous`.
+fn finish(sys: &Sys, data: &Path, previous_is_in_use: bool) -> Result<()> {
+    if previous_is_in_use {
+        discard(data, &data.join(PREVIOUS))?;
+    } else {
+        retire(sys, data, PREVIOUS)?;
+    }
+    rename(&data.join(UPDATING), &data.join(PREVIOUS))
+}
+
+/// What the owner has to know when the way back is blocked.
+fn cannot_go_back(settings: &Settings) -> String {
+    let dir = settings.data_dir().join(RESTORING);
+    let mut text = format!("the version before and its database could not be put back. Both are safe in {0}; do not delete it. Once the problem is solved, run `{0}/rhinoserve update --rollback`, which finishes going back", dir.display());
+    if settings.uses_postgres() {
+        text += ". If that version then says that the database was created by a newer one, restore your PostgreSQL backup and run `systemctl restart rhinoserve`";
+    }
+    text
 }
 
 /// Refuse to put a version on a database it cannot read, and get the owner's word for a change that
@@ -179,7 +355,7 @@ pub fn check_schema(sys: &Sys, settings: &Settings, release: &Release, yes: bool
     }
     let db = sys.path(settings.data_dir()).join("rhinoserve.db");
     if db.exists() {
-        let current = db::sqlite_schema_version(&db)?;
+        let current = db::sqlite_schema_version(&db).context("the database cannot be read, so nothing was changed. `rhinoserve update --rollback` can bring back the copy from before the last update")?;
         if release.schema.0 < current {
             bail!("version {} is from before the last change to the database layout and cannot read the database as it is now. Nothing was changed.
 `rhinoserve update --rollback` goes back to the previous version together with the database copy from that time.", release.version);
@@ -191,102 +367,123 @@ pub fn check_schema(sys: &Sys, settings: &Settings, release: &Release, yes: bool
 /// Replace the program and unit, and start it. The database is copied first, while the service is
 /// stopped, so the copy misses nothing. If the new version does not become healthy, the old
 /// program, unit and database come back. `database` replaces the current one (for a rollback).
+/// Call [`recover`] before this.
 pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Release, database: Option<&Path>) -> Result<()> {
     let data = sys.path(settings.data_dir());
     let (bin, unit, db) = (sys.path(BIN), sys.path(UNIT), data.join("rhinoserve.db"));
-    let saved = data.join("updating");
-    let (saved_bin, saved_db) = (saved.join("rhinoserve"), saved.join("rhinoserve.db"));
+    let (preparing, updating) = (data.join(PREPARING), data.join(UPDATING));
     let url = local_url(settings)?;
     let has_db = !settings.uses_postgres() && db.exists();
-    let old_unit = std::fs::read_to_string(&unit).ok().filter(|_| bin.is_file());
+    let old_unit = std::fs::read(&unit).ok().filter(|_| bin.is_file());
 
     // Everything slow or likely to fail comes first, while the old version is still serving.
-    settle(&data, &bin)?;
+    remove_if_there(&preparing)?;
     // Before the first copy, so that a refusal leaves nothing on a disk that is full already.
     let size = |files: &[PathBuf]| files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum::<u64>();
-    let need = size(&[binary.into(), bin.clone()]) + if has_db { size(&db_files(&db)) * 2 } else { 0 } + (50 << 20);
+    let need = size(&[binary.into(), bin.clone()]) + if has_db { size(&db_files(&db)) * 2 } else { 0 } + database.map_or(0, |d| size(&db_files(d))) + (50 << 20);
     let free = sys.free.map_or_else(|| free_bytes(&data), Ok)?;
     if free < need {
         bail!("not enough disk space to keep a copy of the program and the database: {} needed in {}, {} free. Nothing was changed.", human(need), settings.data_dir().display(), human(free));
     }
-    make_dir(&saved, 0o700)?;
+    make_dir(&preparing, 0o700)?;
     let staged = bin.with_file_name(".rhinoserve.next");
     copy_file(binary, &staged, 0o755)?;
-    let old = match &old_unit {
-        Some(_) => {
-            copy_file(&bin, &saved_bin, 0o755)?;
-            Release::of(sys, &bin).map_or_else(|_| "the earlier version".to_string(), |r| format!("version {}", r.version))
-        }
-        None => String::new(),
-    };
+    if let Some(unit) = &old_unit {
+        copy_file(&bin, &preparing.join("rhinoserve"), 0o755)?;
+        write_file(&preparing.join("rhinoserve.service"), unit, 0o644)?;
+    }
+    let old = version_in(sys, &preparing);
 
     sys.hold_signals();
-    let mut undo = Undo::default();
-    let result = (|| {
+    let mut starting = false;
+    let result = (|| -> Result<()> {
         if old_unit.is_some() {
-            undo.push(format!("started {old}"), || {
-                sys.run("systemctl", &["start", SERVICE])?;
-                wait_healthy(sys, SERVICE, &url)
-            });
             say("Stopping Rhino Serve (your apps keep running)");
             sys.run("systemctl", &["stop", SERVICE])?;
         }
         if has_db {
-            db::copy_sqlite(&db, &saved_db)?;
-            say("Copied the database");
-            undo.push("put the database back", || restore_database(&saved_db, &db));
-            if let Some(copy) = database {
-                restore_database(copy, &db)?;
-                say("Put the older database in place");
+            save_database(&db, &preparing.join("rhinoserve.db"), database.is_some()).context("copying the database")?;
+            if database.is_some() {
+                write_file(&preparing.join(ONLY_COPY), "", 0o600)?;
             }
+            say("Copied the database");
         }
-        if let Some(text) = &old_unit {
-            undo.push(format!("put {old} back"), || {
-                copy_file(&saved_bin, &bin, 0o755)?;
-                write_file(&unit, text, 0o644)?;
-                sys.run("systemctl", &["daemon-reload"]).map(drop)
-            });
-        }
+        // From here on things are replaced, and the folder's name says so.
+        rename(&preparing, &updating)?;
+        // The program goes first. `recover` relies on it: as long as the old one is there, nothing was
+        // replaced.
         rename(&staged, &bin)?;
         write_file(&unit, &release.unit, 0o644)?;
         sys.run("systemctl", &["daemon-reload"])?;
-        undo.push(format!("stopped version {}", release.version), || sys.run("systemctl", &["stop", SERVICE]).map(drop));
+        if let Some(copy) = database {
+            restore_database(copy, &db)?;
+            say("Put the other database in place");
+        }
         say(format!("Starting version {}", release.version));
+        starting = true;
         start(sys, &url)
     })();
     let Err(e) = result else {
-        // It works: what was saved becomes the previous version.
         if old_unit.is_none() && !has_db {
-            return remove_if_there(&saved);
+            return discard(&data, &updating);
         }
-        remove_if_there(&previous_dir(&data))?;
-        return rename(&saved, &previous_dir(&data));
+        // `database` is the one from `previous`, which is in use now and no longer the only copy.
+        return finish(sys, &data, database.is_some()).with_context(|| format!("version {} is running, but tidying up after it failed", release.version));
     };
-    let reason = format!("{e:#}");
-    say(format!("Version {} did not start.", release.version));
+
+    let what = if starting { "did not start" } else { "could not be put in place" };
+    say(format!("Version {} {what}.", release.version));
     let _ = std::fs::remove_file(&staged);
     say("Going back:");
-    let problems = undo.run();
-    if !problems.is_empty() {
-        let mut advice = format!("The old program and database are in {}; keep that folder.", settings.data_dir().join("updating").display());
-        if settings.uses_postgres() {
-            advice += " If the old version says that the database was created by a newer one, restore your PostgreSQL backup and run `systemctl restart rhinoserve`.";
+    let back = (|| -> Result<()> {
+        if updating.exists() {
+            sys.run("systemctl", &["stop", SERVICE]).with_context(|| format!("stopping version {} failed. The version before and its database are safe in {}; do not delete it. Once the problem is solved, `rhinoserve update --rollback` goes back to them", release.version, settings.data_dir().join(UPDATING).display()))?;
+            rename(&updating, &data.join(RESTORING))?;
+            restore(sys, &data, false).with_context(|| cannot_go_back(settings))?;
+        } else {
+            remove_if_there(&preparing)?;
         }
-        bail!("version {} did not start, and going back did not fully work:\n  {}\n{advice}\nWhy it did not start: {reason}", release.version, problems.join("\n  "));
+        if old_unit.is_some() {
+            sys.run("systemctl", &["start", SERVICE])
+                .and_then(|_| wait_healthy(sys, SERVICE, &url))
+                .map_err(|e| anyhow::anyhow!("{old} and its database are in place again, but it does not start: {e:#}{}", recent_log(sys)))?;
+            say(format!("  started {old}"));
+        }
+        Ok(())
+    })();
+    match back {
+        Err(problem) => bail!("version {} {what}, and going back did not fully work: {problem:#}\nWhy version {} {what}: {e:#}", release.version, release.version),
+        Ok(()) if old_unit.is_none() => bail!("Rhino Serve {what}: {e:#}\nIt is stopped and off. Fix the problem and run the same command again."),
+        Ok(()) => bail!("version {} {what}, so {old} is back and running with the database as it was. Nothing was lost.\nWhy: {e:#}", release.version),
     }
-    remove_if_there(&saved)?;
-    if old_unit.is_none() {
-        bail!("Rhino Serve did not start: {reason}\nIt is stopped. Fix the problem and run the same command again.");
-    }
-    bail!("version {} did not start, so {old} is back and running with the database as it was. Nothing was lost.\nWhy: {reason}", release.version);
 }
 
 /// Enable and start the service and wait until it is healthy. Errors include what it logged.
 pub fn start(sys: &Sys, url: &str) -> Result<()> {
-    sys.run("systemctl", &["enable", "--quiet", SERVICE])?;
-    sys.run("systemctl", &["restart", SERVICE])
+    let was_enabled = sys.ok("systemctl", &["is-enabled", "--quiet", SERVICE]);
+    let result = sys.run("systemctl", &["enable", "--quiet", SERVICE])
+        .and_then(|_| sys.run("systemctl", &["restart", SERVICE]))
         .and_then(|_| wait_healthy(sys, SERVICE, url))
-        .map_err(|e| anyhow::anyhow!("{e:#}{}", recent_log(sys)))
+        .map_err(|e| anyhow::anyhow!("{e:#}{}", recent_log(sys)));
+    if result.is_err() && !was_enabled {
+        // Not at the next boot either: nobody has seen it work.
+        sys.ok("systemctl", &["disable", "--quiet", "--now", SERVICE]);
+    }
+    result
+}
+
+/// Everything named `rhinoserve-*`: apps, builds, Caddy. That prefix is ours.
+pub fn our_units(sys: &Sys) -> Result<Vec<String>> {
+    let text = sys.run("systemctl", &["list-units", "--all", "--plain", "--no-legend", "--no-pager", "rhinoserve-*"])?;
+    Ok(text.lines().filter_map(|l| l.split_whitespace().next()).filter(|u| u.starts_with("rhinoserve-")).map(str::to_string).collect())
+}
+
+pub fn stop_units(sys: &Sys, units: &[String]) -> Result<()> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let args: Vec<&str> = std::iter::once("stop").chain(units.iter().map(String::as_str)).collect();
+    sys.run("systemctl", &args).map(drop)
 }
 
 #[cfg(test)]
@@ -384,30 +581,108 @@ pub mod tests {
     }
 
     #[test]
-    fn if_even_going_back_fails_the_old_files_are_kept_and_named() {
+    fn if_the_service_cannot_be_stopped_everything_stays_until_the_next_command_goes_back() {
         let s = installed();
         // The new version breaks systemctl itself.
         let worst = s.program("1.1.0", db::schema_versions(), ": >$R/fail/systemctl; exit 1");
         let err = put(&s, &worst, None).unwrap_err().to_string();
-        assert!(err.contains("going back did not fully work") && err.contains("/srv/rhinoserve/updating"), "{err}");
+        assert!(err.contains("going back did not fully work") && err.contains("/srv/rhinoserve/updating") && err.contains("do not delete it"), "{err}");
         assert_eq!(users(&s, "/srv/rhinoserve/updating/rhinoserve.db"), 1);
-        assert_eq!(s.installed(), "1.0.0", "what could be put back was");
+
+        std::fs::remove_file(s.path("/fail/systemctl")).unwrap();
+        assert!(recover(&s.sys, &Settings::default(), true).unwrap());
+        assert_eq!((s.installed().as_str(), users(&s, DB), s.active(SERVICE)), ("1.0.0", 1, true));
+        assert!(!s.exists("/srv/rhinoserve/updating") && !s.exists("/srv/rhinoserve/restoring"));
     }
 
     #[test]
-    fn an_update_cut_short_keeps_the_version_from_before_it() {
+    fn a_database_that_cannot_be_put_back_keeps_its_program_company_until_it_can() {
         let s = installed();
-        let (data, bin) = (s.path("/srv/rhinoserve"), s.path(BIN));
-        // Cut short before anything was replaced: nothing worth keeping.
-        make_dir(&data.join("updating"), 0o700).unwrap();
-        copy_file(&bin, &data.join("updating/rhinoserve"), 0o755).unwrap();
-        settle(&data, &bin).unwrap();
-        assert!(!data.join("updating").exists() && !data.join("previous").join("rhinoserve").exists());
-        // Cut short after.
-        make_dir(&data.join("updating"), 0o700).unwrap();
-        copy_file(&s.program("0.9.0", (1, 1), ""), &data.join("updating/rhinoserve"), 0o755).unwrap();
-        settle(&data, &bin).unwrap();
-        assert_eq!(Release::of(&s.sys, &data.join("previous/rhinoserve")).unwrap().version, "0.9.0");
+        // The new version ruins the database, and something is in the way of the copy. On a real
+        // server that would be a full disk.
+        let bad = s.program("1.1.0", db::schema_versions(), "rm -f $R/srv/rhinoserve/rhinoserve.db*; mkdir -p $R/srv/rhinoserve/rhinoserve.db/x; exit 1");
+        let err = put(&s, &bad, None).unwrap_err().to_string();
+        assert!(err.contains("Both are safe in /srv/rhinoserve/restoring; do not delete it"), "{err}");
+        assert_eq!(s.installed(), "1.1.0", "the old program does not come back without its database");
+        assert!(!s.active(SERVICE));
+
+        // Trying again before the problem is solved loses nothing.
+        s.write("/fail/systemctl", "");
+        assert!(recover(&s.sys, &Settings::default(), true).is_err());
+        std::fs::remove_file(s.path("/fail/systemctl")).unwrap();
+        assert_eq!(users(&s, "/srv/rhinoserve/restoring/rhinoserve.db"), 1);
+
+        assert!(recover(&s.sys, &Settings::default(), false).unwrap(), "what has begun is finished without asking");
+        assert_eq!((s.installed().as_str(), users(&s, DB), s.active(SERVICE)), ("1.0.0", 1, true));
+        assert!(!s.exists("/srv/rhinoserve/restoring"));
+    }
+
+    #[test]
+    fn a_failure_before_the_start_is_not_called_a_failed_start() {
+        let s = installed();
+        Db::open(&s.path(DB)).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(s.path(&format!("{DB}{suffix}")));
+        }
+        s.write(DB, &"junk".repeat(4000));
+        let err = put(&s, &s.program("1.1.0", db::schema_versions(), ""), None).unwrap_err().to_string();
+        assert!(err.contains("could not be put in place") && !err.contains("did not start") && err.contains("copying the database"), "{err}");
+        assert!(s.installed() == "1.0.0" && s.active(SERVICE) && s.read(DB).starts_with("junk"), "left as it was");
+    }
+
+    /// Every database there is, as the names of the users in it.
+    fn databases(s: &Server) -> Vec<Vec<String>> {
+        let out = std::process::Command::new("find").arg(s.path("/srv/rhinoserve")).args(["-name", "*.db", "-size", "+0"]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().lines().map(|f| sql(Path::new(f), "SELECT username FROM users ORDER BY username")).map(|t| t.lines().map(str::to_string).collect()).collect()
+    }
+
+    pub fn sql(db: &Path, text: &str) -> String {
+        let out = std::process::Command::new("sqlite3").arg(db).arg(text).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// Like a real one, it refuses a database from a later version, and brings an older one to its
+    /// own layout. It leaves its name among the users.
+    pub fn realistic(s: &Server, version: &str, layout: i64) -> PathBuf {
+        let db = "$R/srv/rhinoserve/rhinoserve.db";
+        s.program(version, (layout, 1), &format!("[ \"$(sqlite3 {db} 'PRAGMA user_version')\" -le {layout} ] || exit 1\nsqlite3 {db} \"PRAGMA user_version = {layout}; INSERT OR IGNORE INTO users (username, password_hash, created_at) VALUES ('{version}', 'h', 1)\""))
+    }
+
+    #[test]
+    fn a_power_cut_at_any_moment_leaves_every_version_its_database_and_loses_none() {
+        let mut s = Server::new();
+        let (v1, v2) = (realistic(&s, "1.0.0", 12), realistic(&s, "2.0.0", 13));
+        let v3 = s.program("3.0.0", (14, 1), "sqlite3 $R/srv/rhinoserve/rhinoserve.db 'PRAGMA user_version = 14; DELETE FROM users'; exit 1");
+        Db::open(&s.path(DB)).unwrap();
+        sql(&s.path(DB), "PRAGMA user_version = 12");
+        put(&s, &v1, None).unwrap();
+        s.film();
+        put(&s, &v2, None).unwrap();
+        // Back to version 1 and its database, and forward again to version 2 and its own.
+        for _ in 0..2 {
+            let previous = s.path("/srv/rhinoserve/previous");
+            put(&s, &previous.join("rhinoserve"), Some(&previous.join("rhinoserve.db"))).unwrap();
+        }
+        assert_eq!((s.installed().as_str(), sql(&s.path(DB), "SELECT group_concat(username) FROM users").as_str()), ("2.0.0", "1.0.0,2.0.0"));
+        put(&s, &v3, None).unwrap_err();
+        let moments = s.moments();
+        assert!(moments.len() > 15, "{}", moments.len());
+
+        for moment in &moments {
+            s.power_cut_at(moment);
+            let before = databases(&s);
+            recover(&s.sys, &Settings::default(), true).unwrap_or_else(|e| panic!("{}: {e:#}", moment.display()));
+            let (version, users) = (s.installed(), sql(&s.path(DB), "SELECT group_concat(username) FROM users"));
+            let layout = sql(&s.path(DB), "PRAGMA user_version");
+            assert!(s.active(SERVICE) && !s.exists("/crashed/rhinoserve.service"), "{}", moment.display());
+            assert!([("1.0.0", "12", "1.0.0"), ("2.0.0", "13", "1.0.0,2.0.0")].contains(&(&version, &layout, &users)), "{}: {version} on layout {layout} with {users}", moment.display());
+            assert!(!s.exists("/srv/rhinoserve/updating") && !s.exists("/srv/rhinoserve/restoring"), "{}", moment.display());
+            let after = databases(&s);
+            for old in &before {
+                assert!(after.iter().any(|new| old.iter().all(|user| new.contains(user))), "{}: {old:?} is gone, left are {after:?}", moment.display());
+            }
+        }
     }
 
     #[test]

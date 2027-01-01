@@ -43,18 +43,31 @@ fn unsupported(fs: &str) -> Option<String> {
     }
 }
 
-/// `/etc/fstab` with our line, or `None` if it is there already.
-fn fstab_with(text: &str) -> Option<String> {
-    if text.lines().any(|l| l.split_whitespace().next() == Some(SWAP_FILE)) {
-        return None;
+/// The boot table. Bytes, because a comment in it can be in any encoding. Only a file that is not
+/// there counts as empty: taking a failure for that would replace the whole table with our one line.
+fn read_fstab(sys: &Sys) -> Result<Vec<u8>> {
+    match std::fs::read(sys.path(FSTAB)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow!("{FSTAB} could not be read ({e}), so it was left alone")),
+        result => Ok(result.unwrap_or_default()),
     }
-    let newline = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-    // nofail: a missing swap file must never stop the server from booting.
-    Some(format!("{text}{newline}{SWAP_FILE} none swap sw,nofail 0 0\n"))
 }
 
-fn fstab_without(text: &str) -> String {
-    text.lines().filter(|l| l.split_whitespace().next() != Some(SWAP_FILE)).map(|l| format!("{l}\n")).collect()
+fn is_ours(line: &[u8]) -> bool {
+    line.split(u8::is_ascii_whitespace).find(|field| !field.is_empty()) == Some(SWAP_FILE.as_bytes())
+}
+
+/// The boot table with our line, or `None` if it is there already.
+fn fstab_with(table: &[u8]) -> Option<Vec<u8>> {
+    if table.split(|b| *b == b'\n').any(is_ours) {
+        return None;
+    }
+    let newline = if table.is_empty() || table.ends_with(b"\n") { "" } else { "\n" };
+    // nofail: a missing swap file must never stop the server from booting.
+    Some([table, format!("{newline}{SWAP_FILE} none swap sw,nofail 0 0\n").as_bytes()].concat())
+}
+
+fn fstab_without(table: &[u8]) -> Vec<u8> {
+    table.split_inclusive(|b| *b == b'\n').filter(|l| !is_ours(l)).flatten().copied().collect()
 }
 
 /// Add a swap file if the server needs one and the owner agrees. `wanted` is `--swap`; `refused`
@@ -114,15 +127,15 @@ fn obstacle(sys: &Sys, size: u64) -> Result<Option<String>> {
 fn add(sys: &Sys, size: u64) -> Result<()> {
     let file = sys.path(SWAP_FILE);
     let path = file.to_string_lossy().into_owned();
+    let table = read_fstab(sys)?;
     // Private from the start: swap holds whatever was in memory.
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?;
     let result = (|| {
         sys.run("fallocate", &["-l", &size.to_string(), &path])?;
         sys.run("mkswap", &[&path])?;
         sys.run("swapon", &[&path])?;
-        let fstab = sys.path(FSTAB);
-        if let Some(text) = fstab_with(&std::fs::read_to_string(&fstab).unwrap_or_default())
-            && let Err(e) = write_file(&fstab, &text, 0o644) {
+        if let Some(table) = fstab_with(&table)
+            && let Err(e) = write_file(&sys.path(FSTAB), &table, 0o644) {
                 sys.ok("swapoff", &[&path]);
                 return Err(e);
             }
@@ -137,9 +150,8 @@ fn add(sys: &Sys, size: u64) -> Result<()> {
 /// Uninstall: take away the swap file, if there is one of ours.
 pub fn remove(sys: &Sys) -> Result<bool> {
     let file = sys.path(SWAP_FILE);
-    let fstab = sys.path(FSTAB);
-    let text = std::fs::read_to_string(&fstab).unwrap_or_default();
-    if !file.exists() && fstab_with(&text).is_some() {
+    let table = read_fstab(sys)?;
+    if !file.exists() && fstab_with(&table).is_some() {
         return Ok(false);
     }
     let path = file.to_string_lossy();
@@ -147,8 +159,8 @@ pub fn remove(sys: &Sys) -> Result<bool> {
     if in_use {
         sys.run("swapoff", &[path.as_ref()]).map_err(|e| anyhow!("{SWAP_FILE} is still in use and was left as it is ({e:#})"))?;
     }
-    if fstab_with(&text).is_none() {
-        write_file(&fstab, &fstab_without(&text), 0o644)?;
+    if fstab_with(&table).is_none() {
+        write_file(&sys.path(FSTAB), fstab_without(&table), 0o644)?;
     }
     remove_if_there(&file)?;
     Ok(true)
@@ -169,11 +181,12 @@ mod tests {
 
     #[test]
     fn the_boot_table_gets_one_line_and_loses_only_that_one() {
-        let original = "UUID=1 / ext4 defaults 0 1\n/swapfile none swap sw 0 0"; // no newline at the end
+        // No newline at the end, and a comment that is not UTF-8.
+        let original: &[u8] = b"# donn\xe9es\nUUID=1 / ext4 defaults 0 1\n/swapfile none swap sw 0 0";
         let with = fstab_with(original).unwrap();
-        assert_eq!(with, format!("{original}\n/rhinoserve.swap none swap sw,nofail 0 0\n"));
+        assert_eq!(with, [original, b"\n/rhinoserve.swap none swap sw,nofail 0 0\n"].concat());
         assert_eq!(fstab_with(&with), None, "never twice");
-        assert_eq!(fstab_without(&with), format!("{original}\n"));
+        assert_eq!(fstab_without(&with), [original, b"\n"].concat());
     }
 
     #[test]
@@ -208,6 +221,24 @@ mod tests {
         assert!(!s.exists(SWAP_FILE) && !s.read("/etc/fstab").contains(SWAP_FILE));
         assert_eq!(s.calls("swapoff").len(), 1);
         assert!(!remove(&s.sys).unwrap(), "nothing of ours is left");
+    }
+
+    #[test]
+    fn a_boot_table_that_cannot_be_read_is_never_replaced() {
+        let s = server("MemTotal: 2000000 kB\nSwapTotal: 0 kB\n");
+        let table = b"# donn\xe9es\nUUID=1 / ext4 defaults 0 1\nUUID=2 /srv ext4 defaults 0 2\n";
+        std::fs::write(s.path(FSTAB), table).unwrap();
+        offer(&s.sys, Some(64 << 20), false, false).unwrap();
+        assert_eq!(std::fs::read(s.path(FSTAB)).unwrap(), [table, &b"/rhinoserve.swap none swap sw,nofail 0 0\n"[..]].concat());
+        assert!(remove(&s.sys).unwrap());
+        assert_eq!(std::fs::read(s.path(FSTAB)).unwrap(), table);
+
+        // Something reading really fails on.
+        std::fs::remove_file(s.path(FSTAB)).unwrap();
+        std::fs::create_dir(s.path(FSTAB)).unwrap();
+        let err = offer(&s.sys, Some(64 << 20), false, false).unwrap_err().to_string();
+        assert!(err.contains("/etc/fstab could not be read"), "{err}");
+        assert!(!s.exists(SWAP_FILE) && remove(&s.sys).is_err());
     }
 
     #[test]

@@ -65,7 +65,7 @@ pub fn run(sys: &Sys, args: &Args, data: &Data, program: &Path) -> Result<()> {
     if serveit::left_behind(sys, &settings.data_dir()) {
         bail!("this server runs serveit, the old name of Rhino Serve, and has data in {}. Run `rhinoserve install --from-serveit` to move it over with its apps.", serveit::DATA_DIR);
     }
-    check_data_dir(&settings.data_dir())?;
+    check_data_dir(sys, &settings.data_dir())?;
     check_machine(sys)?;
     check_ports(sys, &settings, false)?;
     swap::offer(sys, args.swap, args.no_swap, args.yes)?;
@@ -121,13 +121,22 @@ fn check_machine(sys: &Sys) -> Result<()> {
     Ok(())
 }
 
-pub fn check_data_dir(dir: &Path) -> Result<()> {
+/// Not for data: closed to apps, part of the system, or folders of ours that are not data and that
+/// uninstalling removes.
+const NOT_FOR_DATA: [&str; 21] = [
+    "/tmp", "/var/tmp", "/home", "/root", "/run", "/var/run", "/etc", "/usr", "/boot", "/dev", "/proc", "/sys", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+    OPT_DIR, "/var/lib/private", "/var/lib/rhinoserve-caddy",
+];
+
+pub fn check_data_dir(sys: &Sys, dir: &Path) -> Result<()> {
     let text = dir.to_str().context("the data directory must be valid UTF-8")?;
     if !dir.is_absolute() || text.contains(char::is_whitespace) || text.contains(['%', '"', '\\']) || dir.components().any(|c| c == std::path::Component::ParentDir) {
         bail!("the data directory must be a full path without spaces or special characters, not {text}");
     }
-    if dir.components().count() < 3 || ["/tmp", "/var/tmp", "/home", "/root", "/run"].iter().any(|p| dir.starts_with(p)) {
-        bail!("the data directory cannot be {text}: apps run sealed off from /tmp, /home, /root and /run. Use {} or a folder of its own on another disk", sys::DEFAULT_DATA_DIR);
+    // As given, and where it leads if there is a link in it.
+    let bad = |dir: &Path| NOT_FOR_DATA.iter().any(|p| dir.starts_with(p) || Path::new(p).starts_with(dir));
+    if dir.components().count() < 3 || bad(dir) || bad(&sys.resolve(dir)) {
+        bail!("the data directory cannot be {text}: that is a folder of the system, one of Rhino Serve's folders for programs and settings, or one that apps cannot see (/tmp, /home, /root, /run). Use {} or a folder of its own on another disk", sys::DEFAULT_DATA_DIR);
     }
     Ok(())
 }
@@ -230,54 +239,90 @@ pub fn write_settings(sys: &Sys, settings: &Settings) -> Result<()> {
     Ok(())
 }
 
+/// In a project's folder while its files change hands: every user id they may still have. Only root
+/// can write there.
+const HANDOVER: &str = ".changing-owner";
+
 /// Projects whose files were kept when Rhino Serve was uninstalled need their users back, and the
 /// same numeric ids, or they could not read their own files. If an id has gone to someone else in
-/// the meantime, the project gets a new one and its files are handed over.
+/// the meantime, the project gets a new one and its files are handed over. What counts is who owns
+/// the files, not whether the user exists: an earlier run may have been cut short in between.
 fn restore_project_users(sys: &Sys, data_dir: &Path) -> Result<()> {
-    let passwd = std::fs::read_to_string(sys.path("/etc/passwd"))?;
-    let group = std::fs::read_to_string(sys.path("/etc/group"))?;
-    let id_taken = |text: &str, id: u32| text.lines().any(|l| l.split(':').nth(2) == Some(&id.to_string()));
     let Ok(projects) = std::fs::read_dir(sys.path(data_dir).join("projects")) else { return Ok(()) };
+    let users = || std::fs::read_to_string(sys.path("/etc/passwd"));
+    let mut closed = false;
     for entry in projects {
         let entry = entry?;
         let Some(id) = entry.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else { continue };
         let user = rhinoserve_run::systemd::project_user(id);
-        let Ok(owner) = std::fs::symlink_metadata(entry.path().join("home")) else { continue };
-        if rhinoserve_run::systemd::parse_passwd(&passwd, &user).is_some() {
-            continue;
+        let Ok(home) = std::fs::symlink_metadata(entry.path().join("home")) else { continue };
+        let is_new = rhinoserve_run::systemd::parse_passwd(&users()?, &user).is_none();
+        if is_new {
+            let path = data_dir.join("projects").join(id.to_string()).join("home");
+            create_user(sys, &user, &path.to_string_lossy(), home.uid(), home.gid())?;
         }
-        let (uid, gid) = (owner.uid(), owner.gid());
-        let home = data_dir.join("projects").join(id.to_string()).join("home");
-        let home = home.to_string_lossy();
-        let mut args = vec!["--system", "--no-create-home", "--home-dir", &home, "--shell", "/usr/sbin/nologin"];
-        let (uid_text, gid_text) = (uid.to_string(), gid.to_string());
-        if uid == 0 || id_taken(&passwd, uid) || id_taken(&group, gid) {
-            args.extend(["--user-group", &user]);
-            sys.run("useradd", &args)?;
-            // `-h` changes links themselves, and -R does not follow them. Closing the data directory
-            // keeps whoever has the old id now out while this runs; the server opens it again.
+        let (uid, _) = rhinoserve_run::systemd::parse_passwd(&users()?, &user).with_context(|| format!("user {user} was not created"))?;
+
+        let owners = format!("{user}:{user}");
+        let note = entry.path().join(HANDOVER);
+        let mut ids: std::collections::BTreeSet<u32> = std::fs::read_to_string(&note).unwrap_or_default().lines().filter_map(|l| l.parse().ok()).collect();
+        ids.extend([home.uid(), uid]);
+        ids.remove(&0);
+        if ids.len() > 1 {
+            say(format!("Giving the files of project {id} to {user}"));
+            // Ctrl-C would reach `chown` too.
+            sys.hold_signals();
+            write_file(&note, ids.iter().map(|id| format!("{id}\n")).collect::<String>(), 0o600)?;
+            // Keeps whoever has an old id now out while this runs.
             make_dir(&sys.path(data_dir), 0o700)?;
-            let owners = format!("{user}:{user}");
-            let from = format!("--from={uid}:{gid}");
-            if uid != 0 {
-                sys.run("chown", &["-Rh", &from, &owners, &entry.path().to_string_lossy()])?;
-            } else {
-                sys.run("chown", &["-h", &owners, &entry.path().join("home").to_string_lossy()])?;
+            closed = true;
+            for old in ids.iter().filter(|id| **id != uid) {
+                // `-h` changes links themselves, and -R does not follow them.
+                sys.run("chown", &["-Rh", &format!("--from={old}"), &owners, &entry.path().to_string_lossy()])?;
             }
-        } else {
-            sys.run("groupadd", &["--system", "--gid", &gid_text, &user])?;
-            args.extend(["--uid", &uid_text, "--gid", &gid_text, &user]);
-            sys.run("useradd", &args)?;
+            std::fs::remove_file(&note)?;
+        } else if is_new && home.uid() == 0 {
+            sys.run("chown", &["-h", &owners, &entry.path().join("home").to_string_lossy()])?;
         }
-        say(format!("Brought back {user}, the user of project {id}"));
+        if is_new {
+            say(format!("Brought back {user}, the user of project {id}"));
+        }
+    }
+    if closed {
+        // As the server sets it when it starts; one that is running already would not do it again.
+        make_dir(&sys.path(data_dir), 0o711)?;
     }
     Ok(())
+}
+
+/// Create a project's user, with these ids if nobody else has them.
+fn create_user(sys: &Sys, user: &str, home: &str, uid: u32, gid: u32) -> Result<()> {
+    let passwd = std::fs::read_to_string(sys.path("/etc/passwd"))?;
+    let group = std::fs::read_to_string(sys.path("/etc/group"))?;
+    let id_taken = |text: &str, id: u32| text.lines().any(|l| l.split(':').nth(2) == Some(&id.to_string()));
+    // Left by a run that was cut short between the two commands below.
+    let own_group = group.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == user).and_then(|f| f.get(2)?.parse::<u32>().ok());
+    let (uid_text, gid_text) = (uid.to_string(), gid.to_string());
+    let mut args = vec!["--system", "--no-create-home", "--home-dir", home, "--shell", "/usr/sbin/nologin"];
+    if uid != 0 && !id_taken(&passwd, uid) && own_group.map_or(!id_taken(&group, gid), |own| own == gid) {
+        if own_group.is_none() {
+            sys.run("groupadd", &["--system", "--gid", &gid_text, user])?;
+        }
+        args.extend(["--uid", &uid_text, "--gid", &gid_text]);
+    } else if own_group.is_some() {
+        args.extend(["--gid", user]);
+    } else {
+        args.push("--user-group");
+    }
+    args.push(user);
+    sys.run("useradd", &args).map(drop)
 }
 
 // ---- the program ----
 
 /// Put this program in place and make sure the service runs it.
 fn place(sys: &Sys, settings: &Settings, me: &Path, yes: bool) -> Result<()> {
+    service::recover(sys, settings, yes)?;
     let this = Release::of(sys, me)?;
     let (bin, unit) = (sys.path(BIN), sys.path(UNIT));
     let unit_text = std::fs::read_to_string(&unit).ok();
@@ -420,20 +465,32 @@ mod tests {
     fn a_first_start_that_fails_says_why_and_can_be_repeated() {
         let s = Server::new();
         let err = run(&s.sys, &args(), &Data::default(), &s.program("1.0.0", db::schema_versions(), "exit 1")).unwrap_err().to_string();
-        assert!(err.contains("the last thing it logged") && err.contains("run the same command again"), "{err}");
-        assert!(!s.active(SERVICE));
+        assert!(err.contains("the last thing it logged") && err.contains("run the same command again") && err.contains("It is stopped and off"), "{err}");
+        assert!(!s.active(SERVICE) && !s.exists("/enabled/rhinoserve.service"), "it does not start at the next boot either");
+        // The same program once more: it is in place already, which takes another way through.
+        run(&s.sys, &args(), &Data::default(), &s.program("1.0.0", db::schema_versions(), "exit 1")).unwrap_err();
+        assert!(!s.active(SERVICE) && !s.exists("/enabled/rhinoserve.service"));
         run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
         assert!(s.active(SERVICE));
     }
 
     #[test]
     fn data_goes_only_where_apps_can_reach_it() {
-        for good in ["/srv/rhinoserve", "/data/apps/rhinoserve", "/mnt/disk"] {
-            assert!(check_data_dir(Path::new(good)).is_ok(), "{good}");
+        let s = Server::new();
+        for good in ["/srv/rhinoserve", "/data/apps/rhinoserve", "/mnt/disk", "/var/lib/rhinoserve", "/opt/rhinoserve-data", "/opt/serveit/data"] {
+            assert!(check_data_dir(&s.sys, Path::new(good)).is_ok(), "{good}");
         }
         for bad in ["relative/dir", "/srv", "/", "/home/me/data", "/tmp/x", "/root/data", "/srv/has space", "/srv/../etc/x", "/srv/50%"] {
-            assert!(check_data_dir(Path::new(bad)).is_err(), "{bad}");
+            assert!(check_data_dir(&s.sys, Path::new(bad)).is_err(), "{bad}");
         }
+        // Folders that uninstalling removes, that hold them, or that belong to the system.
+        for bad in ["/opt/rhinoserve", "/opt/rhinoserve/data", "/etc/rhinoserve", "/etc/rhinoserve/data", "/etc/x", "/usr/local", "/usr/share/x", "/var/lib", "/var/lib/private/x", "/var/lib/rhinoserve-caddy/x", "/boot/x", "/proc/1", "/lib/x"] {
+            assert!(check_data_dir(&s.sys, Path::new(bad)).is_err(), "{bad}");
+        }
+        // Nor by way of a link.
+        std::fs::create_dir_all(s.path("/opt/rhinoserve")).unwrap();
+        std::os::unix::fs::symlink(s.path("/opt/rhinoserve"), s.path("/srv/apps")).unwrap();
+        assert!(check_data_dir(&s.sys, Path::new("/srv/apps")).is_err() && check_data_dir(&s.sys, Path::new("/srv/apps/data")).is_err());
     }
 
     #[test]
@@ -475,6 +532,7 @@ mod tests {
         let me = std::fs::metadata(s.path(DB)).unwrap();
         assert_eq!(s.calls("groupadd"), [format!("--system --gid {} sv-1", me.gid())], "with the ids its files have");
         assert!(s.calls("useradd").last().unwrap().ends_with(&format!("--home-dir /srv/rhinoserve/projects/1/home --shell /usr/sbin/nologin --uid {} --gid {} sv-1", me.uid(), me.gid())));
+        assert!(s.calls("chown").is_empty(), "so no file changes hands");
         assert_eq!(Db::open(&s.path(DB)).unwrap().user_count().unwrap(), 1);
     }
 
@@ -487,7 +545,54 @@ mod tests {
         run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
         assert!(s.calls("useradd").last().unwrap().ends_with("--user-group sv-1"));
         let chown = s.calls("chown");
-        assert!(chown.len() == 1 && chown[0].starts_with(&format!("-Rh --from={}:{} sv-1:sv-1 ", me.uid(), me.gid())), "{chown:?}");
+        assert!(chown.len() == 1 && chown[0].starts_with(&format!("-Rh --from={} sv-1:sv-1 ", me.uid())), "{chown:?}");
+        assert!(!s.exists("/srv/rhinoserve/projects/1/.changing-owner"));
+        assert_eq!(s.mode("/srv/rhinoserve"), 0o711, "open again for the apps");
+    }
+
+    #[test]
+    fn handing_over_files_that_was_cut_short_is_finished_by_the_next_install() {
+        let s = in_use();
+        uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap();
+        let me = std::fs::metadata(s.path(DB)).unwrap();
+        s.write("/etc/passwd", &format!("postgres:x:{}:5::/var/lib/postgresql:/x\n", me.uid()));
+        s.write("/fail/chown", "");
+        assert!(run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap_err().to_string().contains("chown"));
+        assert_eq!(s.mode("/srv/rhinoserve"), 0o700, "closed to whoever has the old id while some files still have it");
+        std::fs::remove_file(s.path("/fail/chown")).unwrap();
+
+        // The user is there now, but the files are not all theirs.
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        let chown = s.calls("chown");
+        assert!(chown.len() == 2 && chown[1] == chown[0], "{chown:?}");
+        assert_eq!(s.calls("useradd").iter().filter(|c| c.ends_with("sv-1")).count(), 1);
+
+        // Cut short after the home folder changed hands, with files left that have not: the note
+        // says whose they were.
+        s.write("/etc/passwd", &format!("sv-1:x:{}:{}::/srv/rhinoserve/projects/1/home:/x\n", me.uid(), me.gid()));
+        s.write("/srv/rhinoserve/projects/1/.changing-owner", &format!("4242\n{}\n", me.uid()));
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        assert!(s.calls("chown").last().unwrap().starts_with("-Rh --from=4242 sv-1:sv-1 "));
+        // Done: another install leaves the files alone.
+        let count = s.calls("chown").len();
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        assert_eq!(s.calls("chown").len(), count);
+    }
+
+    #[test]
+    fn a_group_left_by_an_install_that_was_cut_short_is_not_in_the_way() {
+        let s = in_use();
+        uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap();
+        let me = std::fs::metadata(s.path(DB)).unwrap();
+        // `groupadd` had run, `useradd` had not.
+        s.write("/etc/group", &format!("root:x:0:\nsv-1:x:{}:\n", me.gid()));
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        assert!(s.read("/etc/passwd").contains(&format!("sv-1:x:{}:{}:", me.uid(), me.gid())) && s.calls("groupadd").is_empty());
+        // And with a group of another number.
+        s.write("/etc/passwd", "root:x:0:0::/root:/bin/sh\n");
+        s.write("/etc/group", "root:x:0:\nsv-1:x:4242:\n");
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        assert!(s.calls("useradd").last().unwrap().ends_with("--gid sv-1 sv-1"));
     }
 
     #[test]
@@ -509,6 +614,123 @@ mod tests {
             assert!(!s.exists(gone), "{gone}");
         }
         assert!(s.exists("/var/important/file"));
+    }
+
+    const KEEP: uninstall::Args = uninstall::Args { delete_data: false, yes: true };
+    const DELETE: uninstall::Args = uninstall::Args { delete_data: true, yes: true };
+
+    #[test]
+    fn uninstalling_never_deletes_data_that_is_in_a_folder_of_ours() {
+        for dir in ["/opt/rhinoserve", "/opt/rhinoserve/data"] {
+            let s = Server::new();
+            let data = Data { dir: Some(dir.into()), ..Default::default() };
+            let err = run(&s.sys, &args(), &data, &version_1(&s)).unwrap_err().to_string();
+            assert!(err.contains("the data directory cannot be") && !s.exists(ENV_FILE) && !s.exists(BIN), "{err}");
+
+            // Somebody wrote it into the settings by hand.
+            s.write(ENV_FILE, &format!("RHINOSERVE_DATA_DIR={dir}\n"));
+            s.write(BIN, "");
+            s.write("/opt/rhinoserve/caddy", "the program");
+            Db::open(&s.path(&format!("{dir}/rhinoserve.db"))).unwrap().create_user("owner", "hash").unwrap();
+            uninstall::run(&s.sys, &KEEP).unwrap();
+            assert_eq!(Db::open(&s.path(&format!("{dir}/rhinoserve.db"))).unwrap().user_count().unwrap(), 1);
+            assert!(!s.exists("/opt/rhinoserve/caddy") && !s.exists(BIN));
+        }
+    }
+
+    #[test]
+    fn data_behind_a_link_is_deleted_and_not_only_the_link() {
+        let s = in_use();
+        std::fs::create_dir_all(s.path("/mnt")).unwrap();
+        std::fs::rename(s.path("/srv/rhinoserve"), s.path("/mnt/rhinoserve")).unwrap();
+        std::os::unix::fs::symlink(s.path("/mnt/rhinoserve"), s.path("/srv/rhinoserve")).unwrap();
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert!(!s.exists("/mnt/rhinoserve") && !s.exists("/srv/rhinoserve") && s.exists("/mnt"));
+        drop(s);
+
+        // A link inside the folder: nothing can be said about what it leads to.
+        let s = in_use();
+        std::fs::create_dir_all(s.path("/mnt")).unwrap();
+        std::fs::rename(s.path("/srv/rhinoserve/projects"), s.path("/mnt/photos")).unwrap();
+        std::os::unix::fs::symlink(s.path("/mnt/photos"), s.path("/srv/rhinoserve/projects")).unwrap();
+        let err = uninstall::run(&s.sys, &DELETE).unwrap_err().to_string();
+        assert!(err.contains("is a link to") && err.contains("nothing was deleted"), "{err}");
+        assert!(s.exists(DB) && s.active(SERVICE) && s.exists("/mnt/photos/1/home/file"));
+    }
+
+    #[test]
+    fn a_deletion_that_failed_is_not_called_done_and_the_next_one_finds_the_data_again() {
+        let s = Server::new();
+        version_1(&s);
+        let program = s.program("1.0.0", db::schema_versions(), "[ -e $R/data/rhino/serve/rhinoserve.db ] || cp $R/empty.db $R/data/rhino/serve/rhinoserve.db");
+        run(&s.sys, &args(), &Data { dir: Some("/data/rhino/serve".into()), ..Default::default() }, &program).unwrap();
+        let home = "/data/rhino/serve/projects/1/home";
+        s.write(&format!("{home}/file"), "x");
+        s.write("/var/lib/private/rhinoserve-caddy/key", "");
+        let lock = |mode| std::fs::set_permissions(s.path(home), std::fs::Permissions::from_mode(mode)).unwrap();
+        // One folder that cannot be emptied this time. (Root could; then there is nothing to test.)
+        lock(0o500);
+        if std::fs::write(s.path(&format!("{home}/probe")), "").is_ok() {
+            return;
+        }
+        let err = uninstall::run(&s.sys, &DELETE).unwrap_err().to_string();
+        assert!(err.contains("/data/rhino/serve") && err.contains("--delete-data` again"), "{err}");
+        assert!(s.exists(ENV_FILE) && s.exists(BIN), "the settings say where the data is");
+        lock(0o700);
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert!(!s.exists("/data/rhino/serve") && !s.exists(CONFIG_DIR) && !s.exists(BIN));
+    }
+
+    #[test]
+    fn files_that_are_not_ours_survive_the_deletion_of_the_data() {
+        let s = in_use();
+        s.write("/srv/rhinoserve/photos/cat.jpg", "cat");
+        s.write("/srv/rhinoserve/rhinoserve.db.my-backup", "backup");
+        s.write("/etc/rhinoserve/ca.crt", "certificate");
+        s.write("/opt/rhinoserve/notes", "notes");
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        for kept in ["/srv/rhinoserve/photos/cat.jpg", "/srv/rhinoserve/rhinoserve.db.my-backup", "/etc/rhinoserve/ca.crt", "/opt/rhinoserve/notes"] {
+            assert!(s.exists(kept), "{kept}");
+        }
+        for gone in [DB, "/srv/rhinoserve/projects", "/srv/rhinoserve/previous", ENV_FILE, "/opt/rhinoserve/caddy", BIN] {
+            assert!(!s.exists(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn what_starts_while_the_question_is_open_is_stopped_as_well() {
+        let s = in_use();
+        s.write("/late-unit", "rhinoserve-build-8.service");
+        uninstall::run(&s.sys, &KEEP).unwrap();
+        assert!(!s.active("rhinoserve-build-8.service") && !s.active("rhinoserve-7.service"));
+    }
+
+    #[test]
+    fn nothing_is_deleted_under_something_that_may_still_be_running() {
+        let s = in_use();
+        s.write("/fail/userdel", "");
+        let err = uninstall::run(&s.sys, &DELETE).unwrap_err().to_string();
+        assert!(err.contains("sv-1") && s.exists(DB) && s.exists("/srv/rhinoserve/projects/1/home/file") && s.exists(ENV_FILE), "{err}");
+    }
+
+    #[test]
+    fn the_key_to_data_that_stays_stays_too() {
+        const KEY: &str = "/etc/rhinoserve/secret.key";
+        let s = in_use();
+        s.write(KEY, "the key");
+        s.write(ENV_FILE, "RHINOSERVE_DATABASE_URL=postgres://u:p@h/db\n");
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert_eq!(s.read(KEY), "the key", "PostgreSQL still has what only this key opens");
+        assert!(!s.exists(ENV_FILE) && !s.exists("/srv/rhinoserve"));
+        drop(s);
+
+        // With SQLite the data is gone, and so is its key. If the data stays, so does the key.
+        for (how, stays) in [(DELETE, false), (KEEP, true)] {
+            let s = in_use();
+            s.write(KEY, "the key");
+            uninstall::run(&s.sys, &how).unwrap();
+            assert_eq!((s.exists(KEY), s.exists(DB)), (stays, stays));
+        }
     }
 
     #[test]

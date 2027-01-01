@@ -49,12 +49,22 @@ impl Sys {
         path.strip_prefix("/").map_or_else(|_| path.to_path_buf(), |inside| self.root.join(inside))
     }
 
+    /// Where a path leads once links are followed. The part that does not exist yet is kept as given.
+    pub fn resolve(&self, path: impl AsRef<Path>) -> PathBuf {
+        let path = self.path(path);
+        let root = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+        let found = path.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(path.strip_prefix(a).ok()?))).unwrap_or(path);
+        // `components` drops the slash that joining with an empty rest leaves at the end.
+        found.strip_prefix(&root).map_or(found.clone(), |inside| Path::new("/").join(inside)).components().collect()
+    }
+
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
         cmd.stdin(Stdio::null());
-        if let Some(tools) = &self.tools {
-            cmd.env("PATH", format!("{}:/usr/bin:/bin", tools.display())).env("FAKE_ROOT", &self.root);
-        }
+        match &self.tools {
+            Some(tools) => cmd.env("PATH", format!("{}:/usr/bin:/bin", tools.display())).env("FAKE_ROOT", &self.root),
+            None => cmd.env("PATH", search_path(&std::env::var("PATH").unwrap_or_default())),
+        };
         cmd
     }
 
@@ -93,6 +103,18 @@ impl Sys {
             }
         }
     }
+}
+
+/// The folders to look for programs in. A shell from `su` (without `-`) on Debian is root's but has
+/// the PATH of the user before, without the folders where `useradd` and `swapon` are.
+fn search_path(path: &str) -> String {
+    let mut dirs: Vec<&str> = path.split(':').filter(|d| !d.is_empty()).collect();
+    for dir in ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"] {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.join(":")
 }
 
 /// Tell the person what happened. Unlike `println!` this does not panic when the terminal has gone.
@@ -168,8 +190,8 @@ fn replace_file(path: &Path, mode: u32, fill: impl FnOnce(&mut std::fs::File) ->
     result.with_context(|| format!("writing {}", path.display()))
 }
 
-pub fn write_file(path: &Path, text: &str, mode: u32) -> Result<()> {
-    replace_file(path, mode, |f| Ok(f.write_all(text.as_bytes())?))
+pub fn write_file(path: &Path, contents: impl AsRef<[u8]>, mode: u32) -> Result<()> {
+    replace_file(path, mode, |f| Ok(f.write_all(contents.as_ref())?))
 }
 
 pub fn copy_file(from: &Path, to: &Path, mode: u32) -> Result<()> {
@@ -360,6 +382,30 @@ mod tests {
         assert_eq!(sys.path("data"), Path::new("data"));
         assert_eq!(sys.path("./.rhinoserve"), Path::new("./.rhinoserve"));
         assert_eq!(sys.path("/srv/x"), Path::new("/srv/x"));
+    }
+
+    #[test]
+    fn programs_for_root_are_found_from_a_shell_that_su_gives_on_debian() {
+        let path = search_path("/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games");
+        assert!(path.starts_with("/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:"), "the person's own order counts first");
+        assert!(["/usr/sbin", "/sbin", "/usr/local/sbin"].iter().all(|d| path.split(':').any(|p| p == *d)), "{path}");
+        assert_eq!(search_path(&path), path, "nothing is added twice");
+        // No folder is ever "", which would mean the current one.
+        assert!(!search_path("").split(':').any(str::is_empty) && !search_path("/a::/b:").split(':').any(str::is_empty));
+        // And commands really get it. `/usr/sbin` is on every system this test runs on.
+        assert!(Sys::real().run("sh", &["-c", "echo $PATH"]).unwrap().contains("/usr/sbin"));
+    }
+
+    #[test]
+    fn links_are_followed_to_where_they_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Sys::fake(dir.path(), dir.path());
+        std::fs::create_dir_all(sys.path("/mnt/disk")).unwrap();
+        std::fs::create_dir_all(sys.path("/srv")).unwrap();
+        std::os::unix::fs::symlink(sys.path("/mnt/disk"), sys.path("/srv/data")).unwrap();
+        assert_eq!(sys.resolve("/srv/data"), Path::new("/mnt/disk"));
+        assert_eq!(sys.resolve("/srv/data/not/there/yet"), Path::new("/mnt/disk/not/there/yet"));
+        assert_eq!(sys.resolve("/srv/other"), Path::new("/srv/other"));
     }
 
     #[test]

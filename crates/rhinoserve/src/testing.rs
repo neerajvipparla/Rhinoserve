@@ -14,6 +14,7 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 pub struct Server {
     pub sys: Sys,
+    tools: PathBuf,
     dir: tempfile::TempDir,
     _turn: MutexGuard<'static, ()>,
 }
@@ -22,6 +23,9 @@ pub struct Server {
 const TOOLS: &str = r#"#!/bin/sh
 tool=${0##*/}; R=$FAKE_ROOT
 echo "$tool $*" >>"$R/calls"
+if [ -e "$R/filming" ]; then case "$tool $1" in "systemctl st"*|"systemctl re"*|"systemctl d"*|"systemctl en"*|usermod*)
+  n=$(ls "$R/../moments" | wc -l); cp -a "$R" "$R/../moments/$(printf %03d $n)";;
+esac; fi
 if [ -e "$R/fail/$tool" ]; then echo "$tool: simulated failure" >&2; exit 1; fi
 last=; for last; do :; done
 case "$tool" in
@@ -39,7 +43,10 @@ systemctl)
         rm -f "$R/crashed/$u"; : >"$R/active/$u"
         program=$R/usr/local/bin/${u%.service}
         if [ -e "$program" ]; then "$program" serve || : >"$R/crashed/$u"; fi;;
-      stop|disable1) rm -f "$R/active/$u" "$R/crashed/$u";;
+      stop|disable1)
+        rm -f "$R/active/$u" "$R/crashed/$u"
+        # A deploy that was under way while the service was being stopped.
+        if [ "$u" = rhinoserve.service ] && [ -e "$R/late-unit" ]; then : >"$R/active/$(cat "$R/late-unit")"; fi;;
       esac
     done;;
   daemon-reload) cat "$R/etc/fstab" >"$R/fstab-at-last-reload" 2>/dev/null; true;;
@@ -66,9 +73,17 @@ curl)
 ss) cat "$R/ss" 2>/dev/null; true;;
 stat) echo ext2/ext3;;
 fallocate) : >"$last";;
-useradd) echo "$last:x:990:990::/x:/usr/sbin/nologin" >>"$R/etc/passwd";;
+groupadd|useradd)
+  uid=990; gid=990; home=/x; own=; prev=
+  for a; do case "$prev" in --uid) uid=$a;; --gid) gid=$a;; --home-dir) home=$a;; esac; [ "$a" = --user-group ] && own=1; prev=$a; done
+  case "$gid" in *[!0-9]*) gid=$(sed -n "s/^$gid:[^:]*:\([0-9]*\):.*/\1/p" "$R/etc/group");; esac
+  if [ "$tool" = groupadd ] || [ "$own" ]; then
+    if grep -q "^$last:" "$R/etc/group"; then echo "$tool: group '$last' already exists" >&2; exit 9; fi
+    echo "$last:x:$gid:" >>"$R/etc/group"
+  fi
+  if [ "$tool" = useradd ]; then echo "$last:x:$uid:$gid::$home:/usr/sbin/nologin" >>"$R/etc/passwd"; fi;;
 usermod) sed "s|^\($last:[^:]*:[^:]*:[^:]*:[^:]*:\)[^:]*|\1$2|" "$R/etc/passwd" >"$R/p" && mv "$R/p" "$R/etc/passwd";;
-userdel) sed "/^$last:/d" "$R/etc/passwd" >"$R/p" && mv "$R/p" "$R/etc/passwd";;
+userdel) for f in passwd group; do sed "/^$last:/d" "$R/etc/$f" >"$R/p" && mv "$R/p" "$R/etc/$f"; done;;
 journalctl) echo "the last thing it logged";;
 esac
 "#;
@@ -86,7 +101,7 @@ impl Server {
         for name in ["systemctl", "curl", "ss", "stat", "fallocate", "mkswap", "swapon", "swapoff", "useradd", "userdel", "usermod", "groupadd", "chown", "journalctl", "git", "systemd-run"] {
             std::os::unix::fs::symlink("tool", tools.join(name)).unwrap();
         }
-        let server = Self { sys: Sys::fake(&root, &tools), dir, _turn: turn };
+        let server = Self { sys: Sys::fake(&root, &tools), tools, dir, _turn: turn };
         server.write("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n");
         server.write("/etc/group", "root:x:0:\n");
         server.write("/etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n");
@@ -123,6 +138,42 @@ impl Server {
 
     pub fn active(&self, unit: &str) -> bool {
         self.exists(&format!("/active/{unit}"))
+    }
+
+    /// From now on, keep what is on the disk each time a tool is going to change something.
+    pub fn film(&self) {
+        std::fs::create_dir_all(self.dir.path().join("moments")).unwrap();
+        self.write("/filming", "");
+    }
+
+    /// The moments filmed, in order. Ends the filming.
+    pub fn moments(&self) -> Vec<PathBuf> {
+        std::fs::remove_file(self.path("/filming")).unwrap();
+        let mut all: Vec<PathBuf> = std::fs::read_dir(self.dir.path().join("moments")).unwrap().map(|e| e.unwrap().path()).collect();
+        all.sort();
+        all
+    }
+
+    /// Carry on as if the power had been cut at that moment and come back: the files are as they
+    /// were, and only what is enabled is running.
+    pub fn power_cut_at(&mut self, moment: &Path) {
+        let root = self.dir.path().join("after-power-cut");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::process::Command::new("cp").arg("-a").arg(moment).arg(&root).status().unwrap().success());
+        self.sys = Sys::fake(&root, &self.tools);
+        std::fs::remove_file(self.path("/filming")).unwrap();
+        for dir in ["/active", "/crashed"] {
+            std::fs::remove_dir_all(self.path(dir)).unwrap();
+            std::fs::create_dir(self.path(dir)).unwrap();
+        }
+        // Full paths lead into the pretend root they were made in.
+        if let Ok(to) = std::fs::read_link(self.path("/srv/serveit")) {
+            std::fs::remove_file(self.path("/srv/serveit")).unwrap();
+            std::os::unix::fs::symlink(self.path("/srv").join(to.file_name().unwrap()), self.path("/srv/serveit")).unwrap();
+        }
+        for unit in std::fs::read_dir(self.path("/enabled")).unwrap() {
+            self.sys.run("systemctl", &["start", &unit.unwrap().file_name().to_string_lossy()]).unwrap();
+        }
     }
 
     /// A rhinoserve of some version, outside the pretend root. `on_start` is shell, run when the
