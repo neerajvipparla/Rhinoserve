@@ -29,7 +29,10 @@ JAR="$WORK/cookies.txt"
 SERVER_PID=""
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
-fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; echo "--- server log ---"; tail -40 "$WORK/server.log" 2>/dev/null || true; exit 1; }
+fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; echo "--- server log ---"; tail -40 "$WORK/server.log" 2>/dev/null || true
+  for l in $(ls -t "$DATA"/projects/*/logs/app-*.log "$DATA"/logs/*/app-*.log 2>/dev/null | head -2); do echo "--- $l ---"; tail -25 "$l"; done
+  [ "$MODE" = system ] && journalctl -n 40 --no-pager -u 'rhinoserve-*' 2>/dev/null | tail -40
+  exit 1; }
 RECV_PID=""
 DOP_PID=""
 cleanup() {
