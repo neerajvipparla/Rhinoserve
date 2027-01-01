@@ -400,7 +400,7 @@ impl Db {
         let key = SecretKey::from_recovery_key(recovery_key)?;
         let secrets = self.with(stored_secrets)?;
         if secrets.iter().any(|(p, v)| is_sealed(v) && key.open(p, v).is_none()) {
-            bail!("that recovery key does not belong to {}: it cannot read the secrets there. Nothing was changed", self.describe());
+            bail!("that recovery key does not belong to {}: it cannot read the secrets there. Nothing was changed. When restoring a backup, put the database back first", self.describe());
         }
         if matches!(SecretKey::load(path), Ok(Some(current)) if current.seed == key.seed) {
             return Ok(None);

@@ -1,4 +1,5 @@
-use crate::secrets::{base32, base32_decode, grouped};
+pub use crate::secrets::grouped;
+use crate::secrets::{base32, base32_decode};
 use anyhow::{Result, anyhow};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
@@ -273,23 +274,24 @@ pub fn otpauth_url(secret_text: &str, username: &str, host: &str) -> String {
     )
 }
 
-fn totp_code(key: &ring_hmac::Key, step: i64) -> String {
-    let tag = ring_hmac::sign(key, &step.to_be_bytes());
+/// The code an authenticator app shows during a 30-second step (the Unix time divided by 30).
+pub fn totp_at(secret_hex: &str, step: i64) -> Option<String> {
+    let secret = hex_decode(secret_hex).filter(|b| b.len() == TOTP_SECRET)?;
+    // SHA-1 is what every authenticator app supports; HMAC does not need it to resist collisions.
+    let key = ring_hmac::Key::new(ring_hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &secret);
+    let tag = ring_hmac::sign(&key, &step.to_be_bytes());
     let tag = tag.as_ref();
     let at = usize::from(tag[tag.len() - 1] & 15);
     let number = u32::from_be_bytes([tag[at] & 0x7f, tag[at + 1], tag[at + 2], tag[at + 3]]);
-    format!("{:06}", number % 1_000_000)
+    Some(format!("{:06}", number % 1_000_000))
 }
 
 /// The 30-second step a code is for, if it is right for `now` or the step before or after (clocks
 /// drift, people type slowly). The caller must claim the step so that the code works only once.
 pub fn check_totp(secret_hex: &str, code: &str, now: i64) -> Option<i64> {
     let code: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
-    let secret = hex_decode(secret_hex).filter(|b| b.len() == TOTP_SECRET)?;
-    // SHA-1 is what every authenticator app supports; HMAC does not need it to resist collisions.
-    let key = ring_hmac::Key::new(ring_hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &secret);
     let step = now.div_euclid(TOTP_PERIOD);
-    (step - 1..=step + 1).filter(|s| totp_code(&key, *s) == code).last()
+    (step - 1..=step + 1).rfind(|s| totp_at(secret_hex, *s).as_deref() == Some(&code))
 }
 
 /// Codes to sign in with when the phone is gone, each good for one time. Only their hashes are

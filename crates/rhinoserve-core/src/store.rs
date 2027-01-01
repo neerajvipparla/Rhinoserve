@@ -171,8 +171,14 @@ impl Db {
         })
     }
 
-    pub fn password_hash(&self, user_id: i64) -> Result<Option<String>> {
-        self.with(|c| Ok(c.query_row("SELECT password_hash FROM users WHERE id = ?1", [user_id], |r| r.get(0)).optional()?))
+    /// Like [`user_by_name`](Self::user_by_name).
+    pub fn user_by_id(&self, id: i64) -> Result<Option<(User, String)>> {
+        self.with(|c| {
+            Ok(c.query_row("SELECT id, username, password_hash FROM users WHERE id = ?1", [id], |r| {
+                Ok((User { id: r.get(0)?, username: r.get(1)? }, r.get(2)?))
+            })
+            .optional()?)
+        })
     }
 
     pub fn create_session(&self, token_hash: &str, user_id: i64, ttl_secs: i64) -> Result<()> {
@@ -212,6 +218,11 @@ impl Db {
         })
     }
 
+    /// Sign a user out everywhere.
+    pub fn end_sessions(&self, user_id: i64) -> Result<()> {
+        self.with(|c| end_sessions(c, user_id, None))
+    }
+
     /// Change a password and sign the user out everywhere but in the session `keep` (a token hash;
     /// `None` keeps none). Returns whether there is such a user.
     pub fn set_password(&self, user_id: i64, password_hash: &str, keep: Option<&str>) -> Result<bool> {
@@ -225,6 +236,11 @@ impl Db {
     }
 
     // ---- two-factor sign-in ----
+
+    /// Works without the secret key, unlike [`two_factor`](Self::two_factor).
+    pub fn two_factor_on(&self, user_id: i64) -> Result<bool> {
+        self.with(|c| Ok(c.query_row("SELECT COUNT(totp_secret) FROM users WHERE id = ?1", [user_id], |r| r.get::<i64>(0))? > 0))
+    }
 
     /// `None` while it is off.
     pub fn two_factor(&self, user_id: i64) -> Result<Option<TwoFactor>> {
@@ -1733,7 +1749,7 @@ mod tests {
             db.create_session(token, user, 3600).unwrap();
         }
         assert!(db.set_password(u, "new", Some("here")).unwrap());
-        assert_eq!(db.password_hash(u).unwrap().as_deref(), Some("new"));
+        assert_eq!(db.user_by_id(u).unwrap().unwrap().1, "new");
         let alive = |t: &str| db.user_for_session(t).unwrap().is_some();
         assert_eq!((alive("here"), alive("elsewhere"), alive("bobs")), (true, false, true));
         db.set_password(u, "newer", None).unwrap();

@@ -1,3 +1,4 @@
+use rhinoserve_core::auth::{PasswordGate, Throttle, new_token};
 use rhinoserve_core::db::Db;
 use rhinoserve_core::paths::Paths;
 use rhinoserve_proxy::Proxy;
@@ -49,8 +50,12 @@ pub struct Inner {
     pub(crate) preview_lock: Mutex<()>,
     /// (window start, events) for audit entries anyone can cause without logging in.
     unauth_audit: Mutex<(Instant, u32)>,
-    /// username -> (failed attempts, window start)
-    pub(crate) login_failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Every password check and every hashing of a new password goes through this.
+    pub(crate) passwords: PasswordGate,
+    /// Wrong passwords and two-factor codes, per name and address.
+    pub(crate) throttle: Throttle,
+    /// Signs what a browser holds between the password and the two-factor code.
+    pub(crate) sign_in_key: String,
     /// Fixed public ports the proxy listens on for individual projects.
     pub public_ports: crate::ports::PublicPorts,
     /// rhinoserve's own proxy listener, which can be moved (HTTPS) while running.
@@ -93,7 +98,9 @@ impl AppState {
             deploy_tasks: Mutex::default(),
             preview_lock: Mutex::default(),
             unauth_audit: Mutex::new((Instant::now(), 0)),
-            login_failures: Mutex::default(),
+            passwords: Default::default(),
+            throttle: Default::default(),
+            sign_in_key: new_token(),
             public_ports: Default::default(),
             proxy_ctl: Default::default(),
             https,

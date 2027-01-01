@@ -126,7 +126,7 @@ pub async fn check(State(state): State<AppState>, AuthUser(user): AuthUser, Form
     Ok(html(render(&state, &user, None, None, Some(&result)).await?))
 }
 
-pub async fn api_status(State(state): State<AppState>, AuthUser(_): AuthUser) -> Json<serde_json::Value> {
+pub async fn api_status(State(state): State<AppState>, _auth: crate::tokens::ApiAuth) -> Json<serde_json::Value> {
     let v = state.https.view(&state).await;
     Json(serde_json::json!({
         "enabled": v.settings.enabled,
@@ -357,7 +357,7 @@ mod tests {
         assert!(audit.iter().any(|e| e.action == "https.enable" && e.detail == "mode internal"));
         assert!(audit.iter().all(|e| !e.detail.contains("ops@")), "the email is not written to the audit log");
 
-        let Json(status) = api_status(State(s.clone()), AuthUser(u.clone())).await;
+        let Json(status) = api_status(State(s.clone()), crate::tokens::ApiAuth { user: u.clone(), token: None }).await;
         assert_eq!((status["active"].as_bool(), status["mode"].as_str(), status["job"]["running"].as_bool()), (Some(true), Some("internal"), Some(false)));
         assert!(status["job"]["ok"].as_str().unwrap().contains("HTTPS is on"));
 

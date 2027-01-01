@@ -143,7 +143,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path) 
 
     // ---- clone / fetch ----
     db.set_deploy_status(deploy_id, status::CLONING)?;
-    append_log(log, &format!("deploy {deploy_id}: {} @ {}", project.repo_url, project.branch));
+    append_log(log, &format!("deploy {deploy_id}: {} @ {}", rhinoserve_core::util::redact_url(&project.repo_url), project.branch));
     let repo = paths.repo_dir(project_id);
     let repo_s = repo.to_string_lossy().into_owned();
     std::fs::create_dir_all(paths.project_dir(project_id))?;

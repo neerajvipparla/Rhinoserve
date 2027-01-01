@@ -1,3 +1,5 @@
+mod owner;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rhinoserve_core::db::Db;
@@ -6,7 +8,6 @@ use rhinoserve_core::auth;
 use rhinoserve_proxy::Proxy;
 use rhinoserve_run::{DevRunner, Runner, SystemdRunner};
 use rhinoserve_web::state::{AppState, Opts};
-use std::io::{IsTerminal, Read};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +35,11 @@ struct Cli {
     /// or a process list.
     #[arg(long, global = true, env = "RHINOSERVE_DATABASE_URL_FILE")]
     database_url_file: Option<PathBuf>,
+
+    /// The key that encrypts the secrets in the database, created at the first start.
+    /// Defaults to <data dir>/secret.key with --dev, otherwise /etc/rhinoserve/secret.key.
+    #[arg(long, global = true, env = "RHINOSERVE_SECRET_KEY_FILE")]
+    secret_key_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -91,6 +97,16 @@ enum Command {
     Db {
         #[command(subcommand)]
         command: DbCommand,
+    },
+    /// Get a user back in: reset a password, or turn off two-factor sign-in.
+    User {
+        #[command(subcommand)]
+        command: owner::UserCommand,
+    },
+    /// Save or restore the key that encrypts the secrets in the database.
+    Key {
+        #[command(subcommand)]
+        command: owner::KeyCommand,
     },
     /// Internal: serve a directory of static files (run by systemd as the project's user).
     #[command(name = "static-server", hide = true)]
@@ -186,6 +202,10 @@ async fn main() -> Result<()> {
         .with_context(|| format!("creating data dir {}", data_dir.display()))?;
     let data_dir = data_dir.canonicalize()?;
     let paths = Paths::new(data_dir);
+    let secret_key_file = cli.secret_key_file.unwrap_or_else(|| paths.secret_key(cli.dev));
+    if let Command::Key { command: owner::KeyCommand::Export } = &cli.command {
+        return owner::export_key(&secret_key_file);
+    }
     let database_url = database_url(cli.database_url.as_deref(), cli.database_url_file.as_deref())?;
     if let Command::Db { command } = &cli.command {
         return db_command(command, database_url.as_deref(), &paths);
@@ -198,6 +218,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
+        Command::User { command } => owner::user(&db, command),
+        Command::Key { .. } => owner::import_key(&db, &secret_key_file),
         Command::StaticServer { .. } | Command::CaddyConfig { .. } => unreachable!("handled above"),
         Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, check_interval, repos_dir, trust_local_proxy, no_repos_dir } => {
             // An explicit directory must exist; the home default is used only if it can be read.
@@ -221,6 +243,10 @@ async fn main() -> Result<()> {
                 }
                 Arc::new(SystemdRunner::new(paths.root().to_path_buf())?)
             };
+            let (db, notes) = db.unlock(&secret_key_file)?;
+            for note in notes {
+                tracing::warn!("{note}");
+            }
             let proxy = Proxy::new("http");
             let state = AppState::new(
                 db,
@@ -271,7 +297,7 @@ fn db_command(command: &DbCommand, url: Option<&str>, paths: &Paths) -> Result<(
                 None => Db::open(&paths.db())?,
             };
             println!("database: {}", db.describe());
-            println!("users: {}   projects: {}", db.user_count()?, db.list_projects()?.len());
+            println!("users: {}   projects: {}", db.user_count()?, db.project_count()?);
             Ok(())
         }
         DbCommand::ImportSqlite { from } => {
@@ -289,6 +315,7 @@ fn db_command(command: &DbCommand, url: Option<&str>, paths: &Paths) -> Result<(
                 println!("  {table:12} {rows} rows");
             }
             println!("done. Start rhinoserve with the same database URL; keep {} as a backup.", from.display());
+            println!("The secrets in it stay encrypted with the same secret key file: on another server, bring that too.");
             Ok(())
         }
     }
@@ -315,23 +342,7 @@ fn init(db: &Db, username: &str, password_stdin: bool) -> Result<()> {
     if username.is_empty() || username.len() > 64 || username.chars().any(char::is_whitespace) {
         bail!("username must be 1-64 characters with no whitespace");
     }
-    let password = if password_stdin {
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s)?;
-        s.trim_end_matches(['\n', '\r']).to_string()
-    } else if std::io::stdin().is_terminal() {
-        let first = rpassword::prompt_password("Password: ")?;
-        let second = rpassword::prompt_password("Repeat password: ")?;
-        if first != second {
-            bail!("passwords do not match");
-        }
-        first
-    } else {
-        bail!("no terminal to prompt on; pass --password-stdin and pipe the password in");
-    };
-    if password.len() < 8 {
-        bail!("password must be at least 8 characters");
-    }
+    let password = owner::read_password(password_stdin)?;
     db.create_user(username, &auth::hash_password(&password)?)?;
     println!("created user `{username}`");
     Ok(())

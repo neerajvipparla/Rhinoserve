@@ -6,7 +6,7 @@ use crate::charts::{self, Series};
 use crate::ui::{self, Nav, alert, badge, card, card_flush, empty, fmt_bytes, fmt_count, fmt_ms, fmt_pct_of, fmt_rate, icon, page, page_head, stat, status_badge};
 use maud::{Markup, PreEscaped, html};
 use rhinoserve_core::models::{Alert, AuditEntry, Check, Deploy, Project, RateLimit, RequestTotals, RouteTotals, status};
-use rhinoserve_core::util::fmt_ts;
+use rhinoserve_core::util::{fmt_ts, redact_url};
 use std::collections::HashSet;
 
 fn short(sha: &Option<String>) -> String {
@@ -40,7 +40,7 @@ pub fn login(error: Option<&str>, no_users: bool) -> Markup {
         div.auth {
             div.card {
                 div.card-header {
-                    h1.card-title style="font-size:20px" { "Sign in to rhinoserve" }
+                    h1.card-title style="font-size:20px" { "Sign in to Rhino Serve" }
                     p.card-description { "Deploy, serve and watch your backends." }
                 }
                 div.card-content {
@@ -293,7 +293,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                     @else if v.uptime.down_alert { span.badge.destructive data-health="down" { span.dot.down {} "down" } }
                     @else if v.uptime.last.as_ref().is_some_and(|c| c.ok) { span.badge.success data-health="up" { span.dot.up {} "up" } }
                 }
-                p.muted { span.mono { (p.repo_url) } " · branch " code { (p.branch) } }
+                p.muted { span.mono { (redact_url(&p.repo_url)) } " · branch " code { (p.branch) } }
             }
             div.actions {
                 a.btn.outline href=(format!("/projects/{}/logs", p.id)) { (icon("terminal")) "Logs" }
@@ -390,7 +390,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                     form method="post" action=(format!("/projects/{}/settings", p.id)) {
                         div.field { label for="b" { "Branch to deploy" } input.input #b type="text" name="branch" value=(p.branch) required; }
                         div.field { label for="e" { "Environment variables (KEY=VALUE per line)" } textarea #e name="env" spellcheck="false" { (p.env) }
-                            p.help { "Stored in plaintext for now; encryption lands in milestone 6. Applied on the next deploy." } }
+                            p.help { "Stored encrypted. Applied on the next deploy." } }
                         div.field { button.btn type="submit" { "Save" } }
                     }
                 }))
@@ -508,7 +508,7 @@ fn doppler_card(v: &ProjectPage) -> Markup {
             "Create a " strong { "service token" } " on the Doppler config's Access tab (it starts with " code { "dp.st." } "). "
             "Doppler's values override same-named variables typed in Settings. They are fetched before each build, so builds see them too. "
             "If Doppler is unreachable a new deploy stops instead of shipping stale secrets; restarts and rollbacks use the last good copy. "
-            "The token is stored like other secrets here (plaintext until milestone 6) and is never shown again."
+            "The token is stored like other secrets here (encrypted) and is never shown again."
         }
     })
 }
