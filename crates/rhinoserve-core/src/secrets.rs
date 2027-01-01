@@ -71,7 +71,7 @@ pub fn base32(bytes: &[u8]) -> String {
 }
 
 /// Forgiving about case, spaces, dashes and the digits people write for letters.
-fn base32_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base32_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut buffer, mut bits) = (0u32, 0);
     for c in text.chars().filter(|c| !c.is_whitespace() && *c != '-') {
@@ -196,7 +196,10 @@ impl SecretKey {
                 .and_then(|()| std::fs::hard_link(&temporary, path));
             let _ = std::fs::remove_file(&temporary);
             result?;
-            std::fs::File::open(dir)?.sync_all()
+            std::fs::File::open(dir)?.sync_all()?;
+            // In case the directory is new as well. Not every parent can be opened.
+            let _ = dir.parent().and_then(|d| std::fs::File::open(d).ok()).map(|d| d.sync_all());
+            Ok(())
         };
         write().with_context(|| format!("writing the secret key file {}", path.display()))
     }

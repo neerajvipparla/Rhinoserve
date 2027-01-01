@@ -171,6 +171,10 @@ impl Db {
         })
     }
 
+    pub fn password_hash(&self, user_id: i64) -> Result<Option<String>> {
+        self.with(|c| Ok(c.query_row("SELECT password_hash FROM users WHERE id = ?1", [user_id], |r| r.get(0)).optional()?))
+    }
+
     pub fn create_session(&self, token_hash: &str, user_id: i64, ttl_secs: i64) -> Result<()> {
         self.with(|c| {
             let t = now();
@@ -1719,6 +1723,80 @@ mod tests {
         assert_eq!(db.user_for_session("live").unwrap().unwrap().username, "admin");
         assert!(db.user_for_session("dead").unwrap().is_none());
         assert!(db.create_user("ADMIN", "x").is_err(), "usernames are case-insensitive");
+    }
+
+    #[test]
+    fn a_new_password_ends_every_session_but_the_one_it_was_changed_in() {
+        let db = Db::open_test().unwrap();
+        let (u, other) = (db.create_user("admin", "old").unwrap(), db.create_user("bob", "x").unwrap());
+        for (token, user) in [("here", u), ("elsewhere", u), ("bobs", other)] {
+            db.create_session(token, user, 3600).unwrap();
+        }
+        assert!(db.set_password(u, "new", Some("here")).unwrap());
+        assert_eq!(db.password_hash(u).unwrap().as_deref(), Some("new"));
+        let alive = |t: &str| db.user_for_session(t).unwrap().is_some();
+        assert_eq!((alive("here"), alive("elsewhere"), alive("bobs")), (true, false, true));
+        db.set_password(u, "newer", None).unwrap();
+        assert!(!alive("here") && alive("bobs"));
+        assert!(!db.set_password(999, "x", None).unwrap(), "no such user");
+    }
+
+    #[test]
+    fn two_factor_is_stored_encrypted_and_each_code_works_once() {
+        let db = Db::open_test().unwrap();
+        let u = db.create_user("admin", "h").unwrap();
+        db.create_session("here", u, 3600).unwrap();
+        db.create_session("elsewhere", u, 3600).unwrap();
+        assert!(db.two_factor(u).unwrap().is_none());
+        db.enable_two_factor(u, "5ec2e7", 100, &["a".into(), "b".into()], "here").unwrap();
+        let on = db.two_factor(u).unwrap().unwrap();
+        assert_eq!((on.secret.as_str(), on.codes_left), ("5ec2e7", 2));
+        let stored: String = db.with(|c| Ok(c.query_row("SELECT totp_secret FROM users", (), |r| r.get(0))?)).unwrap();
+        assert!(secrets::is_sealed(&stored) && !stored.contains("5ec2e7"));
+        assert!(db.user_for_session("elsewhere").unwrap().is_none() && db.user_for_session("here").unwrap().is_some());
+
+        // Turning it on again must not replace the secret the owner's phone has.
+        assert!(db.enable_two_factor(u, "0bad", 1, &[], "here").is_err());
+        assert_eq!(db.two_factor(u).unwrap().unwrap().codes_left, 2);
+
+        assert!(!db.use_totp_step(u, 100).unwrap(), "the code it was turned on with");
+        assert!(db.use_totp_step(u, 101).unwrap());
+        assert!(!db.use_totp_step(u, 101).unwrap() && !db.use_totp_step(u, 99).unwrap());
+
+        assert!(db.use_recovery_code(u, "a").unwrap());
+        assert!(!db.use_recovery_code(u, "a").unwrap());
+        db.replace_recovery_codes(u, &["c".into()]).unwrap();
+        assert!(!db.use_recovery_code(u, "b").unwrap() && db.use_recovery_code(u, "c").unwrap());
+
+        assert!(db.disable_two_factor(u).unwrap());
+        assert!(!db.disable_two_factor(u).unwrap());
+        assert!(db.two_factor(u).unwrap().is_none());
+    }
+
+    #[test]
+    fn api_tokens_expire_record_their_use_and_go_with_their_project() {
+        let db = Db::open_test().unwrap();
+        let (u, other) = (db.create_user("admin", "h").unwrap(), db.create_user("bob", "h").unwrap());
+        let p = db.create_project("api", "/r", "main").unwrap();
+        let all = db.create_api_token(u, "ci", "h-all", None, None).unwrap();
+        db.create_api_token(u, "one", "h-one", Some(p), Some(now() + 60)).unwrap();
+        db.create_api_token(u, "old", "h-old", None, Some(now() - 1)).unwrap();
+        assert!(db.create_api_token(u, "ci", "h2", None, None).unwrap_err().to_string().contains("already have"));
+        assert!(db.create_api_token(other, "ci", "h3", None, None).is_ok(), "names are per user");
+
+        let (user, token) = db.user_for_api_token("h-one").unwrap().unwrap();
+        assert_eq!((user.username.as_str(), token.project_id, token.last_used_at), ("admin", Some(p), None));
+        assert!(db.user_for_api_token("h-one").unwrap().unwrap().1.last_used_at.is_some());
+        assert!(db.user_for_api_token("h-old").unwrap().is_none(), "expired");
+        assert!(db.user_for_api_token("nope").unwrap().is_none());
+
+        assert_eq!(db.delete_api_token(other, all).unwrap(), None, "someone else's token");
+        assert_eq!(db.delete_api_token(u, all).unwrap().as_deref(), Some("ci"));
+        assert!(db.user_for_api_token("h-all").unwrap().is_none());
+
+        db.delete_project(p).unwrap();
+        assert!(db.user_for_api_token("h-one").unwrap().is_none(), "never widened to every project");
+        assert_eq!(db.api_tokens(u).unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["old"]);
     }
 
     #[test]
