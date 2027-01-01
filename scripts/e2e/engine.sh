@@ -19,9 +19,10 @@ VICTIM=/srv/rhinoserve-e2e-victim
 PORT="${PORT:-18380}"
 PPORT="${PPORT:-19380}"
 DPORT="${DPORT:-18880}" # the stand-in for api.doppler.com
+SSHPORT="${SSHPORT:-18822}"
 BASE="http://127.0.0.1:$PORT"
 JAR="$WORK/cookies.txt"
-SERVER_PID="" DOP_PID="" ATTACK_PID="" LOOP_PID=""
+SERVER_PID="" DOP_PID="" ATTACK_PID="" LOOP_PID="" SSHD_PID="" PAGE_PID=""
 BUILD_TIMEOUT=600
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
@@ -54,7 +55,7 @@ clean_machine() {
   rm -rf "$DATA" "$FULL" "$VICTIM" /srv/rhinoserve-e2e-attack.py
 }
 cleanup() {
-  for pid in $SERVER_PID $DOP_PID $ATTACK_PID $LOOP_PID; do kill "$pid" 2>/dev/null || true; done
+  for pid in $SERVER_PID $DOP_PID $ATTACK_PID $LOOP_PID $SSHD_PID $PAGE_PID; do kill "$pid" 2>/dev/null || true; done
   clean_machine
   rm -rf "$WORK"
 }
@@ -66,10 +67,44 @@ api()  { curl -sS -b "$JAR" "$BASE$1"; }
 post() { curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -X POST "$@"; }
 via()  { curl -s -m 10 -H "Host: $1.localhost" "http://127.0.0.1:$PPORT$2"; }
 
+# Stand-ins for system commands, to have them slow, refuse, or answer as they do while the machine
+# shuts down. Each does the real thing unless its flag file is there.
+mkdir "$WORK/bin" "$WORK/flags"
+cat >"$WORK/bin/systemctl" <<SH
+#!/bin/sh
+F="$WORK/flags"
+case "\$1 \$2" in
+  "is-system-running "*) [ -e "\$F/shutting-down" ] && { echo stopping; exit 1; } ;;
+  "stop rhinoserve-build-"*) [ -e "\$F/stop-fails" ] && { echo "Failed to stop \$2: Connection timed out" >&2; exit 1; } ;;
+  "stop rhinoserve-"[0-9]*)
+    # A start request that reaches systemd only after the first stop, when its variables are gone.
+    if [ -e "\$F/late-start" ]; then
+      rm "\$F/late-start"; /usr/bin/systemctl "\$@"
+      unit="\${2%.service}"
+      /usr/bin/systemd-run --quiet --collect --unit="\$unit" -p Restart=on-failure -p RestartSec=2 -p EnvironmentFile=/nonexistent /bin/sleep 60
+      exit 0
+    fi ;;
+esac
+exec /usr/bin/systemctl "\$@"
+SH
+cat >"$WORK/bin/systemd-run" <<SH
+#!/bin/sh
+case "\$*" in *" --unit=rhinoserve-"[0-9]*) [ -e "$WORK/flags/slow-start" ] && sleep 3 ;; esac
+exec /usr/bin/systemd-run "\$@"
+SH
+cat >"$WORK/bin/userdel" <<SH
+#!/bin/sh
+[ -e "$WORK/flags/userdel-fails" ] && { echo "userdel: cannot lock /etc/passwd; try again later." >&2; exit 1; }
+exec /usr/sbin/userdel "\$@"
+SH
+chmod +x "$WORK"/bin/*
+
 start_server() { # data-dir
-  RHINOSERVE_DOPPLER_API="http://127.0.0.1:$DPORT" RHINOSERVE_BUILD_MEMORY_MB=256 RHINOSERVE_BUILD_TIMEOUT_SECS="$BUILD_TIMEOUT" \
-    "$BIN" --data-dir "$1" serve --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --poll-interval 0 --no-repos-dir \
-    >>"$WORK/server.log" 2>&1 &
+  # 1024 open files is what a service gets from systemd.
+  (ulimit -Sn 1024
+  PATH="$WORK/bin:$PATH" RHINOSERVE_DOPPLER_API="http://127.0.0.1:$DPORT" RHINOSERVE_BUILD_MEMORY_MB=256 RHINOSERVE_BUILD_TIMEOUT_SECS="$BUILD_TIMEOUT" \
+    exec "$BIN" --data-dir "$1" serve --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --poll-interval 0 --no-repos-dir \
+    >>"$WORK/server.log" 2>&1) &
   SERVER_PID=$!
   for _ in $(seq 1 100); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && return; sleep 0.1; done
   fail "the server did not start"
@@ -94,7 +129,7 @@ create() { # name -> project id. A small web app with a build script that does n
 [app]
 start = "python3 server.py"
 [build]
-commands = ["sh -e build.sh", 'X=shell; [ "${X}" = shell ] && [ "$$" -gt 1 ]']
+commands = ["sh -e build.sh", 'X=shell; [ "${X}" = shell ] && [ "$$" -gt 1 ]', 'if [ -e wants-scratch ]; then [ -e "$TMPDIR/scratch" ]; fi']
 TOML
   build_with "$1" </dev/null
   post -d "name=$1&repo_url=$WORK/$1&branch=main" "$BASE/projects" >/dev/null
@@ -119,6 +154,11 @@ says() { # description deploy text: the deploy's error contains it
   local error; error=$(error_of "$2")
   if has "$3" <<<"$error"; then pass "$1"; else say_failed "$1. It says: $error"; fi
 }
+went_live() { # like goes_live, for `check`
+  wait_status "$1" live failed
+  [ "$(status_of "$1")" = live ] || { echo "    deploy $1: $(error_of "$1")"; return 1; }
+}
+no_process() { ! pgrep -x -f "$1" >/dev/null; } # its whole command line
 goes_live() { wait_status "$1" live failed; [ "$(status_of "$1")" = live ] || fail "deploy $1: $(error_of "$1")"; }
 soon() { # command: true within 20 seconds
   for _ in $(seq 1 100); do "$@" && return; sleep 0.2; done
@@ -146,7 +186,7 @@ if os.fork() == 0:
 sleep 0.5'
 
 cat >"$WORK/server.py" <<'PY'
-import http.server, json, os
+import http.server, json, os, socket, time
 
 def eat():
     hog = []
@@ -161,12 +201,16 @@ class H(http.server.BaseHTTPRequestHandler):
         body = 'ok\n'
         if self.path == '/env':
             body = json.dumps(dict(os.environ))
+        elif self.path == '/dns':
+            body = socket.getaddrinfo('github.com', 443)[0][4][0]
         elif self.path == '/build-env':
             body = open('build-env.json').read()
         self.send_response(200); self.end_headers(); self.wfile.write(body.encode())
 
 if os.path.exists('eat-at-start'):
     eat()
+if os.path.exists('sleep-at-start'):
+    time.sleep(60)
 http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()
 PY
 
@@ -181,18 +225,23 @@ pgrep -u "$(id -u)" -x sleep >/dev/null || { echo "the leftovers did not start";
 # Things build tools do that the sandbox of an app would not allow.
 grep -q MemTotal /proc/meminfo
 python3 -c 'import socket; socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0).close()'
-touch "$TMPDIR/scratch"
 [ "$TMPDIR" = "$HOME/tmp" ]
+[ ! -e "$TMPDIR/scratch" ] || { echo "temporary files of the last build are still there"; exit 1; }
+touch "$TMPDIR/scratch"
 # And what it must not.
 [ "$(id -u)" != 0 ]
 if touch "$HOME/../nope" 2>/dev/null; then echo "wrote outside the release and the home"; exit 1; fi
 SH
-} | build_with app-a
+} >"$WORK/first-build.sh"
+touch "$WORK/app-a/wants-scratch"
+build_with app-a <"$WORK/first-build.sh"
 D=$(deploy "$A"); goes_live "$D"
 check "processes that left the build's session and ignore SIGTERM are gone" no_sleepers "$A"
 check "the build's unit is gone" unit_gone "$D"
 check "and so is the file with its variables" no_build_env
 check "the app itself runs" has ok <<<"$(via app-a /)"
+D=$(deploy "$A"); check "the next build starts without the temporary files of the last one" went_live "$D"
+rm "$WORK/app-a/wants-scratch"
 build_with app-a <<<"$LEAVE_BEHIND
 exit 3"
 D2=$(deploy "$A"); wait_status "$D2" failed
@@ -232,6 +281,94 @@ ATTACK_PID=""; rm -f /srv/rhinoserve-e2e-attack.py
 check "files outside the release kept their owner and mode" [ "$(stat -c '%U %a' "$VICTIM/secret") $(stat -c %U "$VICTIM")" = "root 600 root" ]
 check "the release itself belongs to the project" [ "$(stat -c %U "$DATA/projects/$A/releases/$D" "$DATA/projects/$A/releases/$D/many/1" | sort -u)" = "sv-$A" ]
 
+echo "nothing outside its unit runs things for a build"
+W=$(create ways-out)
+cat >"$WORK/ways-out/sockets.py" <<'PY'
+import os, socket, stat
+def probe(address, name):
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
+        s = socket.socket(socket.AF_UNIX, kind)
+        s.settimeout(1)
+        try:
+            s.connect(address)
+            print('reachable:', name)
+            return
+        except OSError:
+            pass
+        finally:
+            s.close()
+for top in ('/run', '/var', '/tmp', '/dev', '/srv'):
+    for folder, _, files in os.walk(top):
+        for path in (os.path.join(folder, f) for f in files):
+            try:
+                if stat.S_ISSOCK(os.lstat(path).st_mode):
+                    probe(path, path)
+            except OSError:
+                pass
+for name in sorted({line.split()[-1] for line in open('/proc/net/unix')}):
+    if name.startswith('@'):
+        probe('\0' + name[1:], name)
+PY
+# A service of the user's own, for the systemd that lingering or a login would start for it.
+cat >"$WORK/plant.sh" <<'SH'
+U="$HOME/.config/systemd/user"
+mkdir -p "$U/default.target.wants"
+cat >"$U/escaped.service" <<'UNIT'
+[Service]
+ExecStart=/bin/sh -c 'touch %h/escaped; exec sleep 7777'
+UNIT
+ln -sf ../escaped.service "$U/default.target.wants/escaped.service"
+SH
+escaped() { [ -e "$DATA/projects/$W/home/escaped" ] || sleepers "$W"; }
+stays_in() { sleep 6; ! escaped; }
+tell() { # what the build saw, and where the process that got out runs
+  build_log "$W" "$1" | grep -E '^(reachable|dns|linger|bus|ssh|login):' | sed 's/^/    /' || true
+  local pid; pid=$(pgrep -u "sv-$W" -x sleep | head -1) || return 0
+  echo "    it runs in $(cat "/proc/$pid/cgroup"), MemoryMax=$(systemctl show -p MemoryMax --value "user@$(id -u "sv-$W").service")"
+}
+tidy() {
+  rm -f "/var/lib/systemd/linger/sv-$W"
+  systemctl stop "user@$(id -u "sv-$W").service" 2>/dev/null || true
+  pkill -KILL -u "sv-$W" -x sleep 2>/dev/null || true
+  rm -f "$DATA/projects/$W/home/escaped"
+}
+{ cat "$WORK/plant.sh"
+  cat <<'SH'
+echo "dns: $(readlink -f /etc/resolv.conf) $(getent ahostsv4 github.com | head -1)"
+echo "linger: $(loginctl enable-linger "$(id -un)" 2>&1) ($?)"
+echo "bus: $(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb "$(id -u)" true false 2>&1) ($?)"
+python3 sockets.py
+SH
+} | build_with ways-out
+D=$(deploy "$W"); goes_live "$D"
+check "a build cannot have logind keep its user's processes running" stays_in
+tell "$D"
+REACHABLE=$(build_log "$W" "$D" | grep '^reachable: ' | grep -v -E '^reachable: /run/systemd/(journal|resolve)/' || true)
+check "the only sockets it can connect to are for logging and DNS" [ -z "$REACHABLE" ]
+check "a build can look up names" has '.' <<<"$(build_log "$W" "$D" | grep '^dns: ' | cut -d' ' -f3-)"
+check "and so can an app" has '.' <<<"$(via ways-out /dns)"
+tidy
+# The machine's own SSH server, with its own settings.
+[ -x /usr/sbin/sshd ] || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server >/dev/null 2>&1
+mkdir -p /run/sshd; ssh-keygen -q -t ed25519 -N '' -f "$WORK/hostkey"
+/usr/sbin/sshd -D -e -p "$SSHPORT" -h "$WORK/hostkey" -o ListenAddress=127.0.0.1 -o PidFile=none 2>"$WORK/sshd.log" & SSHD_PID=$!
+{ cat "$WORK/plant.sh"
+  echo "SSHPORT=$SSHPORT"
+  cat <<'SH'
+mkdir -p "$HOME/.ssh"; rm -f "$HOME/.ssh/key"
+ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/key"
+cp "$HOME/.ssh/key.pub" "$HOME/.ssh/authorized_keys"
+code=0
+timeout 8 ssh -N -i "$HOME/.ssh/key" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$SSHPORT" "$(id -un)@127.0.0.1" || code=$?
+echo "ssh: ended with $code (124: it was logged in until the time was up)"
+SH
+} | build_with ways-out
+D=$(deploy "$W"); goes_live "$D"
+check "it cannot log in over SSH with a key it made itself" has 'ssh: ended with 255' <<<"$(build_log "$W" "$D")"
+check "and so not get anything started that way" stays_in
+tell "$D"; grep -i -E 'accepted|expired|denied|session|account' "$WORK/sshd.log" | head -5 | sed 's/^/    /' || true
+kill "$SSHD_PID"; SSHD_PID=""; tidy
+
 echo "memory"
 check "a new project's app is limited to 512 MB" [ "$(systemctl show -p MemoryMax --value "rhinoserve-$D")" = $((512 * 1024 * 1024)) ]
 B=$(create app-b)
@@ -241,20 +378,20 @@ build_with app-b <<<"python3 -c 'hog = [b\"x\" * (8 << 20) for _ in range(400)]'
 LOOP_PID=$!
 D=$(deploy "$B"); wait_status "$D" failed
 kill "$LOOP_PID"; LOOP_PID=""
-says "a build over its limit fails and says so" "$D" 'ran out of memory: a build on this server may use 256 MB'
+says "a build over its limit fails and says so" "$D" 'Either it reached the 256 MB a build may use on this server, or the server itself had none left'
 says "and what to do about it" "$D" '--build-memory-mb'
 check "meanwhile another app kept answering ($(wc -l <"$WORK/codes") requests)" [ "$(sort -u "$WORK/codes")" = 200 ]
 build_with app-b </dev/null
 touch "$WORK/app-b/eat-at-start"; commit app-b
 set_memory "$B" 64
 D=$(deploy "$B"); wait_status "$D" failed
-says "an app that runs out while starting says so, with its limit" "$D" 'the app ran out of memory. Its limit is 64 MB'
+says "an app that runs out while starting says so, with its limit" "$D" 'the app ran out of memory. Either it reached its limit of 64 MB, or the server itself had none left'
 says "a first deploy does not claim an older release is live" "$D" 'no live release yet'
 rm "$WORK/app-b/eat-at-start"; commit app-b
 D=$(deploy "$B"); goes_live "$D"
 check "the limit from the settings is in force" [ "$(systemctl show -p MemoryMax --value "rhinoserve-$D")" = $((64 * 1024 * 1024)) ]
 via app-b /eat >/dev/null || true
-explained() { has '[rhinoserve] the app ran out of memory and was stopped. Its limit is 64 MB' <"$DATA/projects/$B/logs/app-$D.log"; }
+explained() { has '[rhinoserve] the app ran out of memory and was stopped. Either it reached its limit of 64 MB, or the server itself had none left' <"$DATA/projects/$B/logs/app-$D.log"; }
 answers() { via app-b / | has ok; }
 check "a live app that runs out has it explained in its log" soon explained
 check "and comes back by itself" soon answers
@@ -287,6 +424,28 @@ check "the live release was not disturbed" answers
 goes_live "$QUEUED"; pass "the waiting deploy gets its turn"
 check "no variables of a build are left on disk" no_build_env
 
+touch "$WORK/flags/stop-fails"
+SLOW=$(deploy "$B"); wait_status "$SLOW" building; soon sleepers "$B" || fail "the slow build did not start"
+ANSWER=$(curl -s -b "$JAR" -X POST "$BASE/projects/$B/deploys/$SLOW/cancel")
+check "a build that systemd does not stop is not passed off as cancelled" has 'could not be stopped' <<<"$ANSWER"
+check "its log says so too" has 'could not be stopped' <<<"$(build_log "$B" "$SLOW")"
+rm "$WORK/flags/stop-fails"; systemctl stop 'rhinoserve-build-*.service'; systemctl reset-failed 'rhinoserve-build-*.service' 2>/dev/null || true
+
+app_gone() { [ -z "$(systemctl list-units --all --plain --no-legend "rhinoserve-$1.service")" ]; }
+# The request to start an app can be on its way to systemd when the deploy is cancelled: not sent yet
+# (slow-start), or sent and carried out right after the first stop (late-start).
+touch "$WORK/app-a/sleep-at-start"; build_with app-a <<<'true'
+for late in slow-start late-start; do
+  [ "$late" = late-start ] || touch "$WORK/flags/slow-start"
+  D=$(deploy "$A"); wait_status "$D" starting; sleep 1
+  [ "$late" = slow-start ] || touch "$WORK/flags/late-start"
+  post "$BASE/projects/$A/deploys/$D/cancel" >/dev/null
+  sleep 5; rm -f "$WORK/flags/"*
+  check "an app is not started once its deploy is cancelled ($late)" app_gone "$D"
+  systemctl stop "rhinoserve-$D.service" 2>/dev/null || true
+done
+rm "$WORK/app-a/sleep-at-start"; commit app-a
+
 for signal in KILL TERM; do
   SLOW=$(deploy "$B"); wait_status "$SLOW" building; soon sleepers "$B" || fail "the slow build did not start"
   QUEUED=$(deploy "$A"); soon waits || fail "the second deploy does not wait"
@@ -300,6 +459,28 @@ for signal in KILL TERM; do
   goes_live "$QUEUED"; pass "SIG$signal: the waiting deploy ran after the restart"
 done
 check "apps kept running through it" answers
+
+# An open page keeps the server going for five more seconds, in which the build at work ends.
+build_with app-b <<<'sleep 3'; build_with app-a <<<'sleep 4'
+curl -sN -b "$JAR" "$BASE/projects/$B/logs/stream" >/dev/null & PAGE_PID=$!
+SLOW=$(deploy "$B"); wait_status "$SLOW" building
+QUEUED=$(deploy "$A"); soon waits || fail "the second deploy does not wait"
+SECONDS=0; stop_server TERM; PAGE_PID=""
+check "(precondition) it took a while to stop ($SECONDS s)" [ "$SECONDS" -ge 4 ]
+start_server "$DATA"
+check "a deploy that waits while rhinoserve stops is kept for the next start" went_live "$QUEUED"
+# While the machine shuts down systemd ends builds itself, and starts nothing new.
+build_with app-b <<<'sleep 9999'
+SLOW=$(deploy "$B"); wait_status "$SLOW" building; soon sleepers "$B" || fail "the slow build did not start"
+QUEUED=$(deploy "$A"); soon waits || fail "the second deploy does not wait"
+touch "$WORK/flags/shutting-down"
+systemctl kill --signal=KILL "rhinoserve-build-$SLOW.service"; sleep 2
+check "a build ended by a shutdown is not blamed, and the next one is not begun" [ "$(status_of "$SLOW") $(status_of "$QUEUED")" = "building queued" ]
+stop_server TERM; rm "$WORK/flags/shutting-down"; start_server "$DATA"
+says "after the reboot it says what happened" "$SLOW" 'Rhino Serve was restarted while this deploy was building'
+check "and the waiting deploy runs" went_live "$QUEUED"
+build_with app-b <<<"$LEAVE_BEHIND
+sleep 9999"
 
 echo "time and log limits"
 stop_server TERM; BUILD_TIMEOUT=5; start_server "$DATA"
@@ -356,15 +537,48 @@ check "the app gets a multi-line key, quotes, backslashes, \$ and # unchanged" i
 check "and so does the build" intact /build-env
 check "only root can read the file they are in" [ "$(stat -c '%U %a' "$DATA/env/$D.env" "$DATA/env" | tr '\n' ' ')" = "root 600 root 700 " ]
 
-echo "a user that cannot be removed is reported"
-setpriv --reuid "$(id -u "sv-$S")" --regid "$(id -g "sv-$S")" --clear-groups sleep 300 & HOLD=$!
-sleep 0.3
-post "$BASE/projects/$S/delete" >/dev/null
-kill "$HOLD" 2>/dev/null || true
-check "the audit log says the project's user is still there" has "deleted, but not completely: removing the system user sv-$S" <<<"$(api '/api/v1/audit?limit=20')"
-post "$BASE/projects/$B/delete" >/dev/null
+echo "deleting a project, and what the next one finds"
 gone() { ! id "$1" >/dev/null 2>&1; }
-check "normally it is removed" gone "sv-$B"
+no_files() { [ ! -e "$DATA/projects/$1" ]; }
+as_project() { local id="$1"; shift; setpriv --reuid "$(id -u "sv-$id")" --regid "$(id -g "sv-$id")" --clear-groups "$@"; }
+touch "$WORK/flags/userdel-fails"
+post "$BASE/projects/$S/delete" >/dev/null
+rm "$WORK/flags/userdel-fails"
+check "a user that cannot be removed is reported in the audit log" has "deleted, but not completely: removing the system user sv-$S" <<<"$(api '/api/v1/audit?limit=20')"
+check "its files are gone all the same" no_files "$S"
+as_project "$B" sleep 7777 & sleep 0.3
+post "$BASE/projects/$B/delete" >/dev/null
+check "a process its user still had is ended" no_process 'sleep 7777'
+check "the user is removed" gone "sv-$B"
+check "and its files" no_files "$B"
+
+Z=$(create deep)
+cat >"$WORK/deep/nest.py" <<'PY'
+import os
+for top in (os.getcwd(), os.environ['HOME']):
+    os.chdir(top)
+    for _ in range(1500):
+        os.mkdir('d'); os.chdir('d')
+PY
+build_with deep <<<'python3 nest.py; echo token >"$HOME/.npmrc"; exit 3'
+D=$(deploy "$Z"); wait_status "$D" failed
+check "a failed build that nests 1,500 directories leaves no files" soon no_release "$Z" "$D"
+post "$BASE/projects/$Z/delete" >/dev/null
+check "its project can be deleted" no_files "$Z"
+check "with its user" gone "sv-$Z"
+
+# What an unfinished deletion, or one by an older version, can leave behind.
+userdel "sv-$Z" 2>/dev/null || true; rm -rf "$DATA/projects/$Z"
+useradd --system --user-group --no-create-home --home-dir "$DATA/projects/$Z/home" --shell /usr/sbin/nologin "sv-$Z"
+mkdir -p "$DATA/projects/$Z/home" "$DATA/projects/$Z/logs"; echo token >"$DATA/projects/$Z/home/.npmrc"; echo old >"$DATA/projects/$Z/logs/build-1.log"
+chown -R "sv-$Z:sv-$Z" "$DATA/projects/$Z/home"
+as_project "$Z" sleep 7777 & sleep 0.3
+N=$(create newcomer)
+check "(precondition) a new project gets the number of the one deleted last" [ "$N" = "$Z" ]
+check "it gets none of its files" no_files "$N"
+check "nor its user" gone "sv-$N"
+check "nor its processes" no_process 'sleep 7777'
+D=$(deploy "$N"); check "and it works" went_live "$D"
 
 echo "a full disk"
 stop_server TERM
