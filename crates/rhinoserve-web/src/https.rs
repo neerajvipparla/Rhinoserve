@@ -199,13 +199,15 @@ const SYSTEMD_SOCKET: &str = "/run/rhinoserve-caddy/admin.sock";
 
 /// The service that runs Caddy. A throw-away user, no privileges but binding low ports, its own
 /// state directory for certificates and runtime directory for the control socket, and a read-only
-/// view of the rest of the system.
+/// view of the rest of the system. No start limit: `RestartSec` already spaces out automatic
+/// restarts, so the limit would only refuse the start someone asks for after fixing a problem.
 pub fn unit_file(bin: &str, caddyfile: &str) -> String {
     format!(
         "[Unit]\n\
          Description=Caddy, HTTPS in front of Rhino Serve (managed by Rhino Serve; do not edit)\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         StartLimitIntervalSec=0\n\
          \n\
          [Service]\n\
          Type=exec\n\
@@ -1434,6 +1436,7 @@ mod tests {
             "ProtectHome=yes",
             "Restart=on-failure",
             "WantedBy=multi-user.target",
+            "\nStartLimitIntervalSec=0\n\n[Service]\n",
         ] {
             assert!(u.contains(expected), "missing {expected}:\n{u}");
         }

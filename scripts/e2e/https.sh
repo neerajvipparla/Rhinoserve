@@ -223,6 +223,8 @@ for _ in $(seq 1 20); do [ -n "$(owner_of 2019)" ] && break; sleep 0.5; done
 [ "$(owner_of 2019)" = caddy ] || fail "could not set up the old situation"
 start_server; https_back
 [ -z "$(owner_of 2019)" ] && [ -S "$SOCK" ] && pass "the open control port is gone" || fail "Caddy still listens on port 2019"
+for _ in $(seq 1 7); do systemctl restart "$UNIT" || fail "systemd refuses to start Caddy after a few starts in a row"; done
+pass "systemd starts Caddy however often it is asked to"
 
 echo
 echo "all HTTPS checks passed"
