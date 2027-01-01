@@ -741,7 +741,8 @@ curl -s -N --max-time 40 -b "$JAR" "$BASE/projects/$NID/logs/stream" >"$WORK/sse
 SSE2=$!
 sleep 1
 via node.localhost "/spam?3" >/dev/null
-for _ in $(seq 1 40); do [ -f "$LOGF.1" ] && break; sleep 0.5; done
+# A check can come while the app is still writing; what is written after it is for the next one.
+for _ in $(seq 1 40); do [ -f "$LOGF.1" ] && [ "$(wc -c <"$LOGF")" -lt 1048576 ] && break; sleep 0.5; done
 [ -f "$LOGF.1" ] && pass "a 3 MB log was rotated aside" || fail "log was not rotated"
 sz=$(wc -c <"$LOGF" | tr -d ' ')
 [ "$sz" -lt 1048576 ] && pass "the live log is back under the limit ($sz bytes); the last quarter was kept in .1 ($(wc -c <"$LOGF.1" | tr -d ' ') bytes)" || fail "live log still $sz bytes"
