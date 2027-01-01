@@ -146,12 +146,13 @@ for _ in range(3):
     ts = [threading.Thread(target=sign_in, args=(i,)) for i in range(100)]
     [t.start() for t in ts]; go.set(); [t.join() for t in ts]
 done.set(); w.join()
+after = rss()
 status = f"/proc/{pid}/status"
 if os.path.exists(status):  # exact on Linux
     peak = next(int(l.split()[1]) / 1024 for l in open(status) if l.startswith("VmHWM"))
 count = collections.Counter(s for s, _ in results)
 refused = max(t for s, t in results if s == 503)
-print(f"  300 sign-ins, 100 at a time: {dict(count)}; slowest refusal {refused:.2f} s; memory {idle:.0f} MB before, {peak:.0f} MB at most")
+print(f"  300 sign-ins, 100 at a time: {dict(count)}; slowest refusal {refused:.2f} s; memory {idle:.0f} MB before, {peak:.0f} MB at most, {after:.0f} MB after")
 sys.exit(not (set(count) == {401, 503} and peak < 50 and refused < 2))
 PY
 pass "100 sign-ins at once stay under 50 MB, and those that do not fit are refused quickly"
