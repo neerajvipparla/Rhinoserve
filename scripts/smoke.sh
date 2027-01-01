@@ -651,7 +651,7 @@ out=$(pp_post -d "port=$XPORT")
 port_open "$XPORT" && pass "the port is really listening on the machine" || fail "nothing listens on $XPORT"
 direct "$XPORT" / | has 'port v1' && pass "requests by IP and port (any host) reach the project's live release" || fail "public port does not serve the project"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: some.unrelated.name' "http://127.0.0.1:$XPORT/")" = 200 ] && pass "whatever Host a client sends, it goes to this project" || fail "host header changed the routing"
-api "/projects/$PRJ" | has "Also at" && api "/projects/$PRJ" | has ":$XPORT" && pass "the project page links to it" || fail "project page does not show the public port"
+api "/projects/$PRJ" | has "Live at" && api "/projects/$PRJ" | has ":$XPORT" && pass "the project page links to it" || fail "project page does not show the public port"
 api "/api/v1/projects" | has "public_port" && pass "(the API lists it)" || true
 
 # Another project cannot take the same port; a port something else holds is refused and the old one kept.
@@ -925,7 +925,7 @@ out=$(page /); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'node-app' && ech
   && echo "$out" | has "http://node.localhost:$PPORT" && echo "$out" | has 'rel="icon"' \
   && pass "dashboard lists the projects, links their domains, and declares a favicon" || fail "dashboard page wrong"
 out=$(page "/projects/$NID"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'Deploy main' && echo "$out" | has 'GREETING=hello world' \
-  && echo "$out" | has 'node.localhost' && echo "$out" | has "Served at" && echo "$out" | has "Roll back" \
+  && echo "$out" | has 'node.localhost' && echo "$out" | has "Live at" && echo "$out" | has "Roll back" \
   && pass "project page shows deploys, variables, domains and a rollback button" || fail "project page wrong"
 out=$(page "/projects/$NID/deploys/$D3"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'EventSource' \
   && pass "deploy page renders" || fail "deploy page wrong"

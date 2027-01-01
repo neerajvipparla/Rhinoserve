@@ -1804,6 +1804,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pages_link_to_where_visitors_reach_the_app_and_never_to_its_internal_port() {
+        let state = crate::state::test_state_with_proxy("127.0.0.1:8000".parse().unwrap());
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        let user = state.db.user_for_session("tok").unwrap().unwrap();
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        let deploy = state.db.create_deploy(id, "main", "manual").unwrap();
+        state.db.set_deploy_process(deploy, 41234, None).unwrap();
+        state.db.promote_deploy(id, deploy).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("dash.example.com:8080"));
+        let body = |r: Response| async move { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() };
+        let pages = || async {
+            let page = project_page(State(state.clone()), AuthUser(user.clone()), Path(id), Query(RoutesQuery { routes: None }), headers.clone()).await;
+            let list = dashboard(State(state.clone()), AuthUser(user.clone()), headers.clone()).await;
+            let pages = (body(page.ok().unwrap()).await, body(list.ok().unwrap()).await);
+            assert!(!pages.0.contains(":41234\"") && !pages.1.contains(":41234"), "no link to the internal port");
+            pages
+        };
+
+        let (page, list) = pages().await;
+        assert!(page.contains("no domain is set and no public port is open") && !page.contains("Live at"), "{page}");
+        assert!(list.contains("no domain yet"));
+
+        let port = crate::state::test_port();
+        crate::ports::change(&state, id, Some(port)).await.unwrap();
+        let (page, list) = pages().await;
+        assert!(page.contains(&format!("Live at <a href=\"http://dash.example.com:{port}\"")), "{page}");
+        assert!(list.contains(&format!("href=\"http://dash.example.com:{port}\"")));
+
+        // A domain comes first; everything else is listed after it.
+        state.db.set_project_domains(id, &["api.example.com".into(), "www.example.com".into()]).unwrap();
+        let (page, list) = pages().await;
+        assert!(page.contains("Live at <a href=\"http://api.example.com:8000\""), "{page}");
+        assert!(page.contains("Also at <a href=\"http://www.example.com:8000\"") && page.contains(&format!("Also at <a href=\"http://dash.example.com:{port}\"")));
+        assert!(list.contains("href=\"http://api.example.com:8000\""));
+    }
+
+    #[tokio::test]
     async fn the_public_port_form_needs_the_proxy() {
         let state = crate::state::test_state(); // proxy off
         let uid = state.db.create_user("admin", "h").unwrap();
