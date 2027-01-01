@@ -807,6 +807,20 @@ mod tests {
         assert!(why.contains("Check the port"), "{why}");
     }
 
+    #[tokio::test]
+    async fn a_check_signs_in_to_a_real_server_and_tells_a_wrong_database_from_a_right_one() {
+        let Ok(url) = std::env::var("RHINOSERVE_TEST_DATABASE_URL") else {
+            eprintln!("skipped: set RHINOSERVE_TEST_DATABASE_URL to check a real PostgreSQL server");
+            return;
+        };
+        let limit = Duration::from_secs(10);
+        assert_eq!(PgCheck::parse(&url).unwrap().run(limit, |_| true).await, Ok(()));
+        let (server, options) = url.rsplit_once('/').unwrap();
+        let options = options.split_once('?').map_or("", |(_, o)| o);
+        let why = PgCheck::parse(&format!("{server}/no_such_database?{options}")).unwrap().run(limit, |_| true).await.unwrap_err();
+        assert!(why.contains("no database of that name"), "{why}");
+    }
+
     /// The time limit covers every step, because a server can stop answering at any of them.
     #[tokio::test]
     async fn a_check_ends_in_time_when_the_server_goes_silent() {
