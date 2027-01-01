@@ -86,8 +86,9 @@ pub async fn github(State(state): State<AppState>, ClientIp(ip): ClientIp, Path(
         return refused();
     }
     // A preview has no webhook of its own (hooks belong to the parent), and an empty secret is no
-    // secret: anyone can sign with it.
-    let project = match state.db.get_project(id) {
+    // secret: anyone can sign with it. Nor is one that cannot be read; that other secrets of the
+    // project cannot be is only said once the signature is right.
+    let project = match state.db.find_project(id) {
         Ok(p) => p.filter(|p| p.parent_id.is_none() && p.webhook_secret.as_deref().is_some_and(|s| !s.is_empty())),
         Err(e) => {
             tracing::error!("webhook lookup: {e:#}");
@@ -113,6 +114,10 @@ pub async fn github(State(state): State<AppState>, ClientIp(ip): ClientIp, Path(
     let secret = project.as_ref().and_then(|p| p.webhook_secret.as_deref());
     let signed = verify_webhook(secret.unwrap_or("none"), &body, signature);
     let Some(project) = project.filter(|_| signed) else { return refused() };
+    if let Err(e) = project.secrets_ok() {
+        tracing::error!("{}: webhook: {e}", project.name);
+        return reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "something stored for this project is damaged; see the project page" }));
+    }
 
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     if !content_type.starts_with("application/json") {
@@ -267,6 +272,15 @@ mod tests {
                 assert_eq!(post(&state, id, malformed, Body::from(&body[..])).await, refusal, "{malformed:?}");
             }
         }
+        // A secret that cannot be read is nobody's business either. Who knows the webhook's own is told.
+        let (no_secret, no_env) = (new("no-secret", Some("s3cret")), new("no-env", Some("s3cret")));
+        for (id, column) in [(no_secret, "webhook_secret"), (no_env, "env")] {
+            state.db.with(|c| Ok(c.execute(&format!("UPDATE projects SET {column} = 'rhs:v1:00' WHERE id = ?1"), [id])?)).unwrap();
+            assert_eq!(post(&state, id, Some(&wrong), Body::from(&body[..])).await, refusal, "{column}");
+        }
+        assert_eq!(post(&state, no_secret, Some(&right), Body::from(&body[..])).await, refusal);
+        assert_eq!(post(&state, no_env, Some(&right), Body::from(&body[..])).await.0, 500);
+
         // Over the size limit, too.
         for id in [good, unknown] {
             let big = Body::from(vec![b' '; MAX_BODY + 1]);

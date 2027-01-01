@@ -8,5 +8,6 @@ pub mod pg;
 pub mod sql;
 pub mod models;
 pub mod paths;
+pub mod secrets;
 pub mod store;
 pub mod util;

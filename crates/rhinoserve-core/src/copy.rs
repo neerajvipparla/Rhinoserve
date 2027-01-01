@@ -9,7 +9,8 @@ use anyhow::{Result, bail};
 /// listed rather than discovered so the two databases cannot disagree about their order; the
 /// schema-parity test and the copy tests keep this list honest.
 pub const TABLES: &[(&str, &[&str], &str)] = &[
-    ("users", &["id", "username", "password_hash", "created_at"], "id"),
+    ("users", &["id", "username", "password_hash", "created_at", "totp_secret", "totp_last_step"], "id"),
+    ("recovery_codes", &["user_id", "code_hash"], "user_id, code_hash"),
     ("sessions", &["token_hash", "user_id", "created_at", "expires_at"], "token_hash"),
     (
         "projects",
@@ -18,6 +19,11 @@ pub const TABLES: &[(&str, &[&str], &str)] = &[
             "parent_id", "previews_enabled", "preview_domain", "max_previews", "preview_env", "preview_inherit_env",
             "doppler_token", "doppler_preview_token", "install_command", "build_commands", "start_command", "health_path", "public_port", "memory_limit_mb",
         ],
+        "id",
+    ),
+    (
+        "api_tokens",
+        &["id", "user_id", "name", "token_hash", "project_id", "created_at", "expires_at", "last_used_at"],
         "id",
     ),
     (
@@ -52,6 +58,9 @@ pub const TABLES: &[(&str, &[&str], &str)] = &[
 ];
 
 /// Copy all rows from `src` to `dst` in one transaction. Returns how many rows each table got.
+///
+/// Encrypted values are copied as they are stored. They are bound to their table, column and row,
+/// all of which stay the same, so the destination needs the same secret key file and nothing else.
 pub fn copy_all(src: &Db, dst: &Db) -> Result<Vec<(&'static str, usize)>> {
     for (table, _, _) in TABLES {
         let n: i64 = dst.with(|c| Ok(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |r| r.get(0))?))?;
@@ -111,6 +120,9 @@ mod tests {
         db.promote_deploy(p, d).unwrap();
         db.set_project_domains(p, &["api.example.com".into()]).unwrap();
         db.set_webhook_secret(p, "s3cret").unwrap();
+        db.set_setting("alert_webhook_url", "https://hooks.example/x").unwrap();
+        db.enable_two_factor(u, "hash", "3132333435363738393031323334353637383930", 7, &["c1".into(), "c2".into()], "tok").unwrap();
+        db.create_api_token(u, "hash", "ci", "hash-of-token", Some(p), None).unwrap();
         db.audit("admin", "1.2.3.4", "login", "", "").unwrap();
         db.record_check(p, true, Some(200), Some(12)).unwrap();
         db.record_check(pv, false, None, None).unwrap();
@@ -147,6 +159,10 @@ mod tests {
         assert_eq!(counts.len(), TABLES.len());
         assert_eq!(snapshot(&src), snapshot(&dst), "every table is identical after the copy");
         assert!(counts.iter().find(|(t, _)| *t == "projects").unwrap().1 == 2);
+        // Secrets travel encrypted and still open on the other side.
+        assert_eq!(dst.list_projects().unwrap()[0].webhook_secret.as_deref(), Some("s3cret"));
+        assert_eq!(dst.get_setting("alert_webhook_url").unwrap().as_deref(), Some("https://hooks.example/x"));
+        assert_eq!(dst.two_factor(1).unwrap().unwrap().codes_left, 2);
 
         // The destination keeps working: a new row must not collide with a copied id.
         let new_project = dst.create_project("second", "/r", "main").unwrap();

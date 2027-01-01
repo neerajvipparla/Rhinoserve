@@ -1,10 +1,11 @@
 use crate::logs::{self, read_chunk};
 use crate::alerts::{self, AlertSettings};
-use crate::{deploy, hooks, previews};
+use crate::{account, deploy, hooks, previews};
 use crate::state::AppState;
+use crate::tokens::{self, ApiAuth};
 use crate::views::{self, AlertsPage, DashboardPage, PreviewRow, ProjectPage, ProjectRow, ResourceView, Summary, SystemPage, UptimeView};
-use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
+use axum::http::header::{COOKIE, HOST, ORIGIN, RETRY_AFTER, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -16,7 +17,10 @@ use futures_util::Stream;
 use maud::Markup;
 use serde::Deserialize;
 use rhinoserve_core::models::{Project, RequestTotals, User, status};
-use rhinoserve_core::{auth, config, util};
+use rhinoserve_core::auth::{self, Limit};
+use rhinoserve_core::sql::SqlError;
+use rhinoserve_core::store::CredentialsChanged;
+use rhinoserve_core::{config, util};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -27,15 +31,28 @@ use std::time::{Duration, Instant};
 
 use rhinoserve_proxy::SESSION_COOKIE as COOKIE_NAME;
 const SESSION_TTL: i64 = 7 * 24 * 3600;
+
+/// Wrong passwords allowed in a period, for one user name from one address...
 const MAX_FAILURES: u32 = 5;
+/// ...and for one address whatever the names.
+const MAX_FAILURES_PER_ADDRESS: u32 = 60;
 const FAILURE_WINDOW: Duration = Duration::from_secs(300);
+/// Wrong two-factor codes allowed for one user, from anywhere: trying them takes the password, so
+/// nobody else can use these up.
+const MAX_CODES: u32 = 10;
+const CODE_WINDOW: Duration = Duration::from_secs(3600);
+/// How long after the password the two-factor code may be entered.
+const CODE_TTL: i64 = 300;
+/// Sign-in forms are small, and anyone can send them.
+const SIGN_IN_BODY: usize = 16 * 1024;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard))
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/v1/caddy/ask", get(crate::caddy::ask))
-        .route("/login", get(login_page).post(login))
+        .route("/login", get(login_page).post(login).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
+        .route("/login/code", post(login_code).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
         .route("/logout", post(logout))
         .route("/projects/new", get(new_project_page))
         .route("/projects", post(create_project))
@@ -52,7 +69,7 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}/previews", post(create_preview))
         .route(
             "/hooks/github/{id}",
-            post(hooks::github).layer(axum::extract::DefaultBodyLimit::max(hooks::MAX_BODY)),
+            post(hooks::github).layer(DefaultBodyLimit::max(hooks::MAX_BODY)),
         )
         .route("/projects/{id}/rollback/{did}", post(rollback))
         .route("/projects/{id}/stop", post(stop_project))
@@ -87,6 +104,14 @@ pub fn router(state: AppState) -> Router {
         .route("/alerts/webhook/remove", post(remove_alert_webhook))
         .route("/api/v1/alerts", get(api_alerts))
         .route("/api/v1/projects/{id}/uptime", get(api_uptime))
+        .route("/account", get(account::page_get))
+        .route("/account/password", post(account::change_password))
+        .route("/account/two-factor/start", post(account::start_two_factor))
+        .route("/account/two-factor/confirm", post(account::confirm_two_factor))
+        .route("/account/two-factor/disable", post(account::disable_two_factor))
+        .route("/account/two-factor/recovery-codes", post(account::new_recovery_codes))
+        .route("/account/tokens", post(account::create_token))
+        .route("/account/tokens/{id}/revoke", post(account::revoke_token))
         .route("/audit", get(audit_page))
         .route("/api/v1/audit", get(api_audit))
         .layer(axum::middleware::from_fn(guard))
@@ -98,6 +123,8 @@ pub fn router(state: AppState) -> Router {
 pub enum AppError {
     NotFound,
     TooManyRequests,
+    /// The queue of password checks is full.
+    Busy,
     Internal(anyhow::Error),
 }
 
@@ -120,8 +147,23 @@ impl IntoResponse for AppError {
                 Html(views::error_page(None, 429, "Too many failed sign-ins. Try again in a few minutes.").into_string()),
             )
                 .into_response(),
+            Self::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(RETRY_AFTER, "5")],
+                Html(views::error_page(None, 503, "Too many people are signing in right now. Try again in a few seconds.").into_string()),
+            )
+                .into_response(),
+            Self::Internal(e) if e.is::<CredentialsChanged>() => html_status(
+                StatusCode::UNAUTHORIZED,
+                views::login(Some("Your password or two-factor sign-in was changed in the meantime. Sign in again."), false),
+            ),
             Self::Internal(e) => {
                 tracing::error!("request failed: {e:#}");
+                // Names the secret and says what to do. Only people who are signed in, or have just
+                // given the right password, get to load one.
+                if let Some(SqlError::Unreadable(why)) = e.downcast_ref() {
+                    return html_status(StatusCode::INTERNAL_SERVER_ERROR, views::error_page(None, 500, &format!("Something stored here is damaged: {why}.")));
+                }
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Html(views::error_page(None, 500, "Something went wrong. Check the server log.").into_string()),
@@ -147,9 +189,14 @@ pub(crate) fn html_status(code: StatusCode, m: Markup) -> Response {
 /// Cross-site POSTs from a browser always carry an `Origin` that differs from `Host`; reject
 /// them. Requests without `Origin` (curl, the CLI) pass. With `SameSite=Lax` cookies this
 /// covers CSRF without per-form tokens.
+///
+/// An API request with a token is let through: [`ApiAuth`] then looks only at the token, which a
+/// browser never adds to another site's request.
 async fn guard(req: Request, next: Next) -> Response {
     let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    let with_token = req.uri().path().starts_with("/api/") && tokens::bearer(req.headers()).is_some();
     if unsafe_method
+        && !with_token
         && let Some(origin) = req.headers().get(ORIGIN) {
             let origin_host = origin
                 .to_str()
@@ -172,30 +219,64 @@ async fn guard(req: Request, next: Next) -> Response {
 
 // ---------- auth ----------
 
+/// Someone signed in to the dashboard, for its pages and forms. API routes take
+/// [`ApiAuth`](crate::tokens::ApiAuth), and this refuses everything under `/api/` so that a new one
+/// cannot forget it.
 pub struct AuthUser(pub User);
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get_all(COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|line| {
-        line.split(';').find_map(|pair| {
-            let (k, v) = pair.trim().split_once('=')?;
-            (k == name).then(|| v.to_string())
-        })
-    })
+/// Every value of a cookie: an app on a neighbouring subdomain can set one with the same name, and
+/// it must not hide ours.
+fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|line| line.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(move |(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
+/// Who the session cookie belongs to, and the hash the session is stored under.
+pub(crate) fn session_of(state: &AppState, headers: &HeaderMap) -> anyhow::Result<Option<(User, String)>> {
+    // More than a few cookies of this name are not an accident.
+    for token in cookie_values(headers, COOKIE_NAME).take(4) {
+        let hash = auth::sha256_hex(token);
+        if let Some(user) = state.db.user_for_session(&hash)? {
+            return Ok(Some((user, hash)));
+        }
+    }
+    Ok(None)
 }
 
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
-        if let Some(token) = cookie_value(&parts.headers, COOKIE_NAME)
-            && let Ok(Some(user)) = state.db.user_for_session(&auth::sha256_hex(&token)) {
-                return Ok(AuthUser(user));
-            }
         if parts.uri.path().starts_with("/api/") {
-            Err(StatusCode::UNAUTHORIZED.into_response())
-        } else {
-            Err(Redirect::to("/login").into_response())
+            return Err(StatusCode::UNAUTHORIZED.into_response());
         }
+        match session_of(state, &parts.headers) {
+            Ok(Some((user, _))) => Ok(AuthUser(user)),
+            Ok(None) => Err(Redirect::to("/login").into_response()),
+            Err(e) => Err(AppError::Internal(e).into_response()),
+        }
+    }
+}
+
+/// Whether the session cookie gets `Secure`: always with `--secure-cookies`, and otherwise when
+/// this request came over HTTPS. As with [`ClientIp`], the header that says so is believed only
+/// from this machine, where our own proxy (or the TLS proxy in front of it) sets it. Going by
+/// whether HTTPS is switched on would lock out an owner who signs in over plain HTTP to fix it.
+pub struct SecureCookie(pub bool);
+
+impl FromRequestParts<AppState> for SecureCookie {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Infallible> {
+        let local = parts.extensions.get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().to_canonical().is_loopback());
+        let https = parts.headers.get("x-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+        Ok(SecureCookie(state.opts.secure_cookies || (local && https)))
     }
 }
 
@@ -232,8 +313,8 @@ fn env_key_changes(old: &str, new: &str) -> String {
     format!("variables +[{}] -[{}] ~[{}]", list(added), list(removed), list(changed))
 }
 
-fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
-    let secure = if state.opts.secure_cookies { "; Secure" } else { "" };
+fn session_cookie(secure: bool, value: &str, max_age: i64) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
     ))
@@ -241,11 +322,45 @@ fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
 }
 
 async fn login_page(State(state): State<AppState>, headers: HeaderMap) -> Res {
-    if let Some(token) = cookie_value(&headers, COOKIE_NAME)
-        && state.db.user_for_session(&auth::sha256_hex(&token))?.is_some() {
-            return Ok(Redirect::to("/").into_response());
-        }
+    if session_of(&state, &headers)?.is_some() {
+        return Ok(Redirect::to("/").into_response());
+    }
     Ok(html(views::login(None, state.db.user_count()? == 0)))
+}
+
+/// A user name as it is counted and logged. The caller chooses it, so its length is limited.
+fn name_key(username: &str) -> String {
+    username.trim().to_lowercase().chars().take(64).collect()
+}
+
+/// Guesses are counted per name *and* address, so that someone guessing a password locks out
+/// themselves and not its owner, and per address, for someone trying many names.
+pub(crate) fn password_limits(username: &str, ip: &str) -> [Limit; 2] {
+    let address = auth::address_key(ip);
+    [
+        Limit { key: format!("name {} {address}", name_key(username)), max: MAX_FAILURES, period: FAILURE_WINDOW },
+        Limit { key: format!("address {address}"), max: MAX_FAILURES_PER_ADDRESS, period: FAILURE_WINDOW },
+    ]
+}
+
+/// Check a user's password, within the limits on guesses and on checks at once. Every place that
+/// asks for a password must go through here. Returns the user and their password hash, or `None` if
+/// the name or the password is wrong, which take equally long to find out.
+pub(crate) async fn check_password(state: &AppState, ip: &str, username: &str, password: String) -> Res<Option<(User, String)>> {
+    let limits = password_limits(username, ip);
+    if state.throttle.attempt(&limits).is_err() {
+        state.audit_unauth("anonymous", ip, "login.locked", &name_key(username), "too many failed attempts");
+        return Err(AppError::TooManyRequests);
+    }
+    let found = state.db.user_by_name(username.trim())?;
+    let hash = found.as_ref().map(|(_, hash)| hash.clone());
+    let ok = state.passwords.verify(ip, password, hash).await;
+    // Busy, or right: not a wrong guess.
+    if ok != Ok(false) {
+        state.throttle.give_back(&limits);
+    }
+    let ok = ok.map_err(|auth::Busy| AppError::Busy)?;
+    Ok(found.filter(|_| ok))
 }
 
 #[derive(Deserialize)]
@@ -254,73 +369,116 @@ struct LoginForm {
     password: String,
 }
 
-async fn login(State(state): State<AppState>, ClientIp(ip): ClientIp, Form(f): Form<LoginForm>) -> Res {
-    let key = f.username.trim().to_lowercase();
-    {
-        let mut failures = state.login_failures.lock().unwrap();
-        if let Some((n, since)) = failures.get(&key).copied() {
-            if since.elapsed() > FAILURE_WINDOW {
-                failures.remove(&key);
-            } else if n >= MAX_FAILURES {
-                state.audit_unauth("anonymous", &ip, "login.locked", &key, "too many failed attempts");
-                return Err(AppError::TooManyRequests);
-            }
-        }
-    }
-
-    let found = state.db.user_by_name(f.username.trim())?;
-    let password = f.password;
-    // Argon2 is deliberately slow; keep it off the async workers. For unknown users we still
-    // hash, so response time does not reveal which usernames exist.
-    let (user, ok) = tokio::task::spawn_blocking(move || match found {
-        Some((user, hash)) => {
-            let ok = auth::verify_password(&password, &hash);
-            (Some(user), ok)
-        }
-        None => {
-            let _ = auth::hash_password(&password);
-            (None, false)
-        }
-    })
-    .await?;
-
-    let Some(user) = user.filter(|_| ok) else {
-        let mut failures = state.login_failures.lock().unwrap();
-        let entry = failures.entry(key.clone()).or_insert((0, Instant::now()));
-        entry.0 += 1;
-        drop(failures);
-        state.audit_unauth("anonymous", &ip, "login.failed", &key, "");
+async fn login(State(state): State<AppState>, ClientIp(ip): ClientIp, SecureCookie(secure): SecureCookie, Form(f): Form<LoginForm>) -> Res {
+    let Some((user, hash)) = check_password(&state, &ip, &f.username, f.password).await? else {
+        state.audit_unauth("anonymous", &ip, "login.failed", &name_key(&f.username), "");
         return Ok(html_status(
             StatusCode::UNAUTHORIZED,
             views::login(Some("Wrong username or password."), false),
         ));
     };
+    if state.db.two_factor(user.id)?.is_some() {
+        // The failure count stays until the code is right as well.
+        return Ok(account::private(html(account::code_page(&pending_sign_in(&state, user.id, &hash), None))));
+    }
+    start_session(&state, &user, &hash, None, &ip, secure)
+}
 
-    state.login_failures.lock().unwrap().remove(&key);
-    state.audit(&user.username, &ip, "login", &user.username, "");
+/// Sign the user in, once everything asked of them was right: the password, checked against `hash`,
+/// and how they gave the second factor, if they have one.
+fn start_session(state: &AppState, user: &User, hash: &str, second: Option<&str>, ip: &str, secure: bool) -> Res {
     let token = auth::new_token();
-    state.db.create_session(&auth::sha256_hex(&token), user.id, SESSION_TTL)?;
+    state.db.sign_in(&auth::sha256_hex(&token), user.id, SESSION_TTL, hash, second.is_some())?;
+    state.throttle.clear(&password_limits(&user.username, ip)[0].key);
+    state.audit(&user.username, ip, "login", &user.username, second.unwrap_or(""));
     let mut res = Redirect::to("/").into_response();
-    res.headers_mut().insert(SET_COOKIE, session_cookie(&state, &token, SESSION_TTL));
+    res.headers_mut().insert(SET_COOKIE, session_cookie(secure, &token, SESSION_TTL));
     Ok(res)
 }
 
-async fn logout(State(state): State<AppState>, ClientIp(ip): ClientIp, headers: HeaderMap) -> Res {
-    if let Some(token) = cookie_value(&headers, COOKIE_NAME) {
-        let hash = auth::sha256_hex(&token);
-        if let Some(user) = state.db.user_for_session(&hash)? {
-            state.audit(&user.username, &ip, "logout", &user.username, "");
+/// What the browser brings back with the two-factor code to show that the password was right:
+/// `user.expires.signature`. The signature covers the password hash, so a changed password ends it,
+/// and its key is this process's own, so a restart does.
+fn pending_sign_in(state: &AppState, user_id: i64, password_hash: &str) -> String {
+    let claim = format!("{user_id}.{}", util::now() + CODE_TTL);
+    let signature = auth::sign_webhook(&state.sign_in_key, format!("{claim}.{password_hash}").as_bytes());
+    format!("{claim}.{signature}")
+}
+
+/// The user, and the password hash that the claim covers.
+fn user_of_pending(state: &AppState, pending: &str) -> anyhow::Result<Option<(User, String)>> {
+    let Some((claim, signature)) = pending.rsplit_once('.') else { return Ok(None) };
+    let Some((Ok(id), Ok(expires))) = claim.split_once('.').map(|(id, t)| (id.parse::<i64>(), t.parse::<i64>())) else { return Ok(None) };
+    let Some((user, hash)) = state.db.user_by_id(id)? else { return Ok(None) };
+    let good = auth::verify_webhook(&state.sign_in_key, format!("{claim}.{hash}").as_bytes(), signature);
+    Ok((good && expires > util::now()).then_some((user, hash)))
+}
+
+#[derive(Deserialize)]
+struct CodeForm {
+    pending: String,
+    code: String,
+}
+
+/// The second step: a code from the authenticator app, or a recovery code.
+async fn login_code(State(state): State<AppState>, ClientIp(ip): ClientIp, SecureCookie(secure): SecureCookie, Form(f): Form<CodeForm>) -> Res {
+    let user = user_of_pending(&state, &f.pending)?;
+    let two_factor = match &user {
+        Some((user, _)) => state.db.two_factor(user.id)?,
+        None => None,
+    };
+    let (Some((user, password_hash)), Some(two_factor)) = (user, two_factor) else {
+        return Ok(html_status(StatusCode::UNAUTHORIZED, views::login(Some("That took too long, or something changed since. Sign in again."), false)));
+    };
+    let again = |status: StatusCode, message: &str| Ok(account::private(html_status(status, account::code_page(&f.pending, Some(message)))));
+    let locked = |wait: Duration, whose: &str, instead: &str| {
+        state.audit_unauth("anonymous", &ip, "login.locked", &user.username, "too many wrong two-factor codes");
+        again(StatusCode::TOO_MANY_REQUESTS, &format!("Too many wrong {whose}. Wait {} minute(s){instead}.", wait.as_secs() / 60 + 1))
+    };
+
+    let recovery = auth::recovery_code_hash(&f.code);
+    let [_, address] = password_limits(&user.username, &ip).map(|limit| [limit]);
+    let codes = [Limit { key: format!("codes {}", user.id), max: MAX_CODES, period: CODE_WINDOW }];
+    // This one holds up recovery codes too, so do not suggest one.
+    if let Err(wait) = state.throttle.attempt(&address) {
+        return locked(wait, "passwords and codes from your network address", " and try again");
+    }
+    // Recovery codes are far too long to guess, so they are not held up by someone who has the
+    // password and keeps trying codes. That is the owner's way in meanwhile.
+    if recovery.is_none() && let Err(wait) = state.throttle.attempt(&codes) {
+        state.throttle.give_back(&address);
+        return locked(wait, "codes", ", or use a recovery code");
+    }
+    let how = if let Some(hash) = recovery {
+        state.db.use_recovery_code(user.id, &hash)?.then(|| format!("with a recovery code, {} left", two_factor.codes_left - 1))
+    } else {
+        match auth::check_totp(&two_factor.secret, &f.code, util::now()) {
+            Some(step) => state.db.use_totp_step(user.id, step)?.then(|| "with a two-factor code".to_string()),
+            None => None,
         }
+    };
+    let Some(how) = how else {
+        state.audit_unauth("anonymous", &ip, "login.failed", &user.username, "wrong two-factor code");
+        return again(StatusCode::UNAUTHORIZED, "That code is wrong or was used before. Wait for the next one and try again.");
+    };
+    state.throttle.give_back(&address);
+    state.throttle.clear(&codes[0].key);
+    start_session(&state, &user, &password_hash, Some(&how), &ip, secure)
+}
+
+async fn logout(State(state): State<AppState>, ClientIp(ip): ClientIp, SecureCookie(secure): SecureCookie, headers: HeaderMap) -> Res {
+    if let Some((user, hash)) = session_of(&state, &headers)? {
+        state.audit(&user.username, &ip, "logout", &user.username, "");
         state.db.delete_session(&hash)?;
     }
     let mut res = Redirect::to("/login").into_response();
-    res.headers_mut().insert(SET_COOKIE, session_cookie(&state, "", 0));
+    res.headers_mut().insert(SET_COOKIE, session_cookie(secure, "", 0));
     Ok(res)
 }
 
 // ---------- pages ----------
 
-fn host_of(headers: &HeaderMap) -> String {
+pub(crate) fn host_of(headers: &HeaderMap) -> String {
     let host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost");
     // Strip the dashboard's own port; bracketed IPv6 literals keep their brackets.
     match host.rfind(':') {
@@ -450,10 +608,14 @@ async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser,
         .map(str::to_string)
         .or_else(|| state.db.create_project(name, repo, branch).err().map(|e| e.to_string()));
     match invalid {
-        Some(msg) => Ok(html_status(
-            StatusCode::BAD_REQUEST,
-            views::new_project(&user.username, Some(&msg), name, repo, branch, &local_repos(&state).await),
-        )),
+        Some(msg) => {
+            // Never send a password back, whatever it was refused for.
+            let repo = if util::redact_url(repo) == repo { repo } else { "" };
+            Ok(html_status(
+                StatusCode::BAD_REQUEST,
+                views::new_project(&user.username, Some(&msg), name, repo, branch, &local_repos(&state).await),
+            ))
+        }
         None => {
             let id = state
                 .db
@@ -608,7 +770,10 @@ async fn project_page(
     Query(q): Query<RoutesQuery>,
     headers: HeaderMap,
 ) -> Res {
-    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let p = state.db.find_project(id)?.ok_or(AppError::NotFound)?;
+    if let Some(why) = &p.unreadable {
+        return Ok(html_status(StatusCode::INTERNAL_SERVER_ERROR, views::damaged_project(&user.username, &p, why)));
+    }
     let hours = q.routes.filter(|h| ROUTE_WINDOWS.contains(h)).unwrap_or(24);
     Ok(html(render_project_in(&state, &user, &p, &headers, None, None, hours)?))
 }
@@ -821,7 +986,8 @@ async fn save_doppler(
 }
 
 async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
-    let did = deploy::trigger(&state, id, "manual").await.map_err(|_| AppError::NotFound)?;
+    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let did = deploy::trigger(&state, id, "manual").await?;
     state.audit(&user.username, &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, manual"));
     Ok(Redirect::to(&format!("/projects/{id}/deploys/{did}")).into_response())
 }
@@ -842,7 +1008,7 @@ async fn save_settings(
     headers: HeaderMap,
     Form(f): Form<Settings>,
 ) -> Res {
-    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let p = parent_project(&state, id)?; // a preview's branch and variables are not its own
     let branch = f.branch.trim();
     // Browsers submit textareas with CRLF; keep the stored text LF-only.
     let env = f.env.replace("\r\n", "\n");
@@ -982,14 +1148,11 @@ async fn stop_project(
 }
 
 async fn delete_project(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
-    let existing = state.db.get_project(id)?;
-    let parent = existing.as_ref().and_then(|p| p.parent_id);
+    let p = state.db.find_project(id)?.ok_or(AppError::NotFound)?;
     deploy::delete_project(&state, id).await?;
-    if let Some(p) = &existing {
-        let kind = if p.parent_id.is_some() { "preview.delete" } else { "project.delete" };
-        state.audit(&user.username, &ip, kind, &p.name, "");
-    }
-    let back = match parent {
+    let kind = if p.parent_id.is_some() { "preview.delete" } else { "project.delete" };
+    state.audit(&user.username, &ip, kind, &p.name, "");
+    let back = match p.parent_id {
         Some(parent_id) => format!("/projects/{parent_id}"),
         None => "/".to_string(),
     };
@@ -1023,20 +1186,32 @@ async fn app_log_page(State(state): State<AppState>, AuthUser(user): AuthUser, P
     Ok(html(views::app_logs(&user.username, &p, &deploy, &choices)))
 }
 
+/// How often an open log stream checks that its session still exists.
+const SESSION_RECHECK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
 /// Follow an app's stdout/stderr. Starts with the last few KiB, then streams new lines until the
-/// client goes away; a rotated file is announced and followed from its start.
+/// client goes away or is signed out; a rotated file is announced and followed from its start.
 async fn app_log_stream(
     State(state): State<AppState>,
     _u: AuthUser,
     Path(id): Path<i64>,
     Query(q): Query<LogQuery>,
+    headers: HeaderMap,
 ) -> Res<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let deploy = log_deploy(&state, &p, q.deploy)?.ok_or(AppError::NotFound)?;
     let path = state.paths.app_log(id, deploy.id);
     let stream = async_stream::stream! {
         let mut offset = logs::tail_start(&path, 16 * 1024);
+        let mut checked = Instant::now();
         loop {
+            // This can stay open for days: a session that was ended must not keep reading.
+            if checked.elapsed() > SESSION_RECHECK {
+                checked = Instant::now();
+                if matches!(session_of(&state, &headers), Ok(None)) {
+                    break;
+                }
+            }
             let chunk = read_chunk(&path, &mut offset);
             if !chunk.is_empty() {
                 yield Ok(Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()));
@@ -1065,7 +1240,7 @@ async fn app_css() -> Response {
 
 /// Live request counters straight from the proxy's memory (not the sampled history), so a test
 /// or an operator can compare them with what was actually sent.
-async fn api_proxy_stats(State(state): State<AppState>, _u: AuthUser) -> Res<Json<serde_json::Value>> {
+async fn api_proxy_stats(State(state): State<AppState>, _auth: ApiAuth) -> Res<Json<serde_json::Value>> {
     let names: HashMap<i64, String> = state.db.list_projects()?.into_iter().map(|p| (p.id, p.name)).collect();
     let projects: Vec<_> = state
         .proxy
@@ -1115,7 +1290,7 @@ struct MetricsQuery {
     hours: Option<i64>,
 }
 
-async fn api_project_metrics(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
+async fn api_project_metrics(State(state): State<AppState>, _auth: ApiAuth, Path(id): Path<i64>, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
     state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let hours = q.hours.unwrap_or(24).clamp(1, 720);
     Ok(Json(serde_json::json!({
@@ -1125,14 +1300,14 @@ async fn api_project_metrics(State(state): State<AppState>, _u: AuthUser, Path(i
 }
 
 /// Per-route request totals: how many requests each endpoint served and how many it did not.
-async fn api_project_routes(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
+async fn api_project_routes(State(state): State<AppState>, _auth: ApiAuth, Path(id): Path<i64>, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
     state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let hours = q.hours.unwrap_or(24).clamp(1, 24); // samples are kept for 24 hours
     let routes = state.db.route_totals(id, util::now() - hours * 3600, 200)?;
     Ok(Json(serde_json::json!({ "hours": hours, "routes": routes })))
 }
 
-async fn api_system_metrics(State(state): State<AppState>, _u: AuthUser, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
+async fn api_system_metrics(State(state): State<AppState>, _auth: ApiAuth, Query(q): Query<MetricsQuery>) -> Res<Json<serde_json::Value>> {
     let hours = q.hours.unwrap_or(24).clamp(1, 720);
     Ok(Json(serde_json::json!({
         "hours": hours,
@@ -1213,10 +1388,11 @@ async fn save_alert_settings(
     let mut webhook_note = "webhook unchanged";
     if let Some(url) = url {
         webhook_note = if before.url.is_some() { "webhook replaced" } else { "webhook set" };
-        state.db.set_setting(alerts::K_URL, &url)?;
+        // The key first: if it is damaged, this refuses, and no address is saved without one.
         if before.secret.is_empty() {
             state.db.set_setting(alerts::K_SECRET, &auth::new_token())?;
         }
+        state.db.set_setting(alerts::K_URL, &url)?;
     }
     state.db.set_setting(alerts::K_CPU, &cpu.to_string())?;
     state.db.set_setting(alerts::K_MEM, &mem.to_string())?;
@@ -1258,15 +1434,16 @@ async fn remove_alert_webhook(State(state): State<AppState>, AuthUser(user): Aut
 }
 
 /// Alerts as JSON. The webhook URL and signing secret are never included.
-async fn api_alerts(State(state): State<AppState>, _u: AuthUser) -> Res<Json<serde_json::Value>> {
+async fn api_alerts(State(state): State<AppState>, _auth: ApiAuth) -> Res<Json<serde_json::Value>> {
+    let settings = AlertSettings::load(&state.db)?;
     Ok(Json(serde_json::json!({
-        "webhook_configured": AlertSettings::load(&state.db)?.url.is_some(),
+        "webhook_configured": settings.url.is_some() || settings.unreadable.is_some(),
         "firing": state.db.firing_alerts()?,
         "recent": state.db.recent_alerts(50)?,
     })))
 }
 
-async fn api_uptime(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
+async fn api_uptime(State(state): State<AppState>, _auth: ApiAuth, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
     state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let (total, ok) = state.db.uptime_counts(id, util::now() - 24 * 3600)?;
     let recent = state.db.recent_checks(id, 60)?;
@@ -1297,7 +1474,7 @@ async fn audit_page(State(state): State<AppState>, AuthUser(user): AuthUser, Que
     Ok(html(views::audit(&user.username, &entries, next)))
 }
 
-async fn api_audit(State(state): State<AppState>, _u: AuthUser, Query(q): Query<AuditQuery>) -> Res<Json<Vec<rhinoserve_core::models::AuditEntry>>> {
+async fn api_audit(State(state): State<AppState>, _auth: ApiAuth, Query(q): Query<AuditQuery>) -> Res<Json<Vec<rhinoserve_core::models::AuditEntry>>> {
     Ok(Json(state.db.recent_audit(q.limit.unwrap_or(100), q.before)?))
 }
 
@@ -1517,23 +1694,26 @@ async fn app_log(State(state): State<AppState>, _u: AuthUser, Path((id, did)): P
 
 // ---------- JSON API ----------
 
-async fn api_projects(State(state): State<AppState>, _u: AuthUser) -> Res<Json<Vec<rhinoserve_core::models::Project>>> {
-    Ok(Json(state.db.list_projects()?))
+async fn api_projects(State(state): State<AppState>, auth: ApiAuth) -> Res<Json<Vec<rhinoserve_core::models::Project>>> {
+    let mut projects = state.db.list_projects()?;
+    projects.retain(|p| auth.may_see(p));
+    Ok(Json(projects))
 }
 
-async fn api_project(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
+async fn api_project(State(state): State<AppState>, _auth: ApiAuth, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
     let project = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let deploys = state.db.list_deploys(id, 30)?;
     Ok(Json(serde_json::json!({ "project": project, "deploys": deploys })))
 }
 
-async fn api_trigger(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
-    let did = deploy::trigger(&state, id, "api").await.map_err(|_| AppError::NotFound)?;
-    state.audit(&user.username, &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, api"));
+async fn api_trigger(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
+    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let did = deploy::trigger(&state, id, "api").await?;
+    state.audit(&auth.actor(), &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, api"));
     Ok(Json(serde_json::json!({ "deploy_id": did })))
 }
 
-async fn api_deploy(State(state): State<AppState>, _u: AuthUser, Path(id): Path<i64>) -> Res<Json<rhinoserve_core::models::Deploy>> {
+async fn api_deploy(State(state): State<AppState>, _auth: ApiAuth, Path(id): Path<i64>) -> Res<Json<rhinoserve_core::models::Deploy>> {
     Ok(Json(state.db.get_deploy(id)?.ok_or(AppError::NotFound)?))
 }
 
@@ -1544,9 +1724,9 @@ mod tests {
     #[test]
     fn parses_cookies() {
         let mut h = HeaderMap::new();
-        h.insert(COOKIE, HeaderValue::from_static("a=1; rhinoserve_session=abc; b=2"));
-        assert_eq!(cookie_value(&h, "rhinoserve_session").as_deref(), Some("abc"));
-        assert_eq!(cookie_value(&h, "missing"), None);
+        h.insert(COOKIE, HeaderValue::from_static("a=1; rhinoserve_session=abc; b=2; rhinoserve_session=def"));
+        assert_eq!(cookie_values(&h, "rhinoserve_session").collect::<Vec<_>>(), ["abc", "def"]);
+        assert_eq!(cookie_values(&h, "missing").next(), None);
     }
 
     #[test]
@@ -1604,7 +1784,7 @@ mod tests {
         }
         assert!(page(1).contains("/orders/:id"));
 
-        let Json(api) = api_project_routes(State(state.clone()), AuthUser(user.clone()), Path(p), Query(MetricsQuery { hours: Some(24) })).await.ok().unwrap();
+        let Json(api) = api_project_routes(State(state.clone()), ApiAuth { user: user.clone(), token: None }, Path(p), Query(MetricsQuery { hours: Some(24) })).await.ok().unwrap();
         let first = &api["routes"][0];
         assert_eq!(first["route"], "GET /orders/:id");
         assert_eq!((first["req"].as_i64(), first["served"].as_i64(), first["limited"].as_i64(), first["s5xx"].as_i64(), first["client_errors"].as_i64()), (Some(100), Some(80), Some(6), Some(4), Some(10)));

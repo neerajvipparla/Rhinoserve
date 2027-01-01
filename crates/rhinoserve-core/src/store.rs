@@ -1,7 +1,8 @@
 //! Queries. All of them are plain functions on [`Db`] so callers never see SQL.
 
 use crate::db::Db;
-use crate::models::{Alert, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, RouteSample, RouteTotals, User, status};
+use crate::models::{Alert, ApiToken, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, RouteSample, RouteTotals, TwoFactor, User, status};
+use crate::secrets::{self, SECRET_SETTINGS, SecretKey};
 use crate::util::now;
 use anyhow::{Result, bail};
 use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
@@ -13,32 +14,50 @@ const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_depl
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
-fn project_row(r: &Row) -> crate::sql::Result<Project> {
-    Ok(Project {
-        id: r.get(0)?,
+/// A project with its secrets opened, or marked `unreadable`.
+fn project_row(key: Option<&SecretKey>, r: &Row) -> crate::sql::Result<Project> {
+    let id: i64 = r.get(0)?;
+    let mut unreadable = None;
+    let mut open = |column: &'static str, i: usize| -> crate::sql::Result<Option<String>> {
+        let Some(stored) = r.get::<Option<String>>(i)? else { return Ok(None) };
+        Ok(secrets::open(key, "projects", column, id, stored).map_err(|e| unreadable = Some(e.to_string())).ok())
+    };
+    let mut project = Project {
+        id,
         name: r.get(1)?,
         repo_url: r.get(2)?,
         branch: r.get(3)?,
         auto_deploy: r.get::<i64>(4)? != 0,
-        env: r.get(5)?,
+        env: open("env", 5)?.unwrap_or_default(),
         current_deploy_id: r.get(6)?,
         created_at: r.get(7)?,
-        webhook_secret: r.get(8)?,
+        webhook_secret: open("webhook_secret", 8)?,
         parent_id: r.get(9)?,
         previews_enabled: r.get::<i64>(10)? != 0,
         preview_domain: r.get(11)?,
         max_previews: r.get(12)?,
-        preview_env: r.get(13)?,
+        preview_env: open("preview_env", 13)?.unwrap_or_default(),
         preview_inherit_env: r.get::<i64>(14)? != 0,
-        doppler_token: r.get(15)?,
-        doppler_preview_token: r.get(16)?,
+        doppler_token: open("doppler_token", 15)?,
+        doppler_preview_token: open("doppler_preview_token", 16)?,
         install_command: r.get(17)?,
         build_commands: r.get(18)?,
         start_command: r.get(19)?,
         health_path: r.get(20)?,
         public_port: r.get(21)?,
         memory_limit_mb: r.get(22)?,
-    })
+        unreadable: None,
+    };
+    project.unreadable = unreadable;
+    Ok(project)
+}
+
+/// For loading one project: unlike in a list, an unreadable secret is an error.
+fn readable(project: Option<Project>) -> Result<Option<Project>> {
+    if let Some(p) = &project {
+        p.secrets_ok()?;
+    }
+    Ok(project)
 }
 
 /// The columns of a metrics row, in the order they are bound, and the `DO UPDATE` that replaces
@@ -95,6 +114,70 @@ fn deploy_row(r: &Row) -> crate::sql::Result<Deploy> {
     })
 }
 
+const TOKEN_COLS: &str = "id, user_id, name, project_id, created_at, expires_at, last_used_at";
+
+fn token_row(r: &Row) -> crate::sql::Result<ApiToken> {
+    Ok(ApiToken {
+        id: r.get(0)?,
+        user_id: r.get(1)?,
+        name: r.get(2)?,
+        project_id: r.get(3)?,
+        created_at: r.get(4)?,
+        expires_at: r.get(5)?,
+        last_used_at: r.get(6)?,
+    })
+}
+
+/// The password or the two-factor sign-in was changed after a request had proved that it knew them,
+/// so the proof no longer counts.
+#[derive(Debug)]
+pub struct CredentialsChanged;
+
+impl std::fmt::Display for CredentialsChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the password or two-factor sign-in was changed in the meantime")
+    }
+}
+
+impl std::error::Error for CredentialsChanged {}
+
+/// Make sure that `checked`, the hash a password was checked against a moment ago, is still the
+/// user's, and keep it so until the transaction ends. Checks wait in a queue, and someone who
+/// changes their password must also shut out whoever is waiting there with the old one.
+///
+/// An update and not a select, so that it waits for a change which another process (`rhinoserve user
+/// reset-password`) is in the middle of.
+fn still_current(tx: &Conn, user_id: i64, checked: &str) -> Result<()> {
+    match tx.execute("UPDATE users SET password_hash = ?2 WHERE id = ?1 AND password_hash = ?2", params![user_id, checked])? {
+        0 => Err(CredentialsChanged.into()),
+        _ => Ok(()),
+    }
+}
+
+fn insert_session(c: &Conn, token_hash: &str, user_id: i64, ttl_secs: i64) -> Result<()> {
+    let t = now();
+    c.execute("DELETE FROM sessions WHERE expires_at < ?1", [t])?;
+    c.execute(
+        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![token_hash, user_id, t, t + ttl_secs],
+    )?;
+    Ok(())
+}
+
+fn end_sessions(c: &Conn, user_id: i64, keep: Option<&str>) -> Result<()> {
+    c.execute("DELETE FROM sessions WHERE user_id = ?1 AND token_hash <> ?2", params![user_id, keep.unwrap_or("")])?;
+    Ok(())
+}
+
+fn replace_codes(c: &Conn, user_id: i64, hashes: &[String]) -> Result<()> {
+    c.execute("DELETE FROM recovery_codes WHERE user_id = ?1", [user_id])?;
+    for hash in hashes {
+        c.execute("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?1, ?2)", params![user_id, hash])?;
+    }
+    Ok(())
+}
+
 impl Db {
     // ---- users and sessions ----
 
@@ -139,16 +222,34 @@ impl Db {
         })
     }
 
-    pub fn create_session(&self, token_hash: &str, user_id: i64, ttl_secs: i64) -> Result<()> {
+    /// Like [`user_by_name`](Self::user_by_name).
+    pub fn user_by_id(&self, id: i64) -> Result<Option<(User, String)>> {
         self.with(|c| {
-            let t = now();
-            c.execute("DELETE FROM sessions WHERE expires_at < ?1", [t])?;
-            c.execute(
-                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![token_hash, user_id, t, t + ttl_secs],
-            )?;
-            Ok(())
+            Ok(c.query_row("SELECT id, username, password_hash FROM users WHERE id = ?1", [id], |r| {
+                Ok((User { id: r.get(0)?, username: r.get(1)? }, r.get(2)?))
+            })
+            .optional()?)
+        })
+    }
+
+    /// A session without any check, for tests. To sign someone in, use [`sign_in`](Self::sign_in).
+    pub fn create_session(&self, token_hash: &str, user_id: i64, ttl_secs: i64) -> Result<()> {
+        self.with(|c| insert_session(c, token_hash, user_id, ttl_secs))
+    }
+
+    /// Start a session for someone whose password was checked against the hash `checked`, and, if
+    /// `with_code`, who also gave a two-factor or recovery code. [`CredentialsChanged`] if that is
+    /// not (any more) what this user needs to sign in.
+    pub fn sign_in(&self, token_hash: &str, user_id: i64, ttl_secs: i64, checked: &str, with_code: bool) -> Result<()> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                still_current(tx, user_id, checked)?;
+                let needs_code = tx.query_row("SELECT COUNT(totp_secret) FROM users WHERE id = ?1", [user_id], |r| r.get::<i64>(0))? > 0;
+                if needs_code && !with_code {
+                    return Err(CredentialsChanged.into());
+                }
+                insert_session(tx, token_hash, user_id, ttl_secs)
+            })
         })
     }
 
@@ -173,6 +274,163 @@ impl Db {
         self.with(|c| {
             c.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash])?;
             Ok(())
+        })
+    }
+
+    /// Sign a user out everywhere.
+    pub fn end_sessions(&self, user_id: i64) -> Result<()> {
+        self.with(|c| end_sessions(c, user_id, None))
+    }
+
+    // What asks for the password takes `checked`, the hash it was checked against, and fails with
+    // `CredentialsChanged` if that is not the user's any more. `None` is for root on the server.
+
+    /// Change a password and sign the user out everywhere but in the session `keep` (a token hash;
+    /// `None` keeps none). Returns whether there is such a user.
+    pub fn set_password(&self, user_id: i64, checked: Option<&str>, password_hash: &str, keep: Option<&str>) -> Result<bool> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                if let Some(checked) = checked {
+                    still_current(tx, user_id, checked)?;
+                }
+                let found = tx.execute("UPDATE users SET password_hash = ?2 WHERE id = ?1", params![user_id, password_hash])? > 0;
+                end_sessions(tx, user_id, keep)?;
+                Ok(found)
+            })
+        })
+    }
+
+    // ---- two-factor sign-in ----
+
+    /// Works without the secret key, unlike [`two_factor`](Self::two_factor).
+    pub fn two_factor_on(&self, user_id: i64) -> Result<bool> {
+        self.with(|c| Ok(c.query_row("SELECT COUNT(totp_secret) FROM users WHERE id = ?1", [user_id], |r| r.get::<i64>(0))? > 0))
+    }
+
+    /// `None` while it is off.
+    pub fn two_factor(&self, user_id: i64) -> Result<Option<TwoFactor>> {
+        let row = self.with(|c| {
+            Ok(c.query_row(
+                "SELECT totp_secret, (SELECT COUNT(*) FROM recovery_codes WHERE user_id = ?1) FROM users WHERE id = ?1",
+                [user_id],
+                |r| Ok((r.get::<Option<String>>(0)?, r.get::<i64>(1)?)),
+            )
+            .optional()?)
+        })?;
+        let Some((Some(secret), codes_left)) = row else { return Ok(None) };
+        Ok(Some(TwoFactor { secret: secrets::open(self.key(), "users", "totp_secret", user_id, secret)?, codes_left }))
+    }
+
+    /// Turn two-factor sign-in on and end the user's other sessions, all or nothing. `step` is the
+    /// step of the code that proved the app works, which cannot be used again. An existing setup is
+    /// not replaced: that is an error.
+    pub fn enable_two_factor(&self, user_id: i64, checked: &str, secret: &str, step: i64, code_hashes: &[String], keep_session: &str) -> Result<()> {
+        let sealed = secrets::seal(self.key(), "users", "totp_secret", user_id, secret)?;
+        self.with(|c| {
+            c.transaction(|tx| {
+                still_current(tx, user_id, checked)?;
+                let on = tx.execute(
+                    "UPDATE users SET totp_secret = ?2, totp_last_step = ?3 WHERE id = ?1 AND totp_secret IS NULL",
+                    params![user_id, sealed, step],
+                )?;
+                if on == 0 {
+                    bail!("two-factor sign-in is already on");
+                }
+                replace_codes(tx, user_id, code_hashes)?;
+                end_sessions(tx, user_id, Some(keep_session))
+            })
+        })
+    }
+
+    /// Returns whether it was on.
+    pub fn disable_two_factor(&self, user_id: i64, checked: Option<&str>) -> Result<bool> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                if let Some(checked) = checked {
+                    still_current(tx, user_id, checked)?;
+                }
+                replace_codes(tx, user_id, &[])?;
+                Ok(tx.execute("UPDATE users SET totp_secret = NULL WHERE id = ?1 AND totp_secret IS NOT NULL", [user_id])? > 0)
+            })
+        })
+    }
+
+    /// Claim the 30-second step of a correct code. False if it, or a later one, was used before.
+    pub fn use_totp_step(&self, user_id: i64, step: i64) -> Result<bool> {
+        self.with(|c| Ok(c.execute("UPDATE users SET totp_last_step = ?2 WHERE id = ?1 AND totp_last_step < ?2", params![user_id, step])? > 0))
+    }
+
+    /// Use up a recovery code. False if there is no such code (any more).
+    pub fn use_recovery_code(&self, user_id: i64, code_hash: &str) -> Result<bool> {
+        self.with(|c| Ok(c.execute("DELETE FROM recovery_codes WHERE user_id = ?1 AND code_hash = ?2", params![user_id, code_hash])? > 0))
+    }
+
+    /// The old codes stop working.
+    pub fn replace_recovery_codes(&self, user_id: i64, checked: &str, code_hashes: &[String]) -> Result<()> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                still_current(tx, user_id, checked)?;
+                replace_codes(tx, user_id, code_hashes)
+            })
+        })
+    }
+
+    // ---- API tokens ----
+
+    /// `project_id`: `None` gives the token everything its user can do.
+    pub fn create_api_token(&self, user_id: i64, checked: &str, name: &str, token_hash: &str, project_id: Option<i64>, expires_at: Option<i64>) -> Result<i64> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                still_current(tx, user_id, checked)?;
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE user_id = ?1 AND name = ?2)",
+                    params![user_id, name],
+                    |r| r.get(0),
+                )?;
+                if taken {
+                    bail!("you already have a token called `{name}`");
+                }
+                Ok(tx.insert_id(
+                    "INSERT INTO api_tokens (user_id, name, token_hash, project_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![user_id, name, token_hash, project_id, now(), expires_at],
+                )?)
+            })
+        })
+    }
+
+    /// A user's tokens, newest first.
+    pub fn api_tokens(&self, user_id: i64) -> Result<Vec<ApiToken>> {
+        self.with(|c| Ok(c.query_all(&format!("SELECT {TOKEN_COLS} FROM api_tokens WHERE user_id = ?1 ORDER BY id DESC"), [user_id], token_row)?))
+    }
+
+    /// The token with this hash and the user it acts for, unless it has expired. Records the use,
+    /// to the minute, so a busy client does not turn every read into a write.
+    pub fn user_for_api_token(&self, token_hash: &str) -> Result<Option<(User, ApiToken)>> {
+        self.with(|c| {
+            let t = now();
+            let token = c
+                .query_row(
+                    &format!("SELECT {TOKEN_COLS} FROM api_tokens WHERE token_hash = ?1 AND (expires_at IS NULL OR expires_at > ?2)"),
+                    params![token_hash, t],
+                    token_row,
+                )
+                .optional()?;
+            let Some(token) = token else { return Ok(None) };
+            let user = c.query_row("SELECT id, username FROM users WHERE id = ?1", [token.user_id], |r| {
+                Ok(User { id: r.get(0)?, username: r.get(1)? })
+            })?;
+            if token.last_used_at.is_none_or(|last| last <= t - 60) {
+                c.execute("UPDATE api_tokens SET last_used_at = ?2 WHERE id = ?1", params![token.id, t])?;
+            }
+            Ok(Some((user, token)))
+        })
+    }
+
+    /// Delete one of this user's tokens. Returns its name, or `None` if the user has no such token.
+    pub fn delete_api_token(&self, user_id: i64, id: i64) -> Result<Option<String>> {
+        self.with(|c| {
+            let gone = c.query_all("DELETE FROM api_tokens WHERE id = ?1 AND user_id = ?2 RETURNING name", params![id, user_id], |r| r.get(0))?;
+            Ok(gone.into_iter().next())
         })
     }
 
@@ -202,7 +460,7 @@ impl Db {
                 "SELECT {PROJECT_COLS} FROM projects WHERE parent_id IS NULL ORDER BY name"
             ))?;
             Ok(stmt
-                .query_map((), project_row)?
+                .query_map((), |r| project_row(self.key(), r))?
                 .collect::<crate::sql::Result<_>>()?)
         })
     }
@@ -216,20 +474,20 @@ impl Db {
                                    p.created_at) ASC, id ASC"
             ))?;
             Ok(stmt
-                .query_map([parent_id], project_row)?
+                .query_map([parent_id], |r| project_row(self.key(), r))?
                 .collect::<crate::sql::Result<_>>()?)
         })
     }
 
     pub fn preview_for_branch(&self, parent_id: i64, branch: &str) -> Result<Option<Project>> {
-        self.with(|c| {
+        readable(self.with(|c| {
             Ok(c.query_row(
                 &format!("SELECT {PROJECT_COLS} FROM projects WHERE parent_id = ?1 AND branch = ?2"),
                 params![parent_id, branch],
-                project_row,
+                |r| project_row(self.key(), r),
             )
             .optional()?)
-        })
+        })?)
     }
 
     /// Projects (and previews) that deploy themselves when their branch moves.
@@ -239,7 +497,7 @@ impl Db {
                 "SELECT {PROJECT_COLS} FROM projects WHERE auto_deploy = 1 ORDER BY id"
             ))?;
             Ok(stmt
-                .query_map((), project_row)?
+                .query_map((), |r| project_row(self.key(), r))?
                 .collect::<crate::sql::Result<_>>()?)
         })
     }
@@ -270,8 +528,10 @@ impl Db {
     }
 
     pub fn set_webhook_secret(&self, id: i64, secret: &str) -> Result<()> {
+        self.get_project(id)?; // never write over a secret that cannot be read
         self.with(|c| {
-            c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, secret])?;
+            let sealed = secrets::seal(self.key(), "projects", "webhook_secret", id, secret)?;
+            c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, sealed])?;
             Ok(())
         })
     }
@@ -334,13 +594,15 @@ impl Db {
     /// Set (or clear, with `None`) a project's Doppler service tokens. `None` leaves a token
     /// as it is; `Some("")` removes it.
     pub fn set_doppler_tokens(&self, id: i64, token: Option<&str>, preview_token: Option<&str>) -> Result<()> {
-        let clean = |t: Option<&str>| t.map(|t| t.trim().to_string());
+        self.get_project(id)?; // never write over a secret that cannot be read
+        let clean = |column, t: Option<&str>| t.map(|t| secrets::seal(self.key(), "projects", column, id, t.trim())).transpose();
+        let (token, preview_token) = (clean("doppler_token", token)?, clean("doppler_preview_token", preview_token)?);
         self.with(|c| {
             c.transaction(|tx| {
-                if let Some(t) = clean(token) {
+                if let Some(t) = token {
                     tx.execute("UPDATE projects SET doppler_token = ?2 WHERE id = ?1", params![id, Some(t).filter(|t| !t.is_empty())])?;
                 }
-                if let Some(t) = clean(preview_token) {
+                if let Some(t) = preview_token {
                     tx.execute("UPDATE projects SET doppler_preview_token = ?2 WHERE id = ?1", params![id, Some(t).filter(|t| !t.is_empty())])?;
                 }
                 Ok(())
@@ -357,6 +619,8 @@ impl Db {
         preview_env: &str,
         inherit_env: bool,
     ) -> Result<()> {
+        self.get_project(id)?; // never write over a secret that cannot be read
+        let preview_env = secrets::seal(self.key(), "projects", "preview_env", id, preview_env)?;
         self.with(|c| {
             c.execute(
                 "UPDATE projects SET previews_enabled = ?2, preview_domain = ?3, max_previews = ?4,
@@ -424,28 +688,43 @@ impl Db {
         })
     }
 
+    /// Works without the secret key, unlike listing them.
+    pub fn project_count(&self) -> Result<i64> {
+        self.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM projects", (), |r| r.get(0))?))
+    }
+
     pub fn list_projects(&self) -> Result<Vec<Project>> {
         self.with(|c| {
             let mut stmt =
                 c.prepare(&format!("SELECT {PROJECT_COLS} FROM projects ORDER BY name"))?;
             Ok(stmt
-                .query_map((), project_row)?
+                .query_map((), |r| project_row(self.key(), r))?
                 .collect::<crate::sql::Result<_>>()?)
         })
     }
 
+    /// An error if one of its secrets cannot be decrypted, so that nothing mistakes it for empty.
     pub fn get_project(&self, id: i64) -> Result<Option<Project>> {
+        readable(self.find_project(id)?)
+    }
+
+    /// Like [`get_project`](Self::get_project), but a project with a damaged secret is returned the
+    /// way the lists do it: marked, and without its secrets. For what does not need them, such as
+    /// deleting it.
+    pub fn find_project(&self, id: i64) -> Result<Option<Project>> {
         self.with(|c| {
             Ok(c.query_row(
                 &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
                 [id],
-                project_row,
+                |r| project_row(self.key(), r),
             )
             .optional()?)
         })
     }
 
     pub fn update_project_settings(&self, id: i64, branch: &str, env: &str) -> Result<()> {
+        self.get_project(id)?; // never write over a secret that cannot be read
+        let env = secrets::seal(self.key(), "projects", "env", id, env)?;
         self.with(|c| {
             c.execute(
                 "UPDATE projects SET branch = ?2, env = ?3 WHERE id = ?1",
@@ -892,13 +1171,25 @@ impl Db {
 
     // ---- settings ----
 
+    /// Secret settings (`secrets::SECRET_SETTINGS`) are encrypted where they are stored.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        self.with(|c| {
+        let stored: Option<String> = self.with(|c| {
             Ok(c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        })?;
+        Ok(match stored {
+            Some(v) if SECRET_SETTINGS.contains(&key) => Some(secrets::open(self.key(), "settings", "value", key, v)?),
+            other => other,
         })
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let value = match SECRET_SETTINGS.contains(&key) {
+            true => {
+                self.get_setting(key)?; // never write over a secret that cannot be read
+                secrets::seal(self.key(), "settings", "value", key, value)?
+            }
+            false => value.to_string(),
+        };
         self.with(|c| {
             c.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -1548,6 +1839,161 @@ mod tests {
         assert_eq!(db.user_for_session("live").unwrap().unwrap().username, "admin");
         assert!(db.user_for_session("dead").unwrap().is_none());
         assert!(db.create_user("ADMIN", "x").is_err(), "usernames are case-insensitive");
+    }
+
+    #[test]
+    fn a_new_password_ends_every_session_but_the_one_it_was_changed_in() {
+        let db = Db::open_test().unwrap();
+        let (u, other) = (db.create_user("admin", "old").unwrap(), db.create_user("bob", "x").unwrap());
+        for (token, user) in [("here", u), ("elsewhere", u), ("bobs", other)] {
+            db.create_session(token, user, 3600).unwrap();
+        }
+        assert!(db.set_password(u, None, "new", Some("here")).unwrap());
+        assert_eq!(db.user_by_id(u).unwrap().unwrap().1, "new");
+        let alive = |t: &str| db.user_for_session(t).unwrap().is_some();
+        assert_eq!((alive("here"), alive("elsewhere"), alive("bobs")), (true, false, true));
+        db.set_password(u, None, "newer", None).unwrap();
+        assert!(!alive("here") && alive("bobs"));
+        assert!(!db.set_password(999, None, "x", None).unwrap(), "no such user");
+    }
+
+    fn stale<T: std::fmt::Debug>(result: Result<T>) -> bool {
+        result.unwrap_err().is::<CredentialsChanged>()
+    }
+
+    #[test]
+    fn a_password_that_was_changed_since_it_was_checked_gets_nobody_in_and_changes_nothing() {
+        let db = Db::open_test().unwrap();
+        let u = db.create_user("admin", "old").unwrap();
+        db.sign_in("before", u, 3600, "old", false).unwrap();
+        db.set_password(u, None, "new", None).unwrap();
+
+        assert!(stale(db.sign_in("late", u, 3600, "old", false)));
+        assert!(stale(db.sign_in("late", u, 3600, "old", true)));
+        assert!(stale(db.sign_in("late", 999, 3600, "old", false)), "no such user");
+        assert!(stale(db.set_password(u, Some("old"), "of the thief", None)));
+        assert!(stale(db.enable_two_factor(u, "old", "5ec2e7", 1, &["a".into()], "late")));
+        assert!(stale(db.replace_recovery_codes(u, "old", &["a".into()])));
+        assert!(stale(db.create_api_token(u, "old", "ci", "token", None, None)));
+        for token in ["before", "late"] {
+            assert!(db.user_for_session(token).unwrap().is_none(), "{token}");
+        }
+        assert_eq!(db.user_by_id(u).unwrap().unwrap().1, "new");
+        assert!(db.two_factor(u).unwrap().is_none() && db.api_tokens(u).unwrap().is_empty());
+
+        db.enable_two_factor(u, "new", "5ec2e7", 1, &["a".into()], "none").unwrap();
+        assert!(stale(db.disable_two_factor(u, Some("old"))));
+        assert!(db.two_factor_on(u).unwrap());
+        db.sign_in("now", u, 3600, "new", true).unwrap();
+        assert!(db.user_for_session("now").unwrap().is_some());
+    }
+
+    #[test]
+    fn the_password_alone_does_not_get_in_once_two_factor_is_on() {
+        let db = Db::open_test().unwrap();
+        let u = db.create_user("admin", "h").unwrap();
+        db.enable_two_factor(u, "h", "5ec2e7", 1, &[], "none").unwrap();
+        assert!(stale(db.sign_in("password only", u, 3600, "h", false)));
+        assert!(db.user_for_session("password only").unwrap().is_none());
+        db.sign_in("with a code", u, 3600, "h", true).unwrap();
+        db.disable_two_factor(u, Some("h")).unwrap();
+        db.sign_in("password only", u, 3600, "h", false).unwrap();
+    }
+
+    /// `rhinoserve user reset-password` is another process, so its change can be under way, and not
+    /// visible yet, while someone signs in here.
+    #[test]
+    fn a_sign_in_waits_for_a_password_change_that_is_under_way_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        let test = Db::open_test().unwrap();
+        // Two connections to one database.
+        let (here, elsewhere) = match test.is_postgres() {
+            true => {
+                let schema: String = test.with(|c| Ok(c.query_row("SELECT current_schema()::text", (), |r| r.get(0))?)).unwrap();
+                let url = std::env::var("RHINOSERVE_TEST_DATABASE_URL").unwrap();
+                let second = Db::connect(&format!("{url}{}options=-csearch_path%3D{schema}", if url.contains('?') { '&' } else { '?' })).unwrap();
+                (test, second)
+            }
+            false => (Db::open(&file).unwrap(), Db::open(&file).unwrap()),
+        };
+        let u = here.create_user("admin", "old").unwrap();
+        let (changing, changed) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                elsewhere
+                    .with(|c| {
+                        c.transaction(|tx| {
+                            tx.execute("UPDATE users SET password_hash = 'new' WHERE id = ?1", [u])?;
+                            changing.send(()).unwrap();
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            Ok(tx.execute("DELETE FROM sessions WHERE user_id = ?1", [u])?)
+                        })
+                    })
+                    .unwrap();
+            });
+            changed.recv().unwrap();
+            assert!(stale(here.sign_in("late", u, 3600, "old", false)));
+        });
+        assert!(here.user_for_session("late").unwrap().is_none());
+    }
+
+    #[test]
+    fn two_factor_is_stored_encrypted_and_each_code_works_once() {
+        let db = Db::open_test().unwrap();
+        let u = db.create_user("admin", "h").unwrap();
+        db.create_session("here", u, 3600).unwrap();
+        db.create_session("elsewhere", u, 3600).unwrap();
+        assert!(db.two_factor(u).unwrap().is_none());
+        db.enable_two_factor(u, "h", "5ec2e7", 100, &["a".into(), "b".into()], "here").unwrap();
+        let on = db.two_factor(u).unwrap().unwrap();
+        assert_eq!((on.secret.as_str(), on.codes_left), ("5ec2e7", 2));
+        let stored: String = db.with(|c| Ok(c.query_row("SELECT totp_secret FROM users", (), |r| r.get(0))?)).unwrap();
+        assert!(secrets::is_sealed(&stored) && !stored.contains("5ec2e7"));
+        assert!(db.user_for_session("elsewhere").unwrap().is_none() && db.user_for_session("here").unwrap().is_some());
+
+        // Turning it on again must not replace the secret the owner's phone has.
+        assert!(db.enable_two_factor(u, "h", "0bad", 1, &[], "here").is_err());
+        assert_eq!(db.two_factor(u).unwrap().unwrap().codes_left, 2);
+
+        assert!(!db.use_totp_step(u, 100).unwrap(), "the code it was turned on with");
+        assert!(db.use_totp_step(u, 101).unwrap());
+        assert!(!db.use_totp_step(u, 101).unwrap() && !db.use_totp_step(u, 99).unwrap());
+
+        assert!(db.use_recovery_code(u, "a").unwrap());
+        assert!(!db.use_recovery_code(u, "a").unwrap());
+        db.replace_recovery_codes(u, "h", &["c".into()]).unwrap();
+        assert!(!db.use_recovery_code(u, "b").unwrap() && db.use_recovery_code(u, "c").unwrap());
+
+        assert!(db.disable_two_factor(u, None).unwrap());
+        assert!(!db.disable_two_factor(u, None).unwrap());
+        assert!(db.two_factor(u).unwrap().is_none());
+    }
+
+    #[test]
+    fn api_tokens_expire_record_their_use_and_go_with_their_project() {
+        let db = Db::open_test().unwrap();
+        let (u, other) = (db.create_user("admin", "h").unwrap(), db.create_user("bob", "h").unwrap());
+        let p = db.create_project("api", "/r", "main").unwrap();
+        let all = db.create_api_token(u, "h", "ci", "h-all", None, None).unwrap();
+        db.create_api_token(u, "h", "one", "h-one", Some(p), Some(now() + 60)).unwrap();
+        db.create_api_token(u, "h", "old", "h-old", None, Some(now() - 1)).unwrap();
+        assert!(db.create_api_token(u, "h", "ci", "h2", None, None).unwrap_err().to_string().contains("already have"));
+        assert!(db.create_api_token(other, "h", "ci", "h3", None, None).is_ok(), "names are per user");
+
+        let (user, token) = db.user_for_api_token("h-one").unwrap().unwrap();
+        assert_eq!((user.username.as_str(), token.project_id, token.last_used_at), ("admin", Some(p), None));
+        assert!(db.user_for_api_token("h-one").unwrap().unwrap().1.last_used_at.is_some());
+        assert!(db.user_for_api_token("h-old").unwrap().is_none(), "expired");
+        assert!(db.user_for_api_token("nope").unwrap().is_none());
+
+        assert_eq!(db.delete_api_token(other, all).unwrap(), None, "someone else's token");
+        assert_eq!(db.delete_api_token(u, all).unwrap().as_deref(), Some("ci"));
+        assert!(db.user_for_api_token("h-all").unwrap().is_none());
+
+        db.delete_project(p).unwrap();
+        assert!(db.user_for_api_token("h-one").unwrap().is_none(), "never widened to every project");
+        assert_eq!(db.api_tokens(u).unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["old"]);
     }
 
     #[test]

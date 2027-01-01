@@ -151,14 +151,39 @@ fn each_entry_root_last(root: &Path, f: &mut dyn FnMut(&Path) -> Result<()>) -> 
 
 /// Run a prepared command with stdout/stderr appended to `log`. The whole process group is
 /// killed on timeout.
-pub async fn run_logged(mut cmd: Command, log: &Path, timeout: Duration) -> Result<ExitStatus> {
+pub async fn run_logged(cmd: Command, log: &Path, timeout: Duration) -> Result<ExitStatus> {
     let out = open_log(log)?;
+    run_to(cmd, out.try_clone()?.into(), out.into(), timeout).await
+}
+
+/// [`run_logged`] for git. Its messages can quote the repository's address, and one saved by an
+/// older version may have a password in it: that is removed on the way to the log.
+pub async fn run_git(cmd: Command, log: &Path, timeout: Duration) -> Result<ExitStatus> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut log = open_log(log)?;
+    let (out, into) = std::io::pipe()?;
+    let copy = tokio::task::spawn_blocking(move || {
+        let (mut out, mut line) = (BufReader::new(out), Vec::new());
+        // Line by line, but without keeping an endless one in memory.
+        while out.by_ref().take(64 * 1024).read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let _ = log.write_all(rhinoserve_core::util::redact_urls(&String::from_utf8_lossy(&line)).as_bytes());
+            line.clear();
+        }
+    });
+    let status = run_to(cmd, into.try_clone()?.into(), into.into(), timeout).await;
+    // Ends when everything that could write has; do not wait for long if something got away.
+    let _ = tokio::time::timeout(Duration::from_secs(5), copy).await;
+    status
+}
+
+async fn run_to(mut cmd: Command, stdout: Stdio, stderr: Stdio, timeout: Duration) -> Result<ExitStatus> {
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(out.try_clone()?))
-        .stderr(Stdio::from(out))
+        .stdout(stdout)
+        .stderr(stderr)
         .process_group(0)
         .kill_on_drop(true);
     let mut child = cmd.spawn().context("spawning command")?;
+    drop(cmd); // and with it our own copies of stdout and stderr
     let pgid = child.id().map(|p| p as i32);
     let mut guard = GroupGuard(pgid);
     match tokio::time::timeout(timeout, child.wait()).await {

@@ -19,6 +19,12 @@ impl Paths {
         self.root.join("rhinoserve.db")
     }
 
+    /// Where the key for the secrets in the database is unless `--secret-key-file` says otherwise:
+    /// away from the database, so that a copy of the data directory does not include it.
+    pub fn secret_key(&self, dev: bool) -> PathBuf {
+        if dev { self.root.join("secret.key") } else { PathBuf::from("/etc/rhinoserve/secret.key") }
+    }
+
     /// The last successful Doppler fetch for a project, kept under a root-only directory so a
     /// Doppler outage cannot stop an app from being restarted or rolled back.
     pub fn doppler_cache(&self, project: i64) -> PathBuf {

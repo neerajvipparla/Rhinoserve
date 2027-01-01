@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::FutureExt;
 use rhinoserve_core::config::{self, ProjectConfig};
 use rhinoserve_core::models::{Plan, Project, status};
-use rhinoserve_run::exec::{append_log, hand_over, private_dir, remove_dir, run_capture, run_logged};
+use rhinoserve_run::exec::{append_log, hand_over, private_dir, remove_dir, run_capture, run_git};
 use rhinoserve_proxy::{DASHBOARD, Upstream};
 use rhinoserve_run::{BuildStep, StartSpec, StepEnd, alloc_port, health, stats};
 use std::collections::{HashMap, HashSet};
@@ -203,6 +203,7 @@ async fn clear_predecessor(state: &AppState, project_id: i64) -> Result<()> {
 /// it gets only the project's *preview* variables unless the owner opted in to also passing
 /// production's (previews' own values then win).
 pub fn effective_env(state: &AppState, project: &Project) -> Result<Vec<(String, String)>> {
+    project.secrets_ok()?; // never start an app without the variables it should have
     let parse = |text: &str| config::parse_env(text).map_err(|e| anyhow!("project variables: {e}"));
     match project.parent_id {
         None => parse(&project.env),
@@ -384,7 +385,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
 
     // ---- clone / fetch ----
     db.set_deploy_status(deploy_id, status::CLONING)?;
-    append_log(log, &format!("deploy {deploy_id}: {} @ {}", project.repo_url, project.branch));
+    append_log(log, &format!("deploy {deploy_id}: {} @ {}", rhinoserve_core::util::redact_url(&project.repo_url), project.branch));
     let repo = paths.repo_dir(project_id);
     let repo_s = repo.to_string_lossy().into_owned();
     std::fs::create_dir_all(paths.project_dir(project_id))?;
@@ -640,7 +641,7 @@ pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Resu
 }
 
 async fn run_ok(cmd: Command, log: &Path, timeout: Duration, what: &str) -> Result<()> {
-    let status = run_logged(cmd, log, timeout)
+    let status = run_git(cmd, log, timeout)
         .await
         .map_err(|e| anyhow!("{what}: {e}"))?;
     if !status.success() {
@@ -699,7 +700,7 @@ async fn prune(state: &AppState, project_id: i64, _lock: &tokio::sync::MutexGuar
 }
 
 fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
-    let Some(project) = state.db.get_project(project_id)? else {
+    let Some(project) = state.db.find_project(project_id)? else {
         return Ok(());
     };
     let runnable = state.db.runnable_deploys(project_id)?;
@@ -771,7 +772,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     let _guard = lock.lock().await;
     // Stop routing to it before stopping it, so no request lands on a dying process.
     state.proxy.remove_project(project_id);
-    let project = state.db.get_project(project_id)?;
+    let project = state.db.find_project(project_id)?;
     if let Some(current) = project.as_ref().and_then(|p| p.current_deploy_id) {
         state.runner.stop(current, STOP_GRACE).await;
     }
