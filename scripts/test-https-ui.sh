@@ -59,7 +59,7 @@ require('http').createServer((req, res) => {
 EOF
 git -C "$WORK/app" add -A && git -C "$WORK/app" -c user.name=t -c user.email=t@t commit -q -m v1
 printf 'password123' | "$BIN" --dev --data-dir "$WORK/data" init --username admin --password-stdin >/dev/null
-for p in $P0 $H $S $INTERNAL; do port_open "$p" && { echo "port $p is already in use; set B to a free range"; exit 2; }; done
+for p in $B $P0 $H $S $INTERNAL; do port_open "$p" && { echo "port $p is already in use; set B to a free range"; exit 2; }; done
 
 start_server
 login

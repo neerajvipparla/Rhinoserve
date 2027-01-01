@@ -2,9 +2,9 @@
 //!
 //! "Turn on HTTPS" does, in order, what used to be done by hand:
 //!
-//! 1. gets a Caddy binary (downloaded from Caddy's GitHub release and checked against the
-//!    release's published SHA-512, unless one is already there),
-//! 2. writes the Caddyfile (`crate::caddy`), validates it,
+//! 1. gets a Caddy binary (downloaded from Caddy's GitHub release and checked against the SHA-512
+//!    built in here, unless one is already there),
+//! 2. builds the Caddyfile (`crate::caddy`) and has Caddy validate it,
 //! 3. moves rhinoserve's own proxy off the public ports to `127.0.0.1:<internal port>`, so Caddy can
 //!    have 80 and 443, and starts trusting the forwarding headers Caddy sends (loopback only),
 //! 4. starts Caddy as its own service and waits until it answers,
@@ -25,6 +25,7 @@ use rhinoserve_run::exec::append_log;
 use sha2::{Digest, Sha512};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +38,13 @@ use tokio::task::JoinHandle;
 
 /// The Caddy release rhinoserve downloads. This is the version the integration tests run against.
 pub const CADDY_VERSION: &str = "2.10.0";
+/// The SHA-512 of that release's Linux archives, by architecture. Built in rather than fetched next
+/// to the archive, where whoever replaced one could replace the other. Change them together with
+/// the version, from `caddy_<version>_checksums.txt` on Caddy's release page.
+const CADDY_SHA512: [(&str, &str); 2] = [
+    ("amd64", "626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9"),
+    ("arm64", "6d100bfd609e8cfe6a51afe1b86066ac68f53ac56670c74a7d7537d93c643aa7f0e82b9f3083218eee1d369a427bfcdafcb445c7a730f9fc0ddf546401d95484"),
+];
 /// Where rhinoserve's own proxy listens while Caddy fronts it.
 pub const INTERNAL_PROXY_PORT: u16 = 8081;
 
@@ -150,7 +158,7 @@ impl Log {
 
 // ---- Caddy download and unit file: pure helpers ----
 
-/// `x86_64` -> `amd64`, `aarch64` -> `arm64`: the names Caddy's releases use.
+/// The names Caddy's releases use (`x86_64` -> `amd64`), for the machines there is a checksum for.
 pub fn release_arch(uname_m: &str) -> Option<&'static str> {
     match uname_m.trim() {
         "x86_64" | "amd64" => Some("amd64"),
@@ -159,20 +167,10 @@ pub fn release_arch(uname_m: &str) -> Option<&'static str> {
     }
 }
 
-/// (tarball URL, checksums URL, tarball file name) for a Linux release.
-pub fn release_urls(version: &str, arch: &str) -> (String, String, String) {
-    let file = format!("caddy_{version}_linux_{arch}.tar.gz");
-    let base = format!("https://github.com/caddyserver/caddy/releases/download/v{version}");
-    (format!("{base}/{file}"), format!("{base}/caddy_{version}_checksums.txt"), file)
-}
-
-/// The SHA-512 listed for `file` in a `<hash>  <file>` checksums text.
-pub fn find_checksum(text: &str, file: &str) -> Option<String> {
-    text.lines().find_map(|l| {
-        let (hash, name) = l.split_once(char::is_whitespace)?;
-        (name.trim().trim_start_matches('*') == file && hash.len() == 128 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| hash.to_ascii_lowercase())
-    })
+/// (URL, expected SHA-512) of the pinned release's archive.
+fn release(arch: &str) -> Option<(String, &'static str)> {
+    let (_, sha512) = CADDY_SHA512.iter().find(|(a, _)| *a == arch)?;
+    Some((format!("https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"), sha512))
 }
 
 pub fn sha512_hex(bytes: &[u8]) -> String {
@@ -186,13 +184,19 @@ pub fn parse_caddy_version(out: &str) -> Option<(u32, u32, u32)> {
     Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
 }
 
+const SYSTEMD_BIN_DIR: &str = "/opt/rhinoserve";
 const SYSTEMD_BIN: &str = "/opt/rhinoserve/caddy";
+const SYSTEMD_ETC: &str = "/etc/rhinoserve";
 const SYSTEMD_CONFIG_DIR: &str = "/etc/rhinoserve/caddy";
+const SYSTEMD_CONFIG: &str = "/etc/rhinoserve/caddy/Caddyfile";
 const SYSTEMD_UNIT: &str = "/etc/systemd/system/rhinoserve-caddy.service";
 const SYSTEMD_NAME: &str = "rhinoserve-caddy";
+/// In the unit's `RuntimeDirectory`, which only Caddy's own user (and root) can enter.
+const SYSTEMD_SOCKET: &str = "/run/rhinoserve-caddy/admin.sock";
 
 /// The service that runs Caddy. A throw-away user, no privileges but binding low ports, its own
-/// state directory for certificates, and a read-only view of the rest of the system.
+/// state directory for certificates and runtime directory for the control socket, and a read-only
+/// view of the rest of the system.
 pub fn unit_file(bin: &str, caddyfile: &str) -> String {
     format!(
         "[Unit]\n\
@@ -206,6 +210,9 @@ pub fn unit_file(bin: &str, caddyfile: &str) -> String {
          ExecReload={bin} reload --config {caddyfile} --adapter caddyfile --force\n\
          DynamicUser=yes\n\
          StateDirectory=rhinoserve-caddy\n\
+         StateDirectoryMode=0700\n\
+         RuntimeDirectory=rhinoserve-caddy\n\
+         RuntimeDirectoryMode=0700\n\
          Environment=HOME=/var/lib/rhinoserve-caddy XDG_DATA_HOME=/var/lib/rhinoserve-caddy XDG_CONFIG_HOME=/var/lib/rhinoserve-caddy/config\n\
          AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
          CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n\
@@ -213,6 +220,25 @@ pub fn unit_file(bin: &str, caddyfile: &str) -> String {
          ProtectSystem=strict\n\
          ProtectHome=yes\n\
          PrivateTmp=yes\n\
+         PrivateDevices=yes\n\
+         ProtectProc=invisible\n\
+         ProtectKernelModules=yes\n\
+         ProtectKernelTunables=yes\n\
+         ProtectKernelLogs=yes\n\
+         ProtectControlGroups=yes\n\
+         ProtectClock=yes\n\
+         ProtectHostname=yes\n\
+         RestrictSUIDSGID=yes\n\
+         RestrictRealtime=yes\n\
+         RestrictNamespaces=yes\n\
+         LockPersonality=yes\n\
+         MemoryDenyWriteExecute=yes\n\
+         RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n\
+         SystemCallArchitectures=native\n\
+         SystemCallFilter=@system-service\n\
+         SystemCallErrorNumber=EPERM\n\
+         IPAddressDeny=169.254.169.254\n\
+         UMask=0077\n\
          LimitNOFILE=1048576\n\
          Restart=on-failure\n\
          RestartSec=3\n\
@@ -220,6 +246,46 @@ pub fn unit_file(bin: &str, caddyfile: &str) -> String {
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
+}
+
+// ---- files Caddy's own user has to reach ----
+
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).with_context(|| format!("setting permissions on {}", path.display()))
+}
+
+/// Create `dir` if needed and let other users pass through it, but not list it: rhinoserve runs with
+/// umask 077, so a folder it makes is closed to everyone but root, Caddy's own user included.
+/// Opening a folder uncovers what is in it. Something readable that was only private because the
+/// folder was closed (a database URL someone put in `/etc/rhinoserve`) is made private first.
+fn let_through(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+    if mode & 0o001 == 0 {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if !meta.is_symlink() {
+                set_mode(&entry.path(), meta.permissions().mode() & 0o700)?;
+            }
+        }
+    }
+    set_mode(dir, (mode | 0o011) & !0o022)
+}
+
+/// Write a file every user may read (so: nothing secret), whatever the umask or its old permissions.
+fn write_public(path: &Path, text: &str) -> Result<()> {
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    set_mode(path, 0o644)
+}
+
+/// An empty folder only root can enter, at a fixed place inside a folder only root can write to (so
+/// nobody else can have put it there first, unlike in `/tmp`). Anything left from before goes.
+fn fresh_private_dir(dir: &Path) -> Result<()> {
+    if dir.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(dir).with_context(|| format!("clearing {}", dir.display()))?;
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))
 }
 
 // ---- where Caddy runs ----
@@ -332,10 +398,11 @@ impl Host {
             o.http_port = Some(http);
             o.https_port = Some(https);
         }
-        if matches!(self, Host::Child(_)) {
-            // A laptop: never touch the trust store, and restart rather than reload.
-            o.skip_install_trust = true;
-            o.admin_off = true;
+        // Caddy offers to add its private CA to the system's trusted ones. On a laptop that is not
+        // ours to touch, and as a service it has no permission to.
+        o.skip_install_trust = true;
+        if matches!(self, Host::Systemd) {
+            o.admin_socket = Some(SYSTEMD_SOCKET.into());
         }
     }
 
@@ -409,19 +476,26 @@ impl Host {
     /// Check that Caddy accepts this configuration, before anything is changed.
     pub async fn validate(&self, caddyfile: &str, log: &Log) -> Result<()> {
         let (bin, dir) = match self {
-            Host::Systemd => (PathBuf::from(SYSTEMD_BIN), std::env::temp_dir()),
-            Host::Child(c) => (c.bin.clone(), c.dir.clone()),
+            Host::Systemd => (PathBuf::from(SYSTEMD_BIN), Path::new(SYSTEMD_BIN_DIR).join("check")),
+            Host::Child(c) => (c.bin.clone(), c.dir.join("check")),
             #[cfg(test)]
             Host::Fake(f) => {
                 f.calls.lock().unwrap().push("validate".into());
                 return Ok(());
             }
         };
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!("Caddyfile.check-{}", std::process::id()));
-        std::fs::write(&tmp, caddyfile)?;
-        let result = run(Command::new(&bin).args(["validate", "--adapter", "caddyfile", "--config"]).arg(&tmp)).await;
-        let _ = std::fs::remove_file(&tmp);
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        fresh_private_dir(&dir)?;
+        let result = async {
+            let config = dir.join("Caddyfile");
+            std::fs::write(&config, caddyfile)?;
+            // Checking a configuration makes Caddy create its private CA: here, not in root's home.
+            run(Command::new(&bin).args(["validate", "--adapter", "caddyfile", "--config"]).arg(&config).env("HOME", &dir).env("XDG_DATA_HOME", &dir).env("XDG_CONFIG_HOME", &dir)).await
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
         let (ok, out) = result?;
         if !ok {
             bail!("Caddy rejected the configuration: {}", out.lines().last().unwrap_or("").trim());
@@ -434,10 +508,15 @@ impl Host {
     pub async fn apply(&self, caddyfile: &str, log: &Log) -> Result<()> {
         match self {
             Host::Systemd => {
-                std::fs::create_dir_all(SYSTEMD_CONFIG_DIR)?;
-                let cfg = format!("{SYSTEMD_CONFIG_DIR}/Caddyfile");
-                std::fs::write(&cfg, caddyfile)?;
-                std::fs::write(SYSTEMD_UNIT, unit_file(SYSTEMD_BIN, &cfg))?;
+                // Every time, not only the first: this also repairs what an older version left closed.
+                for dir in [SYSTEMD_BIN_DIR, SYSTEMD_ETC, SYSTEMD_CONFIG_DIR] {
+                    let_through(Path::new(dir))?;
+                }
+                set_mode(Path::new(SYSTEMD_BIN), 0o755)?;
+                write_public(Path::new(SYSTEMD_CONFIG), caddyfile)?;
+                let unit = unit_file(SYSTEMD_BIN, SYSTEMD_CONFIG);
+                let same_unit = std::fs::read_to_string(SYSTEMD_UNIT).is_ok_and(|old| old == unit);
+                write_public(Path::new(SYSTEMD_UNIT), &unit)?;
                 for args in [vec!["daemon-reload"], vec!["enable", SYSTEMD_NAME]] {
                     let (ok, out) = run(Command::new("systemctl").args(&args)).await?;
                     if !ok {
@@ -445,7 +524,13 @@ impl Host {
                     }
                 }
                 let active = run(Command::new("systemctl").args(["is-active", "--quiet", SYSTEMD_NAME])).await?.0;
-                let verb = if active { "reload" } else { "start" };
+                // A reload keeps the process, so a changed service needs a restart. It is also the
+                // only way to a Caddy from an older version, which has no control socket yet.
+                let verb = match (active, same_unit) {
+                    (false, _) => "start",
+                    (true, true) => "reload",
+                    (true, false) => "restart",
+                };
                 log.line(&format!("{verb}ing Caddy"));
                 let (ok, out) = run(Command::new("systemctl").args([verb, SYSTEMD_NAME])).await?;
                 if !ok {
@@ -489,7 +574,7 @@ impl Host {
         }
     }
 
-    /// Wait until Caddy is accepting connections on its HTTP port.
+    /// Wait until Caddy is accepting connections on both its ports.
     pub async fn wait_ready(&self, log: &Log) -> Result<()> {
         #[cfg(test)]
         {
@@ -498,10 +583,11 @@ impl Host {
                 return Ok(());
             }
         }
-        let (http, _) = self.ports();
+        let (http, tls) = self.ports();
+        let open = |port| async move { tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() };
         for _ in 0..40 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", http)).await.is_ok() {
-                log.line(&format!("Caddy is answering on port {http}"));
+            if open(http).await && open(tls).await {
+                log.line(&format!("Caddy is answering on ports {http} and {tls}"));
                 return Ok(());
             }
             if let Host::Child(c) = self
@@ -512,7 +598,7 @@ impl Host {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let extra = if matches!(self, Host::Systemd) { journal_tail().await } else { String::new() };
-        bail!("Caddy did not start answering on port {http} within 20 seconds.{extra}")
+        bail!("Caddy did not start answering on ports {http} and {tls} within 20 seconds.{extra}")
     }
 
     pub async fn stop(&self, log: &Log) -> Result<()> {
@@ -559,43 +645,42 @@ async fn install_release(log: &Log) -> Result<()> {
             return Ok(());
         }
     let (_, uname) = run(Command::new("uname").arg("-m")).await?;
-    let arch = release_arch(&uname).ok_or_else(|| anyhow!("no Caddy release for this CPU ({})", uname.trim()))?;
-    let (tar_url, sums_url, file) = release_urls(CADDY_VERSION, arch);
-    let work = std::env::temp_dir().join(format!("rhinoserve-caddy-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
+    let (url, sha512) = release_arch(&uname).and_then(release).ok_or_else(|| anyhow!("there is no Caddy download for this CPU ({})", uname.trim()))?;
+    std::fs::create_dir_all(SYSTEMD_BIN_DIR)?;
+    let work = Path::new(SYSTEMD_BIN_DIR).join("download");
+    fresh_private_dir(&work)?;
     let result = async {
-        log.line(&format!("downloading Caddy {CADDY_VERSION} ({arch})"));
-        let tarball = work.join(&file);
-        let sums = work.join("checksums.txt");
-        for (url, dest) in [(&tar_url, &tarball), (&sums_url, &sums)] {
-            let (ok, out) = run(Command::new("curl").args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--max-time", "300", "-o"]).arg(dest).arg(url)).await?;
-            if !ok {
-                bail!("could not download {url}: {}", out.trim());
-            }
-        }
-        let expected = find_checksum(&std::fs::read_to_string(&sums)?, &file).ok_or_else(|| anyhow!("{file} is not in Caddy's checksum list"))?;
-        let actual = sha512_hex(&std::fs::read(&tarball)?);
-        if actual != expected {
-            bail!("the downloaded file does not match Caddy's published checksum; not installing it");
-        }
-        log.line("checksum verified");
-        let (ok, out) = run(Command::new("tar").args(["-xzf"]).arg(&tarball).arg("-C").arg(&work).arg("caddy")).await?;
+        log.line(&format!("downloading {url}"));
+        let archive = work.join("caddy.tar.gz");
+        let (ok, out) = run(Command::new("curl").args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--max-time", "300", "-o"]).arg(&archive).arg(&url)).await?;
         if !ok {
-            bail!("could not unpack the download: {}", out.trim());
+            bail!("could not download {url}: {}", out.trim());
         }
-        std::fs::create_dir_all("/opt/rhinoserve")?;
-        let staged = "/opt/rhinoserve/caddy.new";
-        std::fs::copy(work.join("caddy"), staged)?;
-        std::fs::set_permissions(staged, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-        std::fs::rename(staged, SYSTEMD_BIN)?;
-        let v = caddy_version(Path::new(SYSTEMD_BIN)).await.ok_or_else(|| anyhow!("the installed Caddy does not run"))?;
-        log.line(&format!("installed Caddy {v}"));
+        let v = install_archive(&archive, sha512, &work, Path::new(SYSTEMD_BIN)).await?;
+        log.line(&format!("the download is genuine; installed Caddy {v}"));
         Ok(())
     }
     .await;
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// Check a downloaded archive, unpack it in `work` and put its `caddy` at `dest`, in one step at the
+/// very end: whatever goes wrong before that, the Caddy already at `dest` is untouched. Returns the
+/// new version. `work` and `dest` must be on one file system.
+async fn install_archive(archive: &Path, sha512: &str, work: &Path, dest: &Path) -> Result<String> {
+    if sha512_hex(&std::fs::read(archive)?) != sha512 {
+        bail!("the downloaded Caddy is not the file Rhino Serve expects (its checksum differs), so it was not installed. Try again; if it happens again, something between this server and github.com is changing downloads");
+    }
+    let (ok, out) = run(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(work).arg("caddy")).await?;
+    if !ok {
+        bail!("could not unpack the download: {}", out.trim());
+    }
+    let unpacked = work.join("caddy");
+    set_mode(&unpacked, 0o755)?;
+    let v = caddy_version(&unpacked).await.ok_or_else(|| anyhow!("the downloaded Caddy does not run on this machine"))?;
+    std::fs::rename(&unpacked, dest)?;
+    Ok(v)
 }
 
 // ---- rhinoserve's own proxy, which can be moved while running ----
@@ -1057,33 +1142,101 @@ mod tests {
     }
 
     #[test]
-    fn release_files_and_checksums_are_found_and_verified() {
-        assert_eq!(release_arch("x86_64\n"), Some("amd64"));
-        assert_eq!(release_arch("aarch64"), Some("arm64"));
+    fn every_supported_machine_has_a_pinned_download() {
+        for (uname, arch) in [("x86_64\n", "amd64"), ("aarch64", "arm64")] {
+            assert_eq!(release_arch(uname), Some(arch));
+            let (url, sha512) = release(arch).unwrap();
+            assert_eq!(url, format!("https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"));
+            assert!(sha512.len() == 128 && sha512.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
         assert_eq!(release_arch("riscv64"), None);
-        let (tar, sums, file) = release_urls("2.10.0", "amd64");
-        assert_eq!(file, "caddy_2.10.0_linux_amd64.tar.gz");
-        assert_eq!(tar, "https://github.com/caddyserver/caddy/releases/download/v2.10.0/caddy_2.10.0_linux_amd64.tar.gz");
-        assert_eq!(sums, "https://github.com/caddyserver/caddy/releases/download/v2.10.0/caddy_2.10.0_checksums.txt");
-        let hash = sha512_hex(b"hello");
-        assert_eq!(hash.len(), 128);
-        assert_eq!(&hash[..16], "9b71d224bd62f378", "SHA-512 of `hello`");
-        let text = format!("{} caddy_2.10.0_linux_amd64.tar.gz\n{} caddy_2.10.0_linux_arm64.tar.gz\nshort  caddy_2.10.0_mac_arm64.tar.gz\n", hash, "0".repeat(128));
-        assert_eq!(find_checksum(&text, "caddy_2.10.0_linux_amd64.tar.gz"), Some(hash.clone()));
-        assert_eq!(find_checksum(&text, "caddy_2.10.0_linux_arm64.tar.gz"), Some("0".repeat(128)));
-        assert_eq!(find_checksum(&text, "caddy_2.10.0_mac_arm64.tar.gz"), None, "a malformed hash is not accepted");
-        assert_eq!(find_checksum(&text, "other.tar.gz"), None);
-        assert_ne!(sha512_hex(b"hellp"), hash, "a changed file does not match");
+        assert_eq!(CADDY_VERSION, "2.10.0", "a new version needs its own checksums in CADDY_SHA512");
+        assert_eq!(&sha512_hex(b"hello")[..16], "9b71d224bd62f378", "SHA-512 of `hello`");
     }
 
-    /// Real lines from Caddy {CADDY_VERSION}'s published checksum file (and the real download was
-    /// checked against the first one by hand): the format the installer depends on.
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rhinoserve-https-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn only_the_expected_archive_replaces_the_caddy_that_is_there() {
+        let dir = scratch("archive");
+        let (src, work, dest) = (dir.join("src"), dir.join("work"), dir.join("caddy"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(&dest, "the old one").unwrap();
+        let archive = dir.join("caddy.tar.gz");
+        let pack = |script: &str| {
+            std::fs::write(src.join("caddy"), script).unwrap();
+            assert!(std::process::Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&src).arg("caddy").status().unwrap().success());
+            sha512_hex(&std::fs::read(&archive).unwrap())
+        };
+
+        let good = pack("#!/bin/sh\necho v2.10.0 h1:x\n");
+        fresh_private_dir(&work).unwrap();
+        let err = install_archive(&archive, &"0".repeat(128), &work, &dest).await.unwrap_err().to_string();
+        assert!(err.contains("checksum differs") && err.contains("not installed"), "{err}");
+        assert!(!work.join("caddy").exists(), "a file that is not the expected one is not even unpacked");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
+
+        // The right file, but it does not run here: the old one stays too.
+        let broken = pack("#!/bin/sh\nexit 1\n");
+        assert!(install_archive(&archive, &broken, &work, &dest).await.is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
+
+        assert_eq!(pack("#!/bin/sh\necho v2.10.0 h1:x\n").len(), good.len());
+        let sha = sha512_hex(&std::fs::read(&archive).unwrap());
+        fresh_private_dir(&work).unwrap();
+        assert_eq!(install_archive(&archive, &sha, &work, &dest).await.unwrap(), "v2.10.0");
+        assert!(std::fs::read_to_string(&dest).unwrap().contains("echo v2.10.0"));
+        assert_eq!(mode(&dest), 0o755);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
-    fn the_real_caddy_checksum_file_format_is_understood() {
-        let real = "626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9  caddy_2.10.0_linux_amd64.tar.gz\n6d100bfd609e8cfe6a51afe1b86066ac68f53ac56670c74a7d7537d93c643aa7f0e82b9f3083218eee1d369a427bfcdafcb445c7a730f9fc0ddf546401d95484  caddy_2.10.0_linux_arm64.tar.gz\n";
-        assert_eq!(CADDY_VERSION, "2.10.0", "update these fixtures together with the pinned version");
-        assert_eq!(find_checksum(real, "caddy_2.10.0_linux_amd64.tar.gz").as_deref(), Some("626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9"));
-        assert_eq!(find_checksum(real, "caddy_2.10.0_linux_arm64.tar.gz").as_deref(), Some("6d100bfd609e8cfe6a51afe1b86066ac68f53ac56670c74a7d7537d93c643aa7f0e82b9f3083218eee1d369a427bfcdafcb445c7a730f9fc0ddf546401d95484"));
+    fn a_private_folder_is_always_new_and_closed() {
+        let dir = scratch("private");
+        let work = dir.join("download");
+        std::fs::create_dir(&work).unwrap();
+        set_mode(&work, 0o777).unwrap();
+        std::fs::write(work.join("planted"), "x").unwrap();
+        fresh_private_dir(&work).unwrap();
+        assert_eq!((mode(&work), std::fs::read_dir(&work).unwrap().count()), (0o700, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn caddy_gets_through_to_its_files_and_nothing_else_is_uncovered() {
+        let dir = scratch("open");
+        let etc = dir.join("etc");
+        // As umask 077 leaves it, with a file that was only private because the folder was closed.
+        for d in [etc.clone(), etc.join("caddy"), etc.join("other")] {
+            std::fs::create_dir(&d).unwrap();
+            set_mode(&d, 0o700).unwrap();
+        }
+        std::fs::write(etc.join("db-url"), "postgresql://user:password@host/db").unwrap();
+        set_mode(&etc.join("db-url"), 0o644).unwrap();
+        set_mode(&etc.join("other"), 0o755).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", etc.join("link")).unwrap();
+        for _ in 0..2 {
+            let_through(&etc).unwrap();
+            let_through(&etc.join("caddy")).unwrap();
+            write_public(&etc.join("caddy/Caddyfile"), "{}").unwrap();
+            assert_eq!((mode(&etc), mode(&etc.join("caddy")), mode(&etc.join("caddy/Caddyfile"))), (0o711, 0o711, 0o644));
+            assert_eq!((mode(&etc.join("db-url")), mode(&etc.join("other"))), (0o600, 0o700), "still private");
+        }
+        // A folder that was already open keeps what its owner chose, except that nobody else may write.
+        set_mode(&etc, 0o777).unwrap();
+        set_mode(&etc.join("other"), 0o755).unwrap();
+        let_through(&etc).unwrap();
+        assert_eq!((mode(&etc), mode(&etc.join("other"))), (0o755, 0o755));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Prints the unit file for inspection: `cargo test dump_unit -- --ignored --nocapture`.
@@ -1110,6 +1263,8 @@ mod tests {
             "ExecReload=/opt/rhinoserve/caddy reload --config /etc/rhinoserve/caddy/Caddyfile --adapter caddyfile --force",
             "DynamicUser=yes",
             "StateDirectory=rhinoserve-caddy",
+            "RuntimeDirectory=rhinoserve-caddy\nRuntimeDirectoryMode=0700\n",
+            "SystemCallErrorNumber=EPERM",
             "AmbientCapabilities=CAP_NET_BIND_SERVICE",
             "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
             "NoNewPrivileges=yes",

@@ -42,8 +42,10 @@ pub struct CaddyOptions {
     pub cloudflare: Option<Vec<String>>,
     /// Never try to install Caddy's private CA into the system trust store (tests, dev machines).
     pub skip_install_trust: bool,
-    /// Turn off Caddy's admin endpoint (when Caddy is restarted rather than reloaded).
-    pub admin_off: bool,
+    /// The unix socket Caddy takes new configurations on. Without one its control port is off and a
+    /// change needs a restart. Never its default, `localhost:2019`: every program on the machine,
+    /// deployed apps included, could use that to rewrite the routing.
+    pub admin_socket: Option<String>,
 }
 
 impl Default for CaddyOptions {
@@ -57,7 +59,7 @@ impl Default for CaddyOptions {
             https_port: None,
             cloudflare: None,
             skip_install_trust: false,
-            admin_off: false,
+            admin_socket: None,
         }
     }
 }
@@ -73,6 +75,9 @@ fn plain(label: &str, value: &str) -> Result<(), String> {
 pub fn caddyfile(o: &CaddyOptions) -> Result<String, String> {
     plain("--dashboard", &o.dashboard)?;
     plain("--upstream", &o.upstream)?;
+    if let Some(path) = &o.admin_socket {
+        plain("the control socket", path)?;
+    }
     if let Some(email) = &o.email {
         plain("--email", email)?;
         if !email.contains('@') {
@@ -98,8 +103,13 @@ pub fn caddyfile(o: &CaddyOptions) -> Result<String, String> {
     if o.skip_install_trust {
         global.push_str("\tskip_install_trust\n");
     }
-    if o.admin_off {
-        global.push_str("\tadmin off\n");
+    match &o.admin_socket {
+        Some(path) => global.push_str(&format!("\tadmin unix/{path}\n")),
+        None => global.push_str(
+            "\t# Caddy's control port is off: any program on this machine could use it to change where\n\
+             \t# requests go. After editing this file, restart Caddy (a reload needs the control port).\n\
+             \tadmin off\n",
+        ),
     }
     if let Some(p) = o.http_port {
         global.push_str(&format!("\thttp_port {p}\n"));
@@ -186,6 +196,15 @@ mod tests {
     }
 
     #[test]
+    fn caddys_control_port_is_never_open_to_other_programs() {
+        let by_hand = caddyfile(&CaddyOptions::default()).unwrap();
+        assert!(by_hand.contains("\tadmin off\n") && by_hand.contains("restart Caddy"), "{by_hand}");
+        let managed = caddyfile(&CaddyOptions { admin_socket: Some("/run/x/admin.sock".into()), ..Default::default() }).unwrap();
+        assert!(managed.contains("\tadmin unix//run/x/admin.sock\n") && !managed.contains("admin off"), "{managed}");
+        assert!(caddyfile(&CaddyOptions { admin_socket: Some("/run/x }".into()), ..Default::default() }).is_err());
+    }
+
+    #[test]
     fn options_change_the_file_and_the_redirect_keeps_a_custom_port() {
         let text = caddyfile(&CaddyOptions {
             dashboard: "127.0.0.1:9000".into(),
@@ -242,9 +261,9 @@ mod tests {
     }
 
     #[test]
-    fn dev_and_test_options_are_written_to_the_global_block() {
-        let text = caddyfile(&CaddyOptions { skip_install_trust: true, admin_off: true, internal: true, ..Default::default() }).unwrap();
-        assert!(text.contains("\tskip_install_trust\n") && text.contains("\tadmin off\n") && text.contains("\tlocal_certs\n"), "{text}");
+    fn the_private_ca_stays_out_of_the_trust_store_when_asked() {
+        let text = caddyfile(&CaddyOptions { skip_install_trust: true, internal: true, ..Default::default() }).unwrap();
+        assert!(text.contains("\tskip_install_trust\n") && text.contains("\tlocal_certs\n"), "{text}");
     }
 
     #[tokio::test]
