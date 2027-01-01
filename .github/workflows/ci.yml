@@ -3,6 +3,7 @@ on:
   push:
     branches: [rhinoserve, main, milestones-1-3]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
 concurrency:
@@ -14,6 +15,8 @@ env:
 
 jobs:
   test:
+    # Drafts skip this: the Linux workflow already tests every push to a feature branch.
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -25,6 +28,7 @@ jobs:
 
   # The oldest Rust the README promises.
   msrv:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -34,6 +38,7 @@ jobs:
       - run: cargo check --workspace --locked
 
   audit:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -45,6 +50,7 @@ jobs:
 
   # The same tests with the data in PostgreSQL instead of SQLite (the runner ships a server).
   postgres:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -61,6 +67,7 @@ jobs:
 
   # The end-to-end tests, once as plain processes and once with real systemd units, users and sandbox.
   smoke:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
