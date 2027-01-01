@@ -879,7 +879,8 @@ fn from(visitor: &str) -> String {
 
 #[tokio::test]
 async fn an_app_that_never_answers_gets_503s_and_does_not_affect_another() {
-    let (proxy, addr, _) = limited_proxy(Limits::default()).await;
+    let place = Duration::from_millis(300);
+    let (proxy, addr, _) = limited_proxy(Limits { place, ..Limits::default() }).await;
     proxy.trust_local_forwarding(true);
     proxy.set_hosts(hosts(&[("app.test", 1), ("stuck.test", 2)]));
     let stuck = Upstream::new(2, spawn_stuck_app().await);
@@ -904,19 +905,24 @@ async fn an_app_that_never_answers_gets_503s_and_does_not_affect_another() {
     // One visitor can only take half of what the app can do, so that others still reach it.
     waiting.extend(ask(MAX_IN_FLIGHT / 2, "192.0.2.1").await);
     in_flight(MAX_IN_FLIGHT / 2).await;
+    let asked = Instant::now();
     let (code, head, body) = fetch(addr, "stuck.test", "GET", "/", &from("192.0.2.1"), b"").await;
     assert_eq!(code, 429, "{body}");
+    assert!(asked.elapsed() >= place, "it waits for a place first");
     assert!(head.contains("retry-after: 1") && body.contains("from your address"), "{head} {body}");
     assert_eq!(fetch(addr, "app.test", "GET", "/", &from("192.0.2.1"), b"").await.0, 200, "the share is per app");
     waiting.extend(ask(MAX_IN_FLIGHT / 2, "192.0.2.2").await);
     in_flight(MAX_IN_FLIGHT).await;
 
+    let asked = Instant::now();
     let (code, head, body) = fetch(addr, "stuck.test", "GET", "/", &from("192.0.2.3"), b"").await;
     assert_eq!(code, 503, "{body}");
+    assert!(asked.elapsed() >= place, "this one too");
     assert!(head.contains("retry-after: 1") && body.contains("too many requests"), "{head} {body}");
     assert_eq!(stuck.inflight(), MAX_IN_FLIGHT, "a refused request is not counted");
     let snap = snap_of(&proxy, 2);
     assert_eq!((snap.s5xx, snap.limited), (1, 1), "but it is recorded");
+    assert!(snap.quantile_ms(1.0).unwrap() < 100.0, "the time it waited does not make the app look slow");
     assert_eq!(fetch(addr, "app.test", "GET", "/", &from("192.0.2.3"), b"").await.0, 200, "the other app is fine");
 
     // Visitors who give up make room again.
@@ -925,20 +931,132 @@ async fn an_app_that_never_answers_gets_503s_and_does_not_affect_another() {
     assert_eq!(stuck.requests_of.visitors(), 0);
 }
 
-#[test]
-fn one_visitor_gets_half_of_the_websockets_and_event_streams_of_an_app() {
+/// Over HTTP/2 one browser asks for a whole page of pictures at once, and it shows a broken picture
+/// for each one that is refused.
+#[tokio::test]
+async fn a_page_with_more_pictures_than_one_visitor_may_ask_for_at_once_loads_completely() {
+    let (proxy, addr, _) = limited_proxy(Limits::default()).await;
+    proxy.trust_local_forwarding(true);
+    proxy.set_hosts(hosts(&[("gallery.test", 2)]));
+    // Answers `/` only once the gate is open, and counts how many it is working on.
+    let (gate, now, most) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let picture = {
+        let (gate, now, most) = (gate.clone(), now.clone(), most.clone());
+        move || async move {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let _open = gate.acquire().await;
+            now.fetch_sub(1, Ordering::SeqCst);
+            "picture"
+        }
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = Upstream::new(2, listener.local_addr().unwrap().port());
+    let listener = listener.tap_io(|s| {
+        let _ = s.set_zero_linger(); // see connect_one_of_many
+    });
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/", get(picture)).route("/quick", get(|| async { "quick" }))).await.unwrap() });
+    proxy.set_upstream(2, Some(up.clone()), None);
+
+    let mut page = Vec::new();
+    for _ in 0..150 {
+        page.push(ask_as(addr, "gallery.test", "192.0.2.1").await);
+    }
+    while now.load(Ordering::SeqCst) < MAX_IN_FLIGHT / 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // None of them has been answered, and somebody else is served all the same.
+    let somebody_else = from("192.0.2.2");
+    let other = fetch(addr, "gallery.test", "GET", "/quick", &somebody_else, b"");
+    let other = tokio::time::timeout(Duration::from_secs(2), other).await.expect("has to wait behind the others");
+    assert_eq!((other.0, other.2.as_str()), (200, "quick"));
+    assert_eq!(now.load(Ordering::SeqCst), MAX_IN_FLIGHT / 2);
+
+    gate.add_permits(150);
+    for s in &mut page {
+        let mut start = [0u8; 12];
+        s.read_exact(&mut start).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&start), "HTTP/1.1 200", "a broken picture");
+    }
+    assert_eq!(most.load(Ordering::SeqCst), MAX_IN_FLIGHT / 2, "never more than that at once");
+    drop(page);
+    assert!(up.wait_drained(Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn while_a_request_waits_for_a_place_no_time_runs_and_a_deploy_waits_too() {
+    let answer = Duration::from_millis(300);
+    let (proxy, addr, up) = limited_proxy(Limits { answer, ..Limits::default() }).await;
+    let ip = "127.0.0.1".parse().unwrap();
+    let theirs: Vec<_> = (0..MAX_IN_FLIGHT / 2).map_while(|_| up.requests_of.take(ip, MAX_IN_FLIGHT / 2)).collect();
+    let waiting = tokio::spawn(async move { fetch(addr, "app.test", "POST", "/len", "", b"hello").await });
+    let mut leaves = connect_one_of_many(addr).await;
+    leaves.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n").await.unwrap();
+    tokio::time::sleep(answer * 2).await;
+    assert!(!waiting.is_finished());
+    assert_eq!(up.inflight(), 2, "otherwise a deploy would stop the app they are waiting for");
+
+    drop(leaves);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(up.inflight(), 1, "a visitor who leaves does not wait any longer");
+
+    drop(theirs);
+    let (code, _, body) = waiting.await.unwrap();
+    assert_eq!((code, body.as_str()), (200, "5"), "the app had its full time to answer");
+    assert!(snap_of(&proxy, 1).quantile_ms(1.0).unwrap() < answer.as_secs_f64() * 1e3, "and is not called slow");
+    assert!(up.wait_drained(Duration::from_secs(1)).await);
+    assert_eq!((up.requests_of.visitors(), up.requests.available_permits(), up.waiting.available_permits()), (0, MAX_IN_FLIGHT, MAX_WAITING));
+}
+
+/// What a future has come to by now, if it is done.
+pub(crate) fn ready<F: Future>(f: &mut Pin<Box<F>>) -> Option<F::Output> {
+    match f.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+#[tokio::test]
+async fn visitors_wait_behind_their_own_requests_first_and_only_so_many_wait() {
     let up = Upstream::new(1, 1);
-    let open = |ip: &str| {
-        let mut guard = InflightGuard::new(&up, up.requests_of.take(ip.parse().unwrap(), MAX_IN_FLIGHT / 2)?, None)?;
+    let ask = |visitor: u8| Box::pin(InflightGuard::new(&up, IpAddr::from([192, 0, 2, visitor]), None, Duration::from_secs(60)));
+    let mut served: Vec<_> = (0..MAX_IN_FLIGHT / 2).map(|_| ready(&mut ask(1)).unwrap().unwrap()).collect();
+    let mut greedy: Vec<_> = (0..MAX_WAITING).map(|_| ask(1)).collect();
+    assert!(greedy.iter_mut().all(|f| ready(f).is_none()));
+    assert_eq!(ready(&mut ask(1)).unwrap().err(), Some(Full::Visitor), "at once, if that many wait already");
+
+    // Others do not notice any of that.
+    served.extend((0..MAX_IN_FLIGHT / 2).map(|_| ready(&mut ask(2)).unwrap().unwrap()));
+    let mut others: Vec<_> = (0..MAX_WAITING).map(|n| ask(3 + (n * 2 / MAX_IN_FLIGHT) as u8)).collect();
+    assert!(others.iter_mut().all(|f| ready(f).is_none()), "the app has as much to do as it may have");
+    assert_eq!(ready(&mut ask(99)).unwrap().err(), Some(Full::App), "at once, if that many wait already");
+
+    // A greedy visitor's request ends. The place goes to whoever waited for the app, not to them.
+    served.swap_remove(0);
+    assert!(ready(&mut others[0]).is_some_and(|r| r.is_ok()) && ready(&mut greedy[0]).is_none());
+
+    drop((served, greedy, others));
+    assert_eq!((up.inflight(), up.requests_of.visitors(), up.requests.available_permits(), up.waiting.available_permits()), (0, 0, MAX_IN_FLIGHT, MAX_WAITING));
+}
+
+#[tokio::test]
+async fn one_visitor_gets_half_of_the_websockets_and_event_streams_of_an_app() {
+    let up = Upstream::new(1, 1);
+    let streams = || MAX_STREAMS - up.streams.available_permits();
+    let open = async |ip: &str| {
+        let mut guard = InflightGuard::new(&up, ip.parse().unwrap(), None, Duration::ZERO).await.ok()?;
         guard.mark_stream();
         Some(guard)
     };
-    let held: Vec<_> = (0..MAX_STREAMS).map_while(|_| open("192.0.2.1")).collect();
-    assert_eq!(up.streams.load(Ordering::Relaxed), MAX_STREAMS / 2);
+    let mut held = Vec::new();
+    while let Some(guard) = open("192.0.2.1").await {
+        held.push(guard);
+    }
+    assert_eq!(streams(), MAX_STREAMS / 2);
     assert_eq!(held.len(), MAX_STREAMS / 2 + MAX_IN_FLIGHT / 2, "the rest counts as requests in flight, until that share is used up too");
-    assert!(open("192.0.2.2").is_some_and(|g| g.stream), "there is room for another visitor");
-    drop(held);
-    assert_eq!((up.inflight(), up.streams.load(Ordering::Relaxed), up.requests_of.visitors(), up.streams_of.visitors()), (0, 0, 0, 0));
+    let other = open("192.0.2.2").await;
+    assert!(other.is_some() && streams() == MAX_STREAMS / 2 + 1, "there is room for another visitor");
+    drop((held, other));
+    assert_eq!((up.inflight(), streams(), up.requests_of.visitors(), up.streams_of.visitors()), (0, 0, 0, 0));
 }
 
 #[tokio::test]
@@ -1157,7 +1275,7 @@ async fn websockets_and_event_streams_outlive_the_timeouts_and_are_not_requests_
 
     drop((tunnels, streams));
     assert!(ws.wait_drained(Duration::from_secs(2)).await && sse.wait_drained(Duration::from_secs(2)).await);
-    assert_eq!(ws.streams.load(Ordering::Relaxed) + sse.streams.load(Ordering::Relaxed), 0);
+    assert_eq!((ws.streams.available_permits(), sse.streams.available_permits()), (MAX_STREAMS, MAX_STREAMS));
 }
 
 /// A body that says nothing and never ends.

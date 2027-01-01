@@ -43,6 +43,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Header names built once at compile time. Removing or inserting by `&str` would validate and
 /// lower-case the name on every call, on every request.
@@ -107,6 +108,10 @@ pub const DASHBOARD: i64 = 0;
 /// answering fills this up and then gets 503s, instead of taking every connection and socket the
 /// other apps need.
 const MAX_IN_FLIGHT: usize = 200;
+/// Requests that may wait for one of those: behind each visitor's own, and behind the release's. A
+/// browser asks for up to 250 things at once and does not ask again if it is refused. Each one that
+/// waits has a connection, so without this an app that stops answering would take them all.
+const MAX_WAITING: usize = 400;
 /// Open WebSockets and event streams one release may have (half of all connections), again half of
 /// them from one visitor, before more of them count as requests in flight.
 const MAX_STREAMS: usize = 1_000;
@@ -122,11 +127,14 @@ pub struct Upstream {
     /// The deploy id.
     pub instance: i64,
     pub port: u16,
-    /// Everything using this upstream, `streams` included.
+    /// Everything using this upstream: requests, those waiting for a place, and streams.
     inflight: AtomicUsize,
-    /// WebSockets and event streams. They stay open for hours by design, so they are not held
-    /// against [`MAX_IN_FLIGHT`].
-    streams: AtomicUsize,
+    /// Free places for requests ([`MAX_IN_FLIGHT`]) and for waiting for one ([`MAX_WAITING`]).
+    requests: Arc<Semaphore>,
+    waiting: Semaphore,
+    /// Free places for WebSockets and event streams ([`MAX_STREAMS`]). They stay open for hours by
+    /// design, so they are not held against the requests.
+    streams: Arc<Semaphore>,
     /// What each visitor has of the two.
     requests_of: Arc<Shares>,
     streams_of: Arc<Shares>,
@@ -141,7 +149,9 @@ impl Upstream {
             instance,
             port,
             inflight: AtomicUsize::new(0),
-            streams: AtomicUsize::new(0),
+            requests: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            waiting: Semaphore::new(MAX_WAITING),
+            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
             requests_of: Arc::default(),
             streams_of: Arc::default(),
             authority,
@@ -166,41 +176,71 @@ impl Upstream {
     }
 }
 
+/// While this exists, a deploy waits before it stops the upstream.
+struct InUse(Arc<Upstream>);
+
+impl InUse {
+    fn new(up: &Arc<Upstream>) -> Self {
+        up.inflight.fetch_add(1, Ordering::Relaxed);
+        Self(up.clone())
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Who has too much to do for one more request.
+#[derive(Debug, PartialEq)]
+enum Full {
+    Visitor,
+    App,
+}
+
 /// Held for as long as a request is being served from an upstream: through the response body,
 /// or for the whole life of an upgraded (WebSocket) connection.
 struct InflightGuard {
-    up: Arc<Upstream>,
-    stream: bool,
+    place: OwnedSemaphorePermit,
     share: Share,
     /// See [`Connections::visit`].
     _visit: Option<Share>,
+    /// Last, so that everything else has been given back when a deploy sees that this has gone.
+    up: InUse,
 }
 
 impl InflightGuard {
-    /// `None` if the upstream already has as much to do as it may have.
-    fn new(up: &Arc<Upstream>, share: Share, visit: Option<Share>) -> Option<Self> {
-        let before = up.inflight.fetch_add(1, Ordering::Relaxed);
-        let guard = Self { up: up.clone(), stream: false, share, _visit: visit };
-        (before.saturating_sub(up.streams.load(Ordering::Relaxed)) < MAX_IN_FLIGHT).then_some(guard)
+    /// Wait for a place, for at most `limit`: first for one of the visitor's own, and only then for
+    /// one of the app's. Whoever asks for too much at once waits behind their own requests, and not
+    /// in front of everybody else.
+    async fn new(up: &Arc<Upstream>, ip: IpAddr, visit: Option<Share>, limit: Duration) -> Result<Self, Full> {
+        let up = InUse::new(up);
+        let mut share = None;
+        let place = tokio::time::timeout(limit, async {
+            share = Some(up.0.requests_of.wait(ip, MAX_IN_FLIGHT / 2, MAX_WAITING).await?);
+            let places = up.0.requests.clone();
+            if let Ok(place) = places.clone().try_acquire_owned() {
+                return Some(place);
+            }
+            let _waiting = up.0.waiting.try_acquire().ok()?;
+            places.acquire_owned().await.ok()
+        });
+        match (place.await.ok().flatten(), share) {
+            (Some(place), Some(share)) => Ok(Self { place, share, _visit: visit, up }),
+            (None, Some(_)) => Err(Full::App),
+            (_, None) => Err(Full::Visitor),
+        }
     }
 
     /// The response turned out to be a WebSocket or an event stream.
     fn mark_stream(&mut self) {
-        if self.up.streams.load(Ordering::Relaxed) < MAX_STREAMS
-            && let Some(share) = self.up.streams_of.take(self.share.visitor, MAX_STREAMS / 2) {
-                self.up.streams.fetch_add(1, Ordering::Relaxed);
-                self.stream = true;
+        let up = &self.up.0;
+        if let Ok(place) = up.streams.clone().try_acquire_owned()
+            && let Some(share) = up.streams_of.take(self.share.visitor, MAX_STREAMS / 2) {
+                self.place = place;
                 self.share = share;
             }
-    }
-}
-
-impl Drop for InflightGuard {
-    fn drop(&mut self) {
-        self.up.inflight.fetch_sub(1, Ordering::Relaxed);
-        if self.stream {
-            self.up.streams.fetch_sub(1, Ordering::Relaxed);
-        }
     }
 }
 
@@ -613,17 +653,25 @@ impl Proxy {
 
         // One visitor gets a part of what there is: of all connections, if this one is a local
         // proxy's (otherwise that was settled when it was accepted), and of this app's requests.
-        let visit = local_proxy.then(|| self.connections.visit(client_ip));
-        let share = upstream.requests_of.take(client_ip, MAX_IN_FLIGHT / 2);
-        let (None | Some(Some(_)), Some(share)) = (&visit, share) else {
-            stats.record(429, micros(started));
-            stats.record_limited();
-            return too_many();
+        let place = match local_proxy.then(|| self.connections.visit(client_ip)) {
+            Some(None) => Err(Full::Visitor),
+            visit => InflightGuard::new(&upstream, client_ip, visit.flatten(), self.connections.limits.place).await,
         };
-        let Some(mut guard) = InflightGuard::new(&upstream, share, visit.flatten()) else {
-            stats.record(503, micros(started));
-            return busy("this app is handling too many requests; try again in a moment");
+        // The time it waited for a place is left out of the response times: they tell how fast the
+        // app is, and one visitor who asks for too much at once must not make it look slow.
+        let mut guard = match place {
+            Ok(guard) => guard,
+            Err(Full::Visitor) => {
+                stats.record(429, 0);
+                stats.record_limited();
+                return too_many();
+            }
+            Err(Full::App) => {
+                stats.record(503, 0);
+                return busy("this app is handling too many requests; try again in a moment");
+            }
         };
+        let started = Instant::now();
         let upgrade = is_upgrade(req.headers());
         let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
 

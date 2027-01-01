@@ -71,6 +71,8 @@ pub(crate) struct Limits {
     pub dashboard: (usize, usize),
     pub head: Duration,
     pub stall: Duration,
+    /// How long a request may wait for a place at its app. The app is not being waited for yet.
+    pub place: Duration,
     /// How long an app may take to send response headers, once it has the whole request.
     pub answer: Duration,
 }
@@ -82,6 +84,7 @@ impl Default for Limits {
             dashboard: (200, 100),
             head: Duration::from_secs(30),
             stall: Duration::from_secs(60),
+            place: Duration::from_secs(5),
             answer: Duration::from_secs(120),
         }
     }

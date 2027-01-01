@@ -63,6 +63,7 @@ echo '{"name":"fixture","version":"1.0.0","scripts":{"start":"node server.js"}}'
 cat >"$WORK/app/server.js" <<'JS'
 const server = require('http').createServer((req, res) => {
   if (req.url === '/hang') return; // never answers
+  if (req.url === '/picture') return setTimeout(() => res.end('picture'), 200);
   res.setHeader('Set-Cookie', ['rhinoserve_session=from-app', 'mine=1']);
   res.end(JSON.stringify(req.headers.cookie ?? null));
 });
@@ -212,16 +213,21 @@ restart
 PYTHONPATH="$WORK" python3 - "$PPORT" <<'PY' || fail "see above"
 from clients import *
 proxy = int(sys.argv[1])
+# Over HTTP/2 a browser asks for a whole page at once, and a local proxy passes it on like this.
+page = [send(proxy, f"GET /picture HTTP/1.1\r\nHost: one.localhost\r\n{visitor(1)}\r\n".encode(), many=True) for _ in range(150)]
+codes = [s.recv(65536)[9:12].decode() for s in page]
+check(codes == ["200"] * 150, "a page with 150 pictures loads completely", str({c: codes.count(c) for c in codes}))
+for s in page: s.close()
 waiting = [hang(proxy, 1) for _ in range(100)]
 time.sleep(1)
 answer, took = request(proxy, "stuck.localhost", headers=visitor(1))
-check(answer.startswith("HTTP/1.1 429") and "retry-after: " in answer and took < 1, "one visitor gets 100 requests in flight, then a quick 429", answer)
+check(answer.startswith("HTTP/1.1 429") and "retry-after: " in answer and 4 < took < 8, "one visitor gets 100 requests in flight; another waits 5s and then gets a 429", f"{took:.2f}s {answer}")
 answer, _ = request(proxy, "stuck.localhost", headers=visitor(2))
 check(answer.startswith("HTTP/1.1 200"), "another visitor still reaches the same app", answer)
 waiting += [hang(proxy, 2) for _ in range(100)]
 time.sleep(1)
 answer, took = request(proxy, "stuck.localhost", headers=visitor(3))
-check(answer.startswith("HTTP/1.1 503") and "retry-after: " in answer and took < 1, "beyond 200 requests in flight everyone gets a quick 503 with Retry-After", answer)
+check(answer.startswith("HTTP/1.1 503") and "retry-after: " in answer and 4 < took < 8, "beyond 200 requests in flight everyone waits 5s and then gets a 503 with Retry-After", f"{took:.2f}s {answer}")
 answer, took = request(proxy, "one.localhost", headers=visitor(1))
 check(answer.startswith("HTTP/1.1 200") and took < 1, "the other app answers as usual", f"{took:.2f}s {answer}")
 for s in waiting: s.close()

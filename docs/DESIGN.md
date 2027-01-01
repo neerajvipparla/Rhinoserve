@@ -294,6 +294,14 @@ Where the code differs from, or narrows, the design above:
     own port has 200 more that nobody else can take, so its owner can still get in and stop an app.
   - Each release may have 200 requests in flight, and the dashboard too; beyond that the answer is a
     503 with `Retry-After`, so one app that stops answering cannot take what the others need.
+  - A request to an app first waits up to 5s for a place: over HTTP/2 a browser asks for a whole page
+    of up to 250 pictures at once, and shows a broken one for each that is refused. It waits behind
+    its own address's requests first and only then for one of the app's places, in order of arrival,
+    so an address that asks for too much does not hold up others. At most 400 wait behind each
+    address and 400 behind each release; any more are refused at once. Each of them also has one of
+    the 2,000 connections. A deploy waits for them like for requests in flight (`inflight` in
+    `/api/v1/proxy/stats` counts them too). The time an app has to answer starts when they get their
+    place, and the response times leave the wait out.
     WebSockets and event streams do not count as requests in flight (up to 1,000 per release).
     Once a visitor or an app closes its side of a WebSocket, the other has 30s to do the same.
     At most 64 idle connections to an app are kept, for 20s.
@@ -302,12 +310,12 @@ Where the code differs from, or narrows, the design above:
     flight on the dashboard, and 4 of the 8 webhook bodies that are read at once. Half, because many
     people can share an address behind a mobile network or a CDN. An IPv6 /64 counts as one address.
     Over its connections, an address first loses its own idle ones and is then refused; over the
-    others it gets a 429 (webhooks: a 503 after waiting 3s). Two addresses together can still fill a
+    others it gets a 429 (requests to an app: after the 5s above; webhooks: a 503 after 3s). Two addresses together can still fill a
     limit: this stops one careless or hostile client, not a distributed attack.
   - A reverse proxy on this machine is not one visitor. If it is trusted (managed HTTPS, or
     `--trust-local-proxy`), its connections are not counted per address; each request it passes on
     counts as one connection of the address it names last in `X-Forwarded-For`. An untrusted one
-    counts as a single visitor.
+    counts as a single visitor, and so does a load balancer on another machine, always.
 - **The sign-in cookie** (`rhinoserve_session`) never reaches an app: browsers send it to every port
   of the dashboard's host, and whoever has it is the admin. The proxy takes it out of `Cookie`
   (everything else stays byte for byte) and drops a `Set-Cookie` of that name coming from an app.
@@ -732,7 +740,7 @@ Where the code differs from, or narrows, the design above:
   1.3 million further requests; idle CPU under 2%. Throughput is printed, not asserted.
 - **Hostile traffic test:** `scripts/e2e/proxy.sh` (dev mode and real systemd) holds real sockets
   open against the real limits: slow headers and sign-ins, 2,500 idle connections, an app that never
-  answers, one visitor taking more than their share, WebSockets that stay quiet or are abandoned,
+  answers, one visitor taking more than their share, a page of 150 pictures, WebSockets that stay quiet or are abandoned,
   the sign-in cookie, unsigned webhooks, and running out of files.
 - **Verification:** `cargo test --workspace` (122 unit tests); `scripts/smoke.sh` (184 end-to-end
   checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
