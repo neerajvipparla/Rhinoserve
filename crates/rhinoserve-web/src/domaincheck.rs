@@ -351,13 +351,13 @@ mod tests {
     #[test]
     fn dns_is_classified_as_cloudflare_this_server_elsewhere_or_missing() {
         let cf = cidrs(&["104.16.0.0/13".to_string(), "2606:4700::/32".to_string()]);
-        let me = Some(ip("140.245.195.140"));
+        let me = Some(ip("192.0.2.140"));
         assert_eq!(classify(&[], &cf, me), Dns::NotFound);
         assert_eq!(classify(&[ip("104.21.42.229"), ip("2606:4700:3031::ac43:a7aa")], &cf, me), Dns::Cloudflare);
-        assert_eq!(classify(&[ip("140.245.195.140")], &cf, me), Dns::ThisServer);
+        assert_eq!(classify(&[ip("192.0.2.140")], &cf, me), Dns::ThisServer);
         assert_eq!(classify(&[ip("1.2.3.4")], &cf, me), Dns::Elsewhere(vec![ip("1.2.3.4")]));
         assert_eq!(classify(&[ip("104.21.42.229"), ip("1.2.3.4")], &cf, me), Dns::Elsewhere(vec![ip("104.21.42.229"), ip("1.2.3.4")]), "a mix is not clean");
-        assert_eq!(classify(&[ip("140.245.195.140")], &cf, None), Dns::Elsewhere(vec![ip("140.245.195.140")]), "without our own address it cannot be called ours");
+        assert_eq!(classify(&[ip("192.0.2.140")], &cf, None), Dns::Elsewhere(vec![ip("192.0.2.140")]), "without our own address it cannot be called ours");
     }
 
     #[test]
