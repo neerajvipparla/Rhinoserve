@@ -493,10 +493,10 @@ Where the code differs from, or narrows, the design above:
     server adds its round-trip time to each (about ten queries for the dashboard). Keep rhinoserve
     and the database in the same region. Not yet optimised: sessions are checked on every request
     and the sampler writes one statement per project per tick.
-  - **Tests.** `scripts/test-postgres.sh` runs the whole suite on SQLite and then on PostgreSQL in
-    throwaway containers (a plain server and a TLS server with a private CA); `PG_VERSION=15` picks
-    the version. The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184
-    end-to-end checks with `RHINOSERVE_DATABASE_URL` set.
+  - **Tests.** CI runs the whole suite on SQLite and again on PostgreSQL, and
+    `scripts/test-postgres-tls.sh` covers TLS with a private CA; both use an ordinary PostgreSQL.
+    The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184 end-to-end
+    checks with `RHINOSERVE_DATABASE_URL` set.
 - **Doppler:** a project's environment variables can come from Doppler instead of the settings form.
   The owner pastes a Doppler *service token* (`dp.st.…`, which names one project and config by
   itself) on the project page; Rhino Serve verifies it against Doppler before saving it, and from then
@@ -667,8 +667,8 @@ Where the code differs from, or narrows, the design above:
     is covered by unit tests and a hand-built equivalent running in production.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
-- **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`
-  (real systemd, Linux). Asserted on any machine: no request dropped or misrouted under 64
+- **Load test:** `scripts/loadtest.sh` (dev mode), or with `RHINOSERVE_MODE=system` as root on a Linux
+  server (real systemd). Asserted on any machine: no request dropped or misrouted under 64
   keep-alive connections; the proxy's counters equal what was sent and bytes served; the rate limit
   admits `burst + rate x time` within 6% (measured 1199 against an expected 1200) with every
   rejection a 429 carrying `Retry-After`; a forged `X-Forwarded-For` does not evade it; unlimited
@@ -678,11 +678,10 @@ Where the code differs from, or narrows, the design above:
   other projects keep serving; dashboard pages stay correct under load; memory does not grow over
   1.3 million further requests; idle CPU under 2%. Throughput is printed, not asserted.
 - **Verification:** `cargo test --workspace` (122 unit tests); `scripts/smoke.sh` (184 end-to-end
-  checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
-  script against the real systemd runner inside a throwaway privileged Debian container (needs
-  Docker on the machine running the test; Rhino Serve itself never uses it). Last results: 184 checks in dev mode, 212 under real
-  systemd, and the 43-check load test under real systemd (`TESTS="smoke load"`), all passing. The script covers login, static and Node
-  deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
+  checks in dev mode against local git repos); and the same script with `RHINOSERVE_MODE=system`,
+  which CI runs as root on a Linux machine with real systemd. Last results: 184 checks in dev mode,
+  212 under real systemd, and the 43-check load test under real systemd, all passing. The script
+  covers login, static and Node deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
   the swap, a failed deploy keeping the old release, rollback, upgrade tunnelling, 429/404/503/400,
   untrusted-repo symlinks, signed webhooks (wrong secret, missing header, tampered body, wrong
   content type, replay), polling, a failing commit not redeploying, previews (production variable

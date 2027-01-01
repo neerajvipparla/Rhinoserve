@@ -2,7 +2,7 @@
 # Load and behaviour tests for the proxy, rate limiting, request metrics and resource use.
 #
 #   scripts/loadtest.sh             dev mode, against a release build
-#   RHINOSERVE_MODE=system ...         the real systemd runner (run it with TESTS="load" scripts/test-systemd.sh)
+#   RHINOSERVE_MODE=system ...         the real systemd runner (as root, on Linux)
 #
 # Every check states its pass criterion. Throughput figures are printed but not asserted, since
 # they depend on the machine; what is asserted is behaviour that must hold on any machine:

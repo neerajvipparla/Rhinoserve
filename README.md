@@ -274,11 +274,11 @@ cargo test --workspace           # unit tests; runs on SQLite
 scripts/smoke.sh                 # end to end in dev mode (needs git, curl, node, npm, python3, lsof)
 scripts/loadtest.sh              # proxy, rate limit and resource behaviour under load
 scripts/bench.sh [label]         # throughput and resource numbers
-scripts/test-systemd.sh          # the smoke test against real systemd, in a throwaway Docker container
-scripts/test-postgres.sh         # the whole suite against PostgreSQL, in throwaway Docker containers
+scripts/test-postgres-tls.sh     # the database tests that need TLS, with this machine's own PostgreSQL
 ```
 
-Docker is used only by the last two test scripts. Rhino Serve itself never uses it.
+The same smoke test against real systemd, and the whole suite against PostgreSQL, run on GitHub's
+Linux machines: see [CONTRIBUTING.md](CONTRIBUTING.md). Nothing here uses Docker.
 
 The dashboard is server-rendered ([maud](https://maud.lambda.xyz)) with one embedded stylesheet and
 no JavaScript beyond the live log streams, so there is no Node build step.
