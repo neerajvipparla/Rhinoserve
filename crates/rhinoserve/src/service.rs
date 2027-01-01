@@ -199,6 +199,13 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
 
     // Everything slow or likely to fail comes first, while the old version is still serving.
     settle(&data, &bin)?;
+    // Before the first copy, so that a refusal leaves nothing on a disk that is full already.
+    let size = |files: &[PathBuf]| files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum::<u64>();
+    let need = size(&[binary.into(), bin.clone()]) + if has_db { size(&db_files(&db)) * 2 } else { 0 } + (50 << 20);
+    let free = sys.free.map_or_else(|| free_bytes(&data), Ok)?;
+    if free < need {
+        bail!("not enough disk space to keep a copy of the program and the database: {} needed in {}, {} free. Nothing was changed.", human(need), settings.data_dir().display(), human(free));
+    }
     make_dir(&saved, 0o700)?;
     let staged = bin.with_file_name(".rhinoserve.next");
     copy_file(binary, &staged, 0o755)?;
@@ -209,13 +216,6 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
         }
         None => String::new(),
     };
-    if has_db {
-        let size: u64 = db_files(&db).iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
-        let (need, free) = (size * 2 + (50 << 20), free_bytes(&data)?);
-        if free < need {
-            bail!("not enough disk space to keep a copy of the database: {} needed in {}, {} free. Nothing was changed.", human(need), settings.data_dir().display(), human(free));
-        }
-    }
 
     sys.hold_signals();
     let mut undo = Undo::default();
@@ -367,6 +367,17 @@ pub mod tests {
         let previous = Release::of(&s.sys, &s.path("/srv/rhinoserve/previous/rhinoserve")).unwrap();
         assert_eq!(previous.version, "1.0.0", "a failed update does not cost the version before");
         assert!(!s.exists("/srv/rhinoserve/updating"));
+    }
+
+    #[test]
+    fn a_full_disk_is_noticed_before_anything_is_written() {
+        let mut s = installed();
+        s.sys.free = Some(40 << 20);
+        let calls = s.calls("systemctl").len();
+        let err = put(&s, &s.program("1.1.0", db::schema_versions(), ""), None).unwrap_err().to_string();
+        assert!(err.contains("not enough disk space") && err.contains("40 MB free"), "{err}");
+        assert!(!s.exists("/srv/rhinoserve/updating") && !s.exists("/usr/local/bin/.rhinoserve.next"));
+        assert_eq!((s.installed().as_str(), s.calls("systemctl").len()), ("1.0.0", calls));
     }
 
     #[test]

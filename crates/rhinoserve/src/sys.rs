@@ -28,22 +28,25 @@ pub struct Sys {
     /// How long a service gets to become healthy, and the pause between looks.
     pub patience: Duration,
     pub pause: Duration,
+    /// Tests only: pretend that this much disk space is free.
+    pub free: Option<u64>,
 }
 
 impl Sys {
     pub fn real() -> Self {
-        Self { root: "/".into(), tools: None, patience: Duration::from_secs(90), pause: Duration::from_secs(1) }
+        Self { root: "/".into(), tools: None, patience: Duration::from_secs(90), pause: Duration::from_secs(1), free: None }
     }
 
     #[cfg(test)]
     pub fn fake(root: &Path, tools: &Path) -> Self {
-        Self { root: root.into(), tools: Some(tools.into()), patience: Duration::from_secs(2), pause: Duration::from_millis(5) }
+        Self { root: root.into(), tools: Some(tools.into()), patience: Duration::from_secs(2), pause: Duration::from_millis(5), free: None }
     }
 
-    /// Where an absolute path really is (the same place, except in tests).
+    /// Where an absolute path really is (the same place, except in tests). A relative one, such as
+    /// `--data-dir ./data`, is left alone.
     pub fn path(&self, path: impl AsRef<Path>) -> PathBuf {
         let path = path.as_ref();
-        self.root.join(path.strip_prefix("/").unwrap_or(path))
+        path.strip_prefix("/").map_or_else(|_| path.to_path_buf(), |inside| self.root.join(inside))
     }
 
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -62,8 +65,8 @@ impl Sys {
         let out = self.command(program).args(args).output().with_context(|| format!("running {name}"))?;
         if !out.status.success() {
             let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let action = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
-            bail!("`{name} {action}` failed: {}", if said.is_empty() { out.status.to_string() } else { said });
+            let action = args.first().map(|a| format!(" {}", a.as_ref().to_string_lossy())).filter(|a| !a.starts_with(" -")).unwrap_or_default();
+            bail!("`{name}{action}` failed: {}", if said.is_empty() { out.status.to_string() } else { said });
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -349,6 +352,14 @@ mod tests {
         assert_eq!(hand_written.data_dir(), Path::new(DEFAULT_DATA_DIR));
         assert!(!hand_written.uses_postgres());
         assert!(Settings::parse("RHINOSERVE_BIND=nonsense").bind().unwrap_err().to_string().contains("nonsense"));
+    }
+
+    #[test]
+    fn a_relative_folder_is_not_mistaken_for_one_at_the_top_of_the_disk() {
+        let sys = Sys::real();
+        assert_eq!(sys.path("data"), Path::new("data"));
+        assert_eq!(sys.path("./.rhinoserve"), Path::new("./.rhinoserve"));
+        assert_eq!(sys.path("/srv/x"), Path::new("/srv/x"));
     }
 
     #[test]
