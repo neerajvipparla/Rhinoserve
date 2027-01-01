@@ -211,6 +211,27 @@ async fn the_recovery_key_takes_the_password_and_has_to_be_confirmed() {
 }
 
 #[tokio::test]
+async fn an_app_without_a_domain_gets_a_port_and_the_last_step_links_to_it() {
+    let state = crate::state::test_state_with_proxy("127.0.0.1:8000".parse().unwrap());
+    let mut owner = owner_of(&state).await;
+    assert_eq!(location(&owner.post("/setup/project", "name=api&branch=main&repo_url=%2Fr").await), "/setup");
+    let p = state.db.list_projects().unwrap().remove(0);
+    let port = p.public_port.expect("a port was opened");
+    assert!(state.public_ports.is_open(port, p.id));
+    let deploy = state.db.create_deploy(p.id, "main", "manual").unwrap();
+    state.db.set_deploy_process(deploy, 41234, None).unwrap();
+    state.db.promote_deploy(p.id, deploy).unwrap();
+    owner.headers[0].1 = "box.example:8080".into();
+    let page = text(owner.get("/setup?step=deploy").await).await;
+    assert!(page.contains("api is running") && page.contains(&format!("href=\"http://box.example:{port}\"")), "{page}");
+    assert!(!page.contains("41234"), "the app's own port is not for visitors");
+
+    crate::ports::change(&state, p.id, None).await.unwrap();
+    let page = text(owner.get("/setup?step=deploy").await).await;
+    assert!(page.contains("Visitors cannot reach it yet"), "{page}");
+}
+
+#[tokio::test]
 async fn a_project_with_its_domain_and_database() {
     let state = test_state();
     let owner = owner_of(&state).await;

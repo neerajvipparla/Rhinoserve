@@ -10,6 +10,7 @@ if [ -n "${RHINOSERVE_BIN:-}" ]; then BIN="$RHINOSERVE_BIN"; else cargo build -q
 WORK="$(mktemp -d)"
 DATA="$WORK/data"
 PORT="${PORT:-18280}"
+PPORT="${PPORT:-$((PORT + 1000))}"
 BASE="http://127.0.0.1:$PORT"
 JAR="$WORK/cookies.txt"
 LOG="$WORK/server.log"
@@ -36,7 +37,7 @@ has() { grep -c -- "$1" >/dev/null; } # reads all its input: see scripts/smoke.s
 OPTIONS=(--data-dir "$DATA" --secret-key-file "$WORK/etc/secret.key")
 if [ "$MODE" = dev ]; then OPTIONS+=(--dev); fi
 start_server() {
-  "$BIN" "${OPTIONS[@]}" serve --bind "127.0.0.1:$PORT" --no-repos-dir >>"$LOG" 2>&1 & SERVER_PID=$!
+  "$BIN" "${OPTIONS[@]}" serve --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --no-repos-dir >>"$LOG" 2>&1 & SERVER_PID=$!
   for _ in $(seq 1 100); do kill -0 "$SERVER_PID" 2>/dev/null || break; curl -sf "$BASE/healthz" >/dev/null 2>&1 && return; sleep 0.1; done
   fail "the server did not start"
 }

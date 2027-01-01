@@ -832,10 +832,11 @@ async fn a_project_with_a_damaged_secret_fails_clearly_and_the_others_work() {
     assert!(state.proxy.upstream_of(good).is_some() && state.proxy.upstream_of(broken).is_none());
     assert!(error().unwrap().contains("the variables of project"), "{:?}", error());
 
-    // Strangers learn nothing about it.
-    let res = Client::new(&state, "198.51.100.9").post(&format!("/hooks/github/{broken}"), "{}").await;
-    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(text(res).await, r#"{"error":"internal error"}"#);
+    // Strangers learn nothing about it, not even that it exists. (`hooks.rs` tests signed requests.)
+    let stranger = Client::new(&state, "198.51.100.9");
+    let [known, unknown] = [stranger.post(&format!("/hooks/github/{broken}"), "{}").await, stranger.post("/hooks/github/999", "{}").await];
+    assert_eq!((known.status(), unknown.status()), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
+    assert_eq!(text(known).await, text(unknown).await);
 }
 
 /// A webhook receiver. Returns its address and the requests it gets, headers and all.

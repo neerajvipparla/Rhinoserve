@@ -44,6 +44,8 @@ const CHECK_LIMIT: Duration = Duration::from_secs(10);
 
 /// What the owner said they saved. Nothing else can know.
 const KEY_SAVED: &str = "setup.key_saved";
+/// Ports to try for an app without a domain.
+const APP_PORTS: std::ops::RangeInclusive<u16> = 8100..=8119;
 /// What was tried for HTTPS (mode, domain, email), to fill in again if it did not work.
 const TRIED: &str = "setup.https";
 const DATABASE_URL: &str = "DATABASE_URL";
@@ -477,7 +479,7 @@ fn project_step(existing: Option<&Project>, f: &ProjectForm) -> Markup {
                 input.input #pb type="text" name="branch" value=(if f.branch.is_empty() { "main" } else { &f.branch }) autocomplete="off" autocapitalize="off" spellcheck="false" required; }
             div.field { label for="pd" { "Domain for the app (optional)" }
                 input.input #pd type="text" name="domain" value=(f.domain) placeholder="app.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pdh";
-                p.help #pdh { "Point its DNS at this server, as you did for the dashboard. Without one, the app is reached by this server's address and a port." } }
+                p.help #pdh { "Point its DNS at this server, as you did for the dashboard. Without one, a port is opened for it, and the app is reached by this server's address and that port." } }
             div.field { button.btn type="submit" { "Create project" } }
         }
         div.card-actions { (next_button(Step::Project, false)) }
@@ -508,6 +510,14 @@ pub async fn project(State(state): State<AppState>, AuthUser(user): AuthUser, Cl
             let done = done(&state, Some(&p))?;
             let why = format!("The project was created, but without its domain: {why} You can set one on the project's page.");
             return Ok(private(html_status(StatusCode::BAD_REQUEST, shell(&user, Step::Project, &done, false, Some(("destructive", &why)), project_step(Some(&p), &ProjectForm::default())))));
+        }
+    } else if state.opts.proxy_bind.is_some() {
+        // If none can be opened the app still runs, and the last step says what is missing.
+        for port in APP_PORTS {
+            if crate::ports::change(&state, id, Some(port)).await.is_ok() {
+                state.audit(&user.username, &ip, "project.public_port", f.name.trim(), &format!("port {port}"));
+                break;
+            }
         }
     }
     go_on(&state, Step::Project)
@@ -609,7 +619,7 @@ fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>,
     Ok(markup! {
         @if d.status == status::LIVE {
             (card(Some(&format!("{} is running", p.name)), None, markup! {
-                p { (app_link(state, headers, p, d.port)?) }
+                (app_link(state, headers, p)?)
                 @if !key_saved { div style="margin-top:16px" { (alert("", "You have not saved your recovery key yet. You need it if you ever lose this server.")) } }
                 div.card-actions { (finish("btn")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Open the project" } @if !key_saved { a.btn.ghost href="/setup?step=key" { "Save the recovery key" } } }
             }))
@@ -622,22 +632,25 @@ fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>,
     })
 }
 
-/// Where the app answers, for the owner to open. Through an SSH tunnel the browser's own idea of the
-/// server's address is no use.
-fn app_link(state: &AppState, headers: &HeaderMap, p: &Project, port: Option<u16>) -> Result<Markup, AppError> {
-    if let (Some(domain), Some(addr)) = (state.db.project_domains(p.id)?.first(), state.public_addr()) {
-        return Ok(views::ext_link(&views::public_url(domain, addr)));
-    }
-    let Some(port) = port else { return Ok(markup! {}) };
-    let host = routes::host_of(headers);
-    let host = match domaincheck::own_public_address() {
-        Some(ip) if routes::is_local(&host) && !state.opts.dev_mode => ip.to_string(),
-        _ => host,
+/// Where the app answers, for the owner to open: its domain, else the port that was opened for it.
+fn app_link(state: &AppState, headers: &HeaderMap, p: &Project) -> Result<Markup, AppError> {
+    let open = p.public_port.filter(|port| state.public_ports.is_open(*port, p.id));
+    // Through an SSH tunnel the browser's own idea of the server's address is no use.
+    let asked_as = routes::host_of(headers);
+    let host = match state.opts.proxy_bind.map(|bind| bind.ip()) {
+        Some(ip) if routes::is_local(&asked_as) && ip.is_unspecified() => domaincheck::own_public_address().map(|ip| ip.to_string()),
+        Some(ip) if routes::is_local(&asked_as) && !ip.is_loopback() => Some(ip.to_string()),
+        _ => Some(asked_as),
     };
+    let domains = state.db.project_domains(p.id)?;
     Ok(markup! {
-        (views::ext_link(&views::app_url(&host, port)))
-        p.help {
-            "If it does not open, your provider's firewall may be closed for port " (port) ". The port changes with every deploy: for an address that stays, give the project a domain or a fixed port on its page."
+        @match (views::visitor_url(host.as_deref().unwrap_or("<this server's address>"), state.public_addr(), &domains, open), &host) {
+            (Some(url), None) if domains.is_empty() => p { code { (url) } },
+            (Some(url), _) => p { (views::ext_link(&url)) },
+            (None, _) => p { "Visitors cannot reach it yet: it has no domain, and no port is open for it. Open the project and add one." },
+        }
+        @if let (Some(port), true) = (open, domains.is_empty()) {
+            p.help { "If it does not open, allow port " (port) " in this server's firewall, and in your provider's if it has one. A domain gives it a better address, and HTTPS: add one on the project's page." }
         }
     })
 }
