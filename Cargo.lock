@@ -1206,6 +1206,7 @@ dependencies = [
  "postgres",
  "postgres-types",
  "rand 0.8.8",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

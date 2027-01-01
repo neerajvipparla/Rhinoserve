@@ -1,7 +1,8 @@
 //! Queries. All of them are plain functions on [`Db`] so callers never see SQL.
 
 use crate::db::Db;
-use crate::models::{Alert, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, RouteSample, RouteTotals, User, status};
+use crate::models::{Alert, ApiToken, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, RouteSample, RouteTotals, TwoFactor, User, status};
+use crate::secrets::{self, SECRET_SETTINGS, SecretKey};
 use crate::util::now;
 use anyhow::{Result, bail};
 use crate::sql::{Conn, OptionalExtension, Row, params, params_from_iter};
@@ -13,25 +14,30 @@ const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_depl
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at";
 
-fn project_row(r: &Row) -> crate::sql::Result<Project> {
+/// A project with its secrets opened.
+fn project_row(key: Option<&SecretKey>, r: &Row) -> crate::sql::Result<Project> {
+    let id: i64 = r.get(0)?;
+    let open = |column: &'static str, i: usize| -> crate::sql::Result<Option<String>> {
+        r.get::<Option<String>>(i)?.map(|v| secrets::open(key, "projects", column, id, v)).transpose()
+    };
     Ok(Project {
-        id: r.get(0)?,
+        id,
         name: r.get(1)?,
         repo_url: r.get(2)?,
         branch: r.get(3)?,
         auto_deploy: r.get::<i64>(4)? != 0,
-        env: r.get(5)?,
+        env: open("env", 5)?.unwrap_or_default(),
         current_deploy_id: r.get(6)?,
         created_at: r.get(7)?,
-        webhook_secret: r.get(8)?,
+        webhook_secret: open("webhook_secret", 8)?,
         parent_id: r.get(9)?,
         previews_enabled: r.get::<i64>(10)? != 0,
         preview_domain: r.get(11)?,
         max_previews: r.get(12)?,
-        preview_env: r.get(13)?,
+        preview_env: open("preview_env", 13)?.unwrap_or_default(),
         preview_inherit_env: r.get::<i64>(14)? != 0,
-        doppler_token: r.get(15)?,
-        doppler_preview_token: r.get(16)?,
+        doppler_token: open("doppler_token", 15)?,
+        doppler_preview_token: open("doppler_preview_token", 16)?,
         install_command: r.get(17)?,
         build_commands: r.get(18)?,
         start_command: r.get(19)?,
@@ -92,6 +98,33 @@ fn deploy_row(r: &Row) -> crate::sql::Result<Deploy> {
         started_at: r.get(11)?,
         finished_at: r.get(12)?,
     })
+}
+
+const TOKEN_COLS: &str = "id, user_id, name, project_id, created_at, expires_at, last_used_at";
+
+fn token_row(r: &Row) -> crate::sql::Result<ApiToken> {
+    Ok(ApiToken {
+        id: r.get(0)?,
+        user_id: r.get(1)?,
+        name: r.get(2)?,
+        project_id: r.get(3)?,
+        created_at: r.get(4)?,
+        expires_at: r.get(5)?,
+        last_used_at: r.get(6)?,
+    })
+}
+
+fn end_sessions(c: &Conn, user_id: i64, keep: Option<&str>) -> Result<()> {
+    c.execute("DELETE FROM sessions WHERE user_id = ?1 AND token_hash <> ?2", params![user_id, keep.unwrap_or("")])?;
+    Ok(())
+}
+
+fn replace_codes(c: &Conn, user_id: i64, hashes: &[String]) -> Result<()> {
+    c.execute("DELETE FROM recovery_codes WHERE user_id = ?1", [user_id])?;
+    for hash in hashes {
+        c.execute("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?1, ?2)", params![user_id, hash])?;
+    }
+    Ok(())
 }
 
 impl Db {
@@ -175,6 +208,135 @@ impl Db {
         })
     }
 
+    /// Change a password and sign the user out everywhere but in the session `keep` (a token hash;
+    /// `None` keeps none). Returns whether there is such a user.
+    pub fn set_password(&self, user_id: i64, password_hash: &str, keep: Option<&str>) -> Result<bool> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                let found = tx.execute("UPDATE users SET password_hash = ?2 WHERE id = ?1", params![user_id, password_hash])? > 0;
+                end_sessions(tx, user_id, keep)?;
+                Ok(found)
+            })
+        })
+    }
+
+    // ---- two-factor sign-in ----
+
+    /// `None` while it is off.
+    pub fn two_factor(&self, user_id: i64) -> Result<Option<TwoFactor>> {
+        let row = self.with(|c| {
+            Ok(c.query_row(
+                "SELECT totp_secret, (SELECT COUNT(*) FROM recovery_codes WHERE user_id = ?1) FROM users WHERE id = ?1",
+                [user_id],
+                |r| Ok((r.get::<Option<String>>(0)?, r.get::<i64>(1)?)),
+            )
+            .optional()?)
+        })?;
+        let Some((Some(secret), codes_left)) = row else { return Ok(None) };
+        Ok(Some(TwoFactor { secret: secrets::open(self.key(), "users", "totp_secret", user_id, secret)?, codes_left }))
+    }
+
+    /// Turn two-factor sign-in on and end the user's other sessions, all or nothing. `step` is the
+    /// step of the code that proved the app works, which cannot be used again. An existing setup is
+    /// not replaced: that is an error.
+    pub fn enable_two_factor(&self, user_id: i64, secret: &str, step: i64, code_hashes: &[String], keep_session: &str) -> Result<()> {
+        let sealed = secrets::seal(self.key(), "users", "totp_secret", user_id, secret)?;
+        self.with(|c| {
+            c.transaction(|tx| {
+                let on = tx.execute(
+                    "UPDATE users SET totp_secret = ?2, totp_last_step = ?3 WHERE id = ?1 AND totp_secret IS NULL",
+                    params![user_id, sealed, step],
+                )?;
+                if on == 0 {
+                    bail!("two-factor sign-in is already on");
+                }
+                replace_codes(tx, user_id, code_hashes)?;
+                end_sessions(tx, user_id, Some(keep_session))
+            })
+        })
+    }
+
+    /// Returns whether it was on.
+    pub fn disable_two_factor(&self, user_id: i64) -> Result<bool> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                replace_codes(tx, user_id, &[])?;
+                Ok(tx.execute("UPDATE users SET totp_secret = NULL WHERE id = ?1 AND totp_secret IS NOT NULL", [user_id])? > 0)
+            })
+        })
+    }
+
+    /// Claim the 30-second step of a correct code. False if it, or a later one, was used before.
+    pub fn use_totp_step(&self, user_id: i64, step: i64) -> Result<bool> {
+        self.with(|c| Ok(c.execute("UPDATE users SET totp_last_step = ?2 WHERE id = ?1 AND totp_last_step < ?2", params![user_id, step])? > 0))
+    }
+
+    /// Use up a recovery code. False if there is no such code (any more).
+    pub fn use_recovery_code(&self, user_id: i64, code_hash: &str) -> Result<bool> {
+        self.with(|c| Ok(c.execute("DELETE FROM recovery_codes WHERE user_id = ?1 AND code_hash = ?2", params![user_id, code_hash])? > 0))
+    }
+
+    /// The old codes stop working.
+    pub fn replace_recovery_codes(&self, user_id: i64, code_hashes: &[String]) -> Result<()> {
+        self.with(|c| c.transaction(|tx| replace_codes(tx, user_id, code_hashes)))
+    }
+
+    // ---- API tokens ----
+
+    /// `project_id`: `None` gives the token everything its user can do.
+    pub fn create_api_token(&self, user_id: i64, name: &str, token_hash: &str, project_id: Option<i64>, expires_at: Option<i64>) -> Result<i64> {
+        self.with(|c| {
+            let taken: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE user_id = ?1 AND name = ?2)",
+                params![user_id, name],
+                |r| r.get(0),
+            )?;
+            if taken {
+                bail!("you already have a token called `{name}`");
+            }
+            Ok(c.insert_id(
+                "INSERT INTO api_tokens (user_id, name, token_hash, project_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![user_id, name, token_hash, project_id, now(), expires_at],
+            )?)
+        })
+    }
+
+    /// A user's tokens, newest first.
+    pub fn api_tokens(&self, user_id: i64) -> Result<Vec<ApiToken>> {
+        self.with(|c| Ok(c.query_all(&format!("SELECT {TOKEN_COLS} FROM api_tokens WHERE user_id = ?1 ORDER BY id DESC"), [user_id], token_row)?))
+    }
+
+    /// The token with this hash and the user it acts for, unless it has expired. Records the use,
+    /// to the minute, so a busy client does not turn every read into a write.
+    pub fn user_for_api_token(&self, token_hash: &str) -> Result<Option<(User, ApiToken)>> {
+        self.with(|c| {
+            let t = now();
+            let token = c
+                .query_row(
+                    &format!("SELECT {TOKEN_COLS} FROM api_tokens WHERE token_hash = ?1 AND (expires_at IS NULL OR expires_at > ?2)"),
+                    params![token_hash, t],
+                    token_row,
+                )
+                .optional()?;
+            let Some(token) = token else { return Ok(None) };
+            let user = c.query_row("SELECT id, username FROM users WHERE id = ?1", [token.user_id], |r| {
+                Ok(User { id: r.get(0)?, username: r.get(1)? })
+            })?;
+            if token.last_used_at.is_none_or(|last| last <= t - 60) {
+                c.execute("UPDATE api_tokens SET last_used_at = ?2 WHERE id = ?1", params![token.id, t])?;
+            }
+            Ok(Some((user, token)))
+        })
+    }
+
+    /// Delete one of this user's tokens. Returns its name, or `None` if the user has no such token.
+    pub fn delete_api_token(&self, user_id: i64, id: i64) -> Result<Option<String>> {
+        self.with(|c| {
+            let gone = c.query_all("DELETE FROM api_tokens WHERE id = ?1 AND user_id = ?2 RETURNING name", params![id, user_id], |r| r.get(0))?;
+            Ok(gone.into_iter().next())
+        })
+    }
+
     // ---- projects ----
 
     pub fn create_project(&self, name: &str, repo_url: &str, branch: &str) -> Result<i64> {
@@ -201,7 +363,7 @@ impl Db {
                 "SELECT {PROJECT_COLS} FROM projects WHERE parent_id IS NULL ORDER BY name"
             ))?;
             Ok(stmt
-                .query_map((), project_row)?
+                .query_map((), |r| project_row(self.key(), r))?
                 .collect::<crate::sql::Result<_>>()?)
         })
     }
@@ -215,7 +377,7 @@ impl Db {
                                    p.created_at) ASC, id ASC"
             ))?;
             Ok(stmt
-                .query_map([parent_id], project_row)?
+                .query_map([parent_id], |r| project_row(self.key(), r))?
                 .collect::<crate::sql::Result<_>>()?)
         })
     }
@@ -225,7 +387,7 @@ impl Db {
             Ok(c.query_row(
                 &format!("SELECT {PROJECT_COLS} FROM projects WHERE parent_id = ?1 AND branch = ?2"),
                 params![parent_id, branch],
-                project_row,
+                |r| project_row(self.key(), r),
             )
             .optional()?)
         })
@@ -238,7 +400,7 @@ impl Db {
                 "SELECT {PROJECT_COLS} FROM projects WHERE auto_deploy = 1 ORDER BY id"
             ))?;
             Ok(stmt
-                .query_map((), project_row)?
+                .query_map((), |r| project_row(self.key(), r))?
                 .collect::<crate::sql::Result<_>>()?)
         })
     }
@@ -270,7 +432,8 @@ impl Db {
 
     pub fn set_webhook_secret(&self, id: i64, secret: &str) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, secret])?;
+            let sealed = secrets::seal(self.key(), "projects", "webhook_secret", id, secret)?;
+            c.execute("UPDATE projects SET webhook_secret = ?2 WHERE id = ?1", params![id, sealed])?;
             Ok(())
         })
     }
@@ -324,13 +487,14 @@ impl Db {
     /// Set (or clear, with `None`) a project's Doppler service tokens. `None` leaves a token
     /// as it is; `Some("")` removes it.
     pub fn set_doppler_tokens(&self, id: i64, token: Option<&str>, preview_token: Option<&str>) -> Result<()> {
-        let clean = |t: Option<&str>| t.map(|t| t.trim().to_string());
+        let clean = |column, t: Option<&str>| t.map(|t| secrets::seal(self.key(), "projects", column, id, t.trim())).transpose();
+        let (token, preview_token) = (clean("doppler_token", token)?, clean("doppler_preview_token", preview_token)?);
         self.with(|c| {
             c.transaction(|tx| {
-                if let Some(t) = clean(token) {
+                if let Some(t) = token {
                     tx.execute("UPDATE projects SET doppler_token = ?2 WHERE id = ?1", params![id, Some(t).filter(|t| !t.is_empty())])?;
                 }
-                if let Some(t) = clean(preview_token) {
+                if let Some(t) = preview_token {
                     tx.execute("UPDATE projects SET doppler_preview_token = ?2 WHERE id = ?1", params![id, Some(t).filter(|t| !t.is_empty())])?;
                 }
                 Ok(())
@@ -347,6 +511,7 @@ impl Db {
         preview_env: &str,
         inherit_env: bool,
     ) -> Result<()> {
+        let preview_env = secrets::seal(self.key(), "projects", "preview_env", id, preview_env)?;
         self.with(|c| {
             c.execute(
                 "UPDATE projects SET previews_enabled = ?2, preview_domain = ?3, max_previews = ?4,
@@ -414,12 +579,17 @@ impl Db {
         })
     }
 
+    /// Works without the secret key, unlike listing them.
+    pub fn project_count(&self) -> Result<i64> {
+        self.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM projects", (), |r| r.get(0))?))
+    }
+
     pub fn list_projects(&self) -> Result<Vec<Project>> {
         self.with(|c| {
             let mut stmt =
                 c.prepare(&format!("SELECT {PROJECT_COLS} FROM projects ORDER BY name"))?;
             Ok(stmt
-                .query_map((), project_row)?
+                .query_map((), |r| project_row(self.key(), r))?
                 .collect::<crate::sql::Result<_>>()?)
         })
     }
@@ -429,13 +599,14 @@ impl Db {
             Ok(c.query_row(
                 &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
                 [id],
-                project_row,
+                |r| project_row(self.key(), r),
             )
             .optional()?)
         })
     }
 
     pub fn update_project_settings(&self, id: i64, branch: &str, env: &str) -> Result<()> {
+        let env = secrets::seal(self.key(), "projects", "env", id, env)?;
         self.with(|c| {
             c.execute(
                 "UPDATE projects SET branch = ?2, env = ?3 WHERE id = ?1",
@@ -882,13 +1053,22 @@ impl Db {
 
     // ---- settings ----
 
+    /// Secret settings (`secrets::SECRET_SETTINGS`) are encrypted where they are stored.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        self.with(|c| {
+        let stored: Option<String> = self.with(|c| {
             Ok(c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        })?;
+        Ok(match stored {
+            Some(v) if SECRET_SETTINGS.contains(&key) => Some(secrets::open(self.key(), "settings", "value", key, v)?),
+            other => other,
         })
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let value = match SECRET_SETTINGS.contains(&key) {
+            true => secrets::seal(self.key(), "settings", "value", key, value)?,
+            false => value.to_string(),
+        };
         self.with(|c| {
             c.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)

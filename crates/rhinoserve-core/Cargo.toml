@@ -12,12 +12,13 @@ hmac = "0.12"
 postgres = "0.19"
 postgres-types = "0.2"
 rand = "0.8"
+ring = "0.17"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.10"
-tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync"] }
 tokio-postgres-rustls = "0.13"
 toml = "1.1.8"
 webpki-roots = "1"

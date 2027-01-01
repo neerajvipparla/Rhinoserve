@@ -29,14 +29,43 @@ pub struct User {
     pub username: String,
 }
 
+/// A user's two-factor setup. Deliberately not `Debug` or `Serialize`.
+pub struct TwoFactor {
+    /// The shared secret, as hex.
+    pub secret: String,
+    /// Unused recovery codes.
+    pub codes_left: i64,
+}
+
+/// An API token as its owner sees it. The token itself is shown once and only its hash is kept.
+#[derive(Clone, Debug, Serialize)]
+pub struct ApiToken {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    /// The one project (with its previews) it is for. `None`: everything.
+    pub project_id: Option<i64>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    /// To the minute.
+    pub last_used_at: Option<i64>,
+}
+
+fn redacted<S: serde::Serializer>(url: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&crate::util::redact_url(url))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Project {
     pub id: i64,
     pub name: String,
+    /// May hold a password if it was saved before those were refused: show it with
+    /// [`crate::util::redact_url`], as the JSON API does.
+    #[serde(serialize_with = "redacted")]
     pub repo_url: String,
     pub branch: String,
     pub auto_deploy: bool,
-    /// `KEY=VALUE` lines. Stored in plaintext until encrypted variables land (milestone 6).
+    /// `KEY=VALUE` lines. Encrypted in the database, like the other secrets here.
     #[serde(skip)]
     pub env: String,
     pub current_deploy_id: Option<i64>,

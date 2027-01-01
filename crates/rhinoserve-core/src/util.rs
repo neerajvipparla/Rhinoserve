@@ -78,16 +78,22 @@ pub fn read_regular(path: &std::path::Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
-/// Strip `user:password@` from a URL so credentials never reach a log line.
+/// `scheme`, `user:password` (if any), and the rest of a `scheme://` URL.
+fn split_userinfo(url: &str) -> Option<(&str, Option<&str>, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(match rest[..end].rfind('@') {
+        Some(at) => (scheme, Some(&rest[..at]), &rest[at + 1..]),
+        None => (scheme, None, rest),
+    })
+}
+
+/// Strip `user:password@` from a URL so credentials never reach a log line or a page. The user
+/// name of an SSH address (`ssh://git@host`) is not a secret and stays.
 pub fn redact_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
-    match authority.rsplit_once('@') {
-        Some((_, host)) if path.is_empty() => format!("{scheme}://***@{host}"),
-        Some((_, host)) => format!("{scheme}://***@{host}/{path}"),
-        None => url.to_string(),
+    match split_userinfo(url) {
+        Some((scheme, Some(user), rest)) if scheme != "ssh" || user.contains(':') => format!("{scheme}://***@{rest}"),
+        _ => url.to_string(),
     }
 }
 
@@ -116,6 +122,17 @@ pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
     }
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("repository URL must not contain whitespace");
+    }
+    // A password here would end up in git's configuration, in process lists and in logs. A bare
+    // user name in front of an https host is usually a token, so that is refused too; and so is a
+    // port that is not a number, which is what a password with a slash in it looks like.
+    if let Some((scheme, user, rest)) = split_userinfo(url) {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let odd_port = authority.split_once(':').is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()));
+        if user.is_some_and(|u| scheme != "ssh" || u.contains(':')) || (scheme != "file" && odd_port) {
+            return Err("the repository address must not contain a password or token. For a private repository use its SSH address, \
+                        git@host:owner/repo.git, and give this server's SSH key read access to it");
+        }
     }
     let ok = ["https://", "http://", "ssh://", "git://", "file://", "/"]
         .iter()
@@ -162,6 +179,40 @@ mod tests {
         assert_eq!(redact_url("git@github.com:a/b.git"), "git@github.com:a/b.git");
         assert_eq!(redact_url("/srv/repo"), "/srv/repo");
         assert!(!redact_url("ssh://u:p@h/x").contains(":p@"));
+        assert_eq!(redact_url("ssh://git@h/x"), "ssh://git@h/x", "an SSH user name is not a secret");
+        assert_eq!(redact_url("https://u:p@ss@h/x@y"), "https://***@h/x@y");
+        assert_eq!(redact_url("https://u:p@h?x=1"), "https://***@h?x=1");
+    }
+
+    #[test]
+    fn repository_addresses_with_credentials_are_refused_and_say_what_to_use() {
+        for bad in [
+            "https://bob:s3cret@github.com/a/b.git",
+            "https://ghp_token@github.com/a/b.git",
+            "https://:s3cret@github.com/a/b",
+            "https://bob:@github.com/a/b",
+            "http://bob:s3cret@h:8080/a",
+            "https://bob:s3%40cret@github.com/a/b",
+            "https://bob:s3/cret@github.com/a/b",
+            "https://bob:s3cret@github.com",
+            "ssh://git:s3cret@github.com/a/b",
+            "git://bob:s3cret@h/a",
+        ] {
+            let err = validate_repo_url(bad).expect_err(bad);
+            assert!(err.contains("git@host:owner/repo.git") && !err.contains("s3cret"), "{bad}: {err}");
+        }
+        for good in [
+            "git@github.com:a/b.git",
+            "ssh://git@github.com/a/b.git",
+            "ssh://git@github.com:2222/a/b.git",
+            "https://github.com/a/b.git",
+            "https://git.example.com:8443/a/b.git",
+            "https://github.com/a/b@c",
+            "file:///srv/a@b",
+            "/srv/a@b",
+        ] {
+            assert!(validate_repo_url(good).is_ok(), "{good}");
+        }
     }
 
     #[test]
