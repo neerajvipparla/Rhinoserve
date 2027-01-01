@@ -273,8 +273,8 @@ Where the code differs from, or narrows, the design above:
   builds' sandbox, 512 MB, and one writable folder: `/opt/rhinoserve/tools/<tool>-<version>`. That folder is
   closed until root takes it over and opens it as the very last step, so "root's and open" means complete.
   `Plan::path` lists a release's folders and goes in front of `PATH` for its build and for every start; what no
-  startable or unfinished deploy lists is deleted after each deploy. One installation at a time. The default Node.js
-  is 24 rather than 26, because 25 and later need `libatomic1`, which Debian 12 and Ubuntu 24.04 do not have
+  startable or unfinished deploy and no project's newest one lists is deleted after each deploy. One installation at
+  a time. The default Node.js is 24 rather than 26, because 25 and later need `libatomic1`, which Debian 12 and Ubuntu 24.04 do not have
   (Rhino Serve installs it with apt when a repo asks for those). Corepack is not used: Node.js 26 comes without it.
 - **Auth:** argon2id passwords; session token is 32 random bytes in an `HttpOnly; SameSite=Lax`
   cookie with only its SHA-256 stored; `Secure` with `--secure-cookies`, or when the sign-in came
@@ -424,7 +424,8 @@ Where the code differs from, or narrows, the design above:
   - Static sites run `rhinoserve static-server` (hidden subcommand) as a unit under the project user,
     so a symlink in a repo cannot make root serve `/etc/shadow`.
   - Untrusted repo content: `package.json`, `Cargo.toml` and `rhinoserve.toml` are read through
-    `read_regular`, which refuses symlinks (a TOML error would otherwise echo the target file);
+    `read_regular`, which refuses symlinks, also as a folder in the path if it leads out of the release (a TOML
+    error would otherwise echo the target file), and files over 4 MB;
     a release is extracted and read while only root can enter its directory, and then handed to the
     project user from the inside out, top directory last, without following symlinks. Root does not
     walk or read it again: the user may have processes that swap a directory for a link meanwhile.

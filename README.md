@@ -115,7 +115,7 @@ Rhino Serve picks the first match, in this order:
 | Found in repo | Stack | Default build | Default start |
 |---|---|---|---|
 | `Cargo.toml` | Rust | `cargo build --release` | `./target/release/<package name>` |
-| `go.mod` | Go | `go build -o app .` | `./app` |
+| `go.mod` | Go | `go build -o app .`, or `./cmd/<name>` instead of `.` if that is the only program | `./app` |
 | `package.json` | Node | `pnpm`, `yarn` or `npm ci` by lockfile (else `npm install`), then the `build` script if there is one | the `start` script, else `main`, else `index.js` |
 | `uv.lock`, `poetry.lock`, `requirements.txt`, `pyproject.toml` | Python | uv, Poetry or pip, into a `.venv` of each release | the `web:` line of a `Procfile`, else a Django, FastAPI or Flask app in the usual files. Without `gunicorn` or `uvicorn` in your list, Rhino Serve adds the one it needs |
 | `index.html` | Static site | none | served by Rhino Serve |
@@ -135,7 +135,7 @@ release uses it. The build log says which one it picked and why. The first file 
 | | Looks in | Otherwise |
 |---|---|---|
 | Node.js | `.nvmrc`, `.node-version`, `engines.node` in `package.json`, `.tool-versions` | 24 |
-| Python | `.python-version`, `runtime.txt`, `requires-python` in `pyproject.toml`, `.tool-versions` | 3.14 |
+| Python | `.python-version`, `runtime.txt`, `requires-python` in `pyproject.toml`, `.tool-versions` | 3.13 |
 | Go | `toolchain` and then `go` in `go.mod`, `.tool-versions` | the newest |
 | pnpm, Yarn | `packageManager` in `package.json`, then the format of the lock file | |
 
