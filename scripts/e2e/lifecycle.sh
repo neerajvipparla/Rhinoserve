@@ -157,7 +157,7 @@ OUT=$(inside shop "rm uploads; ln -s $VICTIM uploads; ln -s $VICTIM data/db/out;
   cd $DATA/projects/$S/keep && rm -rf uploads; mv data+db gone; ln -s $VICTIM uploads; ln -s $VICTIM other; echo done")
 check "it cannot read what it links to" [ -z "$(has root: <<<"$OUT" && echo yes)" ]
 check "it cannot put a link in the place of the real folder" [ -d "$DATA/projects/$S/keep/uploads" -a ! -L "$DATA/projects/$S/keep/uploads" -a ! -L "$DATA/projects/$S/keep/data+db" -a ! -e "$DATA/projects/$S/keep/other" ]
-inside shop "echo mine >$DATA/projects/$S/keep/uploads/photo" >/dev/null
+inside shop "echo mine | tee $DATA/projects/$S/keep/uploads/photo >$DATA/projects/$S/keep/uploads/logo" >/dev/null # it could delete those
 D3=$(deploy "$S"); goes_live "$D3"
 inside shop "echo x >data/db/out/planted; echo x >uploads/../$(basename "$VICTIM")/planted; chmod 777 data/db/out" >/dev/null
 check "a planted link gives nothing away after the next deploy" [ "$(ls "$VICTIM")" = secret -a "$(stat -c '%u:%g %a' "$VICTIM" "$VICTIM/secret")" = "$VICTIM_IS" ]
