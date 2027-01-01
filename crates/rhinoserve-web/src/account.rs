@@ -1,7 +1,8 @@
 //! The account page: changing the password, two-factor sign-in, and API tokens.
 //!
 //! Everything that would let someone with a stolen session keep the account, or keep its owner out
-//! (a new password, two-factor sign-in on or off, new recovery codes), asks for the password.
+//! (a new password, two-factor sign-in on or off, new recovery codes, an API token), asks for the
+//! password.
 
 use crate::routes::{AppError, AuthUser, ClientIp, Res, check_password, host_of, html_status, session_of};
 use crate::state::AppState;
@@ -16,13 +17,14 @@ use maud::{Markup, PreEscaped, html as markup};
 use rhinoserve_core::models::{ApiToken, Project, User};
 use rhinoserve_core::util::{self, fmt_ts};
 use rhinoserve_core::auth;
+use rhinoserve_core::store::CredentialsChanged;
 use serde::Deserialize;
 use std::fmt::Write;
 
 const WRONG_PASSWORD: &str = "That is not your current password. Nothing was changed.";
 
 /// Pages here can show a secret, so neither the browser nor anything in between may keep one.
-fn private(mut res: Response) -> Response {
+pub(crate) fn private(mut res: Response) -> Response {
     res.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
@@ -89,12 +91,12 @@ pub async fn change_password(State(state): State<AppState>, AuthUser(user): Auth
     if let Err(why) = auth::check_new_password(&f.new) {
         return refuse(&state, &user, &format!("Nothing was changed: {why}."));
     }
-    if check_password(&state, &ip, &user.username, f.current).await?.is_none() {
+    let Some((_, checked)) = check_password(&state, &ip, &user.username, f.current).await? else {
         return refuse(&state, &user, WRONG_PASSWORD);
-    }
+    };
     let hash = state.passwords.hash(&ip, f.new).await.map_err(|auth::Busy| AppError::Busy)??;
     let Some((_, session)) = session_of(&state, &headers)? else { return Ok(Redirect::to("/login").into_response()) };
-    state.db.set_password(user.id, &hash, Some(&session))?;
+    state.db.set_password(user.id, Some(&checked), &hash, Some(&session))?;
     state.audit(&user.username, &ip, "account.password", &user.username, "changed");
     answer(&state, &user, StatusCode::OK, Some("Password changed. Your other sessions were signed out."), markup! {})
 }
@@ -194,12 +196,12 @@ pub async fn confirm_two_factor(State(state): State<AppState>, AuthUser(user): A
     let Some(step) = auth::check_totp(&f.secret, &f.code, util::now()) else {
         return setup_page(&user, &host, &f.secret, Some("That code is not right. Check that the time on your phone and on this server is correct, and enter the code the app shows now."));
     };
-    if check_password(&state, &ip, &user.username, f.password).await?.is_none() {
+    let Some((_, checked)) = check_password(&state, &ip, &user.username, f.password).await? else {
         return setup_page(&user, &host, &f.secret, Some("That is not your password. Two-factor sign-in is still off."));
-    }
+    };
     let Some((_, session)) = session_of(&state, &headers)? else { return Ok(Redirect::to("/login").into_response()) };
     let codes = auth::new_recovery_codes();
-    state.db.enable_two_factor(user.id, &f.secret, step, &hashes(&codes), &session)?;
+    state.db.enable_two_factor(user.id, &checked, &f.secret, step, &hashes(&codes), &session)?;
     state.audit(&user.username, &ip, "account.two_factor", &user.username, "on");
     answer(&state, &user, StatusCode::OK, Some("Two-factor sign-in is on. Your other sessions were signed out."), codes_card(&codes))
 }
@@ -222,24 +224,24 @@ pub struct ConfirmPassword {
 }
 
 pub async fn disable_two_factor(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<ConfirmPassword>) -> Res {
-    if check_password(&state, &ip, &user.username, f.password).await?.is_none() {
+    let Some((_, checked)) = check_password(&state, &ip, &user.username, f.password).await? else {
         return refuse(&state, &user, WRONG_PASSWORD);
-    }
-    if state.db.disable_two_factor(user.id)? {
+    };
+    if state.db.disable_two_factor(user.id, Some(&checked))? {
         state.audit(&user.username, &ip, "account.two_factor", &user.username, "off");
     }
     answer(&state, &user, StatusCode::OK, Some("Two-factor sign-in is off. Your password alone gets you in."), markup! {})
 }
 
 pub async fn new_recovery_codes(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<ConfirmPassword>) -> Res {
-    if check_password(&state, &ip, &user.username, f.password).await?.is_none() {
+    let Some((_, checked)) = check_password(&state, &ip, &user.username, f.password).await? else {
         return refuse(&state, &user, WRONG_PASSWORD);
-    }
+    };
     if state.db.two_factor(user.id)?.is_none() {
         return refuse(&state, &user, "Two-factor sign-in is off, so there is nothing to recover from.");
     }
     let codes = auth::new_recovery_codes();
-    state.db.replace_recovery_codes(user.id, &hashes(&codes))?;
+    state.db.replace_recovery_codes(user.id, &checked, &hashes(&codes))?;
     state.audit(&user.username, &ip, "account.recovery_codes", &user.username, "replaced");
     answer(&state, &user, StatusCode::OK, Some("New recovery codes made. The old ones no longer work."), codes_card(&codes))
 }
@@ -309,6 +311,7 @@ fn tokens_card(tokens: &[ApiToken], projects: &[Project]) -> Markup {
                     @for d in LIFETIMES { option value=(d) selected[d == 90] { "after " (d) " days" } }
                     option value="" { "never" }
                 } }
+                (password_field("tw", "Your password", "password", "current-password"))
                 div.field { button.btn type="submit" { "Create token" } }
             }
         }))
@@ -322,6 +325,7 @@ pub struct TokenForm {
     project: String,
     /// Empty for never.
     days: String,
+    password: String,
 }
 
 pub async fn create_token(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<TokenForm>) -> Res {
@@ -344,9 +348,13 @@ pub async fn create_token(State(state): State<AppState>, AuthUser(user): AuthUse
             None => return refuse(&state, &user, "Choose one of the listed times for the token to expire."),
         },
     };
+    let Some((_, checked)) = check_password(&state, &ip, &user.username, f.password).await? else {
+        return refuse(&state, &user, "That is not your password. No token was made.");
+    };
     let (token, hash) = tokens::new_token();
-    let id = match state.db.create_api_token(user.id, name, &hash, project.as_ref().map(|p| p.id), days.map(|d| util::now() + d * 86_400)) {
+    let id = match state.db.create_api_token(user.id, &checked, name, &hash, project.as_ref().map(|p| p.id), days.map(|d| util::now() + d * 86_400)) {
         Ok(id) => id,
+        Err(e) if e.is::<CredentialsChanged>() => return Err(e.into()),
         Err(e) => return refuse(&state, &user, &format!("No token was made: {e}.")),
     };
     let detail = format!(

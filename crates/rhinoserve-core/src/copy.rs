@@ -121,8 +121,8 @@ mod tests {
         db.set_project_domains(p, &["api.example.com".into()]).unwrap();
         db.set_webhook_secret(p, "s3cret").unwrap();
         db.set_setting("alert_webhook_url", "https://hooks.example/x").unwrap();
-        db.enable_two_factor(u, "3132333435363738393031323334353637383930", 7, &["c1".into(), "c2".into()], "tok").unwrap();
-        db.create_api_token(u, "ci", "hash-of-token", Some(p), None).unwrap();
+        db.enable_two_factor(u, "hash", "3132333435363738393031323334353637383930", 7, &["c1".into(), "c2".into()], "tok").unwrap();
+        db.create_api_token(u, "hash", "ci", "hash-of-token", Some(p), None).unwrap();
         db.audit("admin", "1.2.3.4", "login", "", "").unwrap();
         db.record_check(p, true, Some(200), Some(12)).unwrap();
         db.record_check(pv, false, None, None).unwrap();

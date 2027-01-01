@@ -114,6 +114,43 @@ fn token_row(r: &Row) -> crate::sql::Result<ApiToken> {
     })
 }
 
+/// The password or the two-factor sign-in was changed after a request had proved that it knew them,
+/// so the proof no longer counts.
+#[derive(Debug)]
+pub struct CredentialsChanged;
+
+impl std::fmt::Display for CredentialsChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the password or two-factor sign-in was changed in the meantime")
+    }
+}
+
+impl std::error::Error for CredentialsChanged {}
+
+/// Make sure that `checked`, the hash a password was checked against a moment ago, is still the
+/// user's, and keep it so until the transaction ends. Checks wait in a queue, and someone who
+/// changes their password must also shut out whoever is waiting there with the old one.
+///
+/// An update and not a select: on PostgreSQL only that waits for a change which another process
+/// (`rhinoserve user reset-password`) is in the middle of.
+fn still_current(tx: &Conn, user_id: i64, checked: &str) -> Result<()> {
+    match tx.execute("UPDATE users SET password_hash = ?2 WHERE id = ?1 AND password_hash = ?2", params![user_id, checked])? {
+        0 => Err(CredentialsChanged.into()),
+        _ => Ok(()),
+    }
+}
+
+fn insert_session(c: &Conn, token_hash: &str, user_id: i64, ttl_secs: i64) -> Result<()> {
+    let t = now();
+    c.execute("DELETE FROM sessions WHERE expires_at < ?1", [t])?;
+    c.execute(
+        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![token_hash, user_id, t, t + ttl_secs],
+    )?;
+    Ok(())
+}
+
 fn end_sessions(c: &Conn, user_id: i64, keep: Option<&str>) -> Result<()> {
     c.execute("DELETE FROM sessions WHERE user_id = ?1 AND token_hash <> ?2", params![user_id, keep.unwrap_or("")])?;
     Ok(())
@@ -181,16 +218,24 @@ impl Db {
         })
     }
 
+    /// A session without any check, for tests. To sign someone in, use [`sign_in`](Self::sign_in).
     pub fn create_session(&self, token_hash: &str, user_id: i64, ttl_secs: i64) -> Result<()> {
+        self.with(|c| insert_session(c, token_hash, user_id, ttl_secs))
+    }
+
+    /// Start a session for someone whose password was checked against the hash `checked`, and, if
+    /// `with_code`, who also gave a two-factor or recovery code. [`CredentialsChanged`] if that is
+    /// not (any more) what this user needs to sign in.
+    pub fn sign_in(&self, token_hash: &str, user_id: i64, ttl_secs: i64, checked: &str, with_code: bool) -> Result<()> {
         self.with(|c| {
-            let t = now();
-            c.execute("DELETE FROM sessions WHERE expires_at < ?1", [t])?;
-            c.execute(
-                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![token_hash, user_id, t, t + ttl_secs],
-            )?;
-            Ok(())
+            c.transaction(|tx| {
+                still_current(tx, user_id, checked)?;
+                let needs_code = tx.query_row("SELECT COUNT(totp_secret) FROM users WHERE id = ?1", [user_id], |r| r.get::<i64>(0))? > 0;
+                if needs_code && !with_code {
+                    return Err(CredentialsChanged.into());
+                }
+                insert_session(tx, token_hash, user_id, ttl_secs)
+            })
         })
     }
 
@@ -223,11 +268,17 @@ impl Db {
         self.with(|c| end_sessions(c, user_id, None))
     }
 
+    // What asks for the password takes `checked`, the hash it was checked against, and fails with
+    // `CredentialsChanged` if that is not the user's any more. `None` is for root on the server.
+
     /// Change a password and sign the user out everywhere but in the session `keep` (a token hash;
     /// `None` keeps none). Returns whether there is such a user.
-    pub fn set_password(&self, user_id: i64, password_hash: &str, keep: Option<&str>) -> Result<bool> {
+    pub fn set_password(&self, user_id: i64, checked: Option<&str>, password_hash: &str, keep: Option<&str>) -> Result<bool> {
         self.with(|c| {
             c.transaction(|tx| {
+                if let Some(checked) = checked {
+                    still_current(tx, user_id, checked)?;
+                }
                 let found = tx.execute("UPDATE users SET password_hash = ?2 WHERE id = ?1", params![user_id, password_hash])? > 0;
                 end_sessions(tx, user_id, keep)?;
                 Ok(found)
@@ -259,10 +310,11 @@ impl Db {
     /// Turn two-factor sign-in on and end the user's other sessions, all or nothing. `step` is the
     /// step of the code that proved the app works, which cannot be used again. An existing setup is
     /// not replaced: that is an error.
-    pub fn enable_two_factor(&self, user_id: i64, secret: &str, step: i64, code_hashes: &[String], keep_session: &str) -> Result<()> {
+    pub fn enable_two_factor(&self, user_id: i64, checked: &str, secret: &str, step: i64, code_hashes: &[String], keep_session: &str) -> Result<()> {
         let sealed = secrets::seal(self.key(), "users", "totp_secret", user_id, secret)?;
         self.with(|c| {
             c.transaction(|tx| {
+                still_current(tx, user_id, checked)?;
                 let on = tx.execute(
                     "UPDATE users SET totp_secret = ?2, totp_last_step = ?3 WHERE id = ?1 AND totp_secret IS NULL",
                     params![user_id, sealed, step],
@@ -277,9 +329,12 @@ impl Db {
     }
 
     /// Returns whether it was on.
-    pub fn disable_two_factor(&self, user_id: i64) -> Result<bool> {
+    pub fn disable_two_factor(&self, user_id: i64, checked: Option<&str>) -> Result<bool> {
         self.with(|c| {
             c.transaction(|tx| {
+                if let Some(checked) = checked {
+                    still_current(tx, user_id, checked)?;
+                }
                 replace_codes(tx, user_id, &[])?;
                 Ok(tx.execute("UPDATE users SET totp_secret = NULL WHERE id = ?1 AND totp_secret IS NOT NULL", [user_id])? > 0)
             })
@@ -297,27 +352,35 @@ impl Db {
     }
 
     /// The old codes stop working.
-    pub fn replace_recovery_codes(&self, user_id: i64, code_hashes: &[String]) -> Result<()> {
-        self.with(|c| c.transaction(|tx| replace_codes(tx, user_id, code_hashes)))
+    pub fn replace_recovery_codes(&self, user_id: i64, checked: &str, code_hashes: &[String]) -> Result<()> {
+        self.with(|c| {
+            c.transaction(|tx| {
+                still_current(tx, user_id, checked)?;
+                replace_codes(tx, user_id, code_hashes)
+            })
+        })
     }
 
     // ---- API tokens ----
 
     /// `project_id`: `None` gives the token everything its user can do.
-    pub fn create_api_token(&self, user_id: i64, name: &str, token_hash: &str, project_id: Option<i64>, expires_at: Option<i64>) -> Result<i64> {
+    pub fn create_api_token(&self, user_id: i64, checked: &str, name: &str, token_hash: &str, project_id: Option<i64>, expires_at: Option<i64>) -> Result<i64> {
         self.with(|c| {
-            let taken: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE user_id = ?1 AND name = ?2)",
-                params![user_id, name],
-                |r| r.get(0),
-            )?;
-            if taken {
-                bail!("you already have a token called `{name}`");
-            }
-            Ok(c.insert_id(
-                "INSERT INTO api_tokens (user_id, name, token_hash, project_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![user_id, name, token_hash, project_id, now(), expires_at],
-            )?)
+            c.transaction(|tx| {
+                still_current(tx, user_id, checked)?;
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE user_id = ?1 AND name = ?2)",
+                    params![user_id, name],
+                    |r| r.get(0),
+                )?;
+                if taken {
+                    bail!("you already have a token called `{name}`");
+                }
+                Ok(tx.insert_id(
+                    "INSERT INTO api_tokens (user_id, name, token_hash, project_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![user_id, name, token_hash, project_id, now(), expires_at],
+                )?)
+            })
         })
     }
 
@@ -1748,13 +1811,81 @@ mod tests {
         for (token, user) in [("here", u), ("elsewhere", u), ("bobs", other)] {
             db.create_session(token, user, 3600).unwrap();
         }
-        assert!(db.set_password(u, "new", Some("here")).unwrap());
+        assert!(db.set_password(u, None, "new", Some("here")).unwrap());
         assert_eq!(db.user_by_id(u).unwrap().unwrap().1, "new");
         let alive = |t: &str| db.user_for_session(t).unwrap().is_some();
         assert_eq!((alive("here"), alive("elsewhere"), alive("bobs")), (true, false, true));
-        db.set_password(u, "newer", None).unwrap();
+        db.set_password(u, None, "newer", None).unwrap();
         assert!(!alive("here") && alive("bobs"));
-        assert!(!db.set_password(999, "x", None).unwrap(), "no such user");
+        assert!(!db.set_password(999, None, "x", None).unwrap(), "no such user");
+    }
+
+    fn stale<T: std::fmt::Debug>(result: Result<T>) -> bool {
+        result.unwrap_err().is::<CredentialsChanged>()
+    }
+
+    #[test]
+    fn a_password_that_was_changed_since_it_was_checked_gets_nobody_in_and_changes_nothing() {
+        let db = Db::open_test().unwrap();
+        let u = db.create_user("admin", "old").unwrap();
+        db.sign_in("before", u, 3600, "old", false).unwrap();
+        db.set_password(u, None, "new", None).unwrap();
+
+        assert!(stale(db.sign_in("late", u, 3600, "old", false)));
+        assert!(stale(db.sign_in("late", u, 3600, "old", true)));
+        assert!(stale(db.sign_in("late", 999, 3600, "old", false)), "no such user");
+        assert!(stale(db.set_password(u, Some("old"), "of the thief", None)));
+        assert!(stale(db.enable_two_factor(u, "old", "5ec2e7", 1, &["a".into()], "late")));
+        assert!(stale(db.replace_recovery_codes(u, "old", &["a".into()])));
+        assert!(stale(db.create_api_token(u, "old", "ci", "token", None, None)));
+        for token in ["before", "late"] {
+            assert!(db.user_for_session(token).unwrap().is_none(), "{token}");
+        }
+        assert_eq!(db.user_by_id(u).unwrap().unwrap().1, "new");
+        assert!(db.two_factor(u).unwrap().is_none() && db.api_tokens(u).unwrap().is_empty());
+
+        db.enable_two_factor(u, "new", "5ec2e7", 1, &["a".into()], "none").unwrap();
+        assert!(stale(db.disable_two_factor(u, Some("old"))));
+        assert!(db.two_factor_on(u).unwrap());
+        db.sign_in("now", u, 3600, "new", true).unwrap();
+        assert!(db.user_for_session("now").unwrap().is_some());
+    }
+
+    #[test]
+    fn the_password_alone_does_not_get_in_once_two_factor_is_on() {
+        let db = Db::open_test().unwrap();
+        let u = db.create_user("admin", "h").unwrap();
+        db.enable_two_factor(u, "h", "5ec2e7", 1, &[], "none").unwrap();
+        assert!(stale(db.sign_in("password only", u, 3600, "h", false)));
+        assert!(db.user_for_session("password only").unwrap().is_none());
+        db.sign_in("with a code", u, 3600, "h", true).unwrap();
+        db.disable_two_factor(u, Some("h")).unwrap();
+        db.sign_in("password only", u, 3600, "h", false).unwrap();
+    }
+
+    /// `rhinoserve user reset-password` is another process. On PostgreSQL its change can be under way,
+    /// and not visible yet, while someone signs in here.
+    #[test]
+    fn a_sign_in_waits_for_a_password_change_that_is_under_way() {
+        let db = Db::open_test().unwrap();
+        let u = db.create_user("admin", "old").unwrap();
+        let (changing, changed) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                db.with(|c| {
+                    c.transaction(|tx| {
+                        tx.execute("UPDATE users SET password_hash = 'new' WHERE id = ?1", [u])?;
+                        changing.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        Ok(tx.execute("DELETE FROM sessions WHERE user_id = ?1", [u])?)
+                    })
+                })
+                .unwrap();
+            });
+            changed.recv().unwrap();
+            assert!(stale(db.sign_in("late", u, 3600, "old", false)));
+        });
+        assert!(db.user_for_session("late").unwrap().is_none());
     }
 
     #[test]
@@ -1764,7 +1895,7 @@ mod tests {
         db.create_session("here", u, 3600).unwrap();
         db.create_session("elsewhere", u, 3600).unwrap();
         assert!(db.two_factor(u).unwrap().is_none());
-        db.enable_two_factor(u, "5ec2e7", 100, &["a".into(), "b".into()], "here").unwrap();
+        db.enable_two_factor(u, "h", "5ec2e7", 100, &["a".into(), "b".into()], "here").unwrap();
         let on = db.two_factor(u).unwrap().unwrap();
         assert_eq!((on.secret.as_str(), on.codes_left), ("5ec2e7", 2));
         let stored: String = db.with(|c| Ok(c.query_row("SELECT totp_secret FROM users", (), |r| r.get(0))?)).unwrap();
@@ -1772,7 +1903,7 @@ mod tests {
         assert!(db.user_for_session("elsewhere").unwrap().is_none() && db.user_for_session("here").unwrap().is_some());
 
         // Turning it on again must not replace the secret the owner's phone has.
-        assert!(db.enable_two_factor(u, "0bad", 1, &[], "here").is_err());
+        assert!(db.enable_two_factor(u, "h", "0bad", 1, &[], "here").is_err());
         assert_eq!(db.two_factor(u).unwrap().unwrap().codes_left, 2);
 
         assert!(!db.use_totp_step(u, 100).unwrap(), "the code it was turned on with");
@@ -1781,11 +1912,11 @@ mod tests {
 
         assert!(db.use_recovery_code(u, "a").unwrap());
         assert!(!db.use_recovery_code(u, "a").unwrap());
-        db.replace_recovery_codes(u, &["c".into()]).unwrap();
+        db.replace_recovery_codes(u, "h", &["c".into()]).unwrap();
         assert!(!db.use_recovery_code(u, "b").unwrap() && db.use_recovery_code(u, "c").unwrap());
 
-        assert!(db.disable_two_factor(u).unwrap());
-        assert!(!db.disable_two_factor(u).unwrap());
+        assert!(db.disable_two_factor(u, None).unwrap());
+        assert!(!db.disable_two_factor(u, None).unwrap());
         assert!(db.two_factor(u).unwrap().is_none());
     }
 
@@ -1794,11 +1925,11 @@ mod tests {
         let db = Db::open_test().unwrap();
         let (u, other) = (db.create_user("admin", "h").unwrap(), db.create_user("bob", "h").unwrap());
         let p = db.create_project("api", "/r", "main").unwrap();
-        let all = db.create_api_token(u, "ci", "h-all", None, None).unwrap();
-        db.create_api_token(u, "one", "h-one", Some(p), Some(now() + 60)).unwrap();
-        db.create_api_token(u, "old", "h-old", None, Some(now() - 1)).unwrap();
-        assert!(db.create_api_token(u, "ci", "h2", None, None).unwrap_err().to_string().contains("already have"));
-        assert!(db.create_api_token(other, "ci", "h3", None, None).is_ok(), "names are per user");
+        let all = db.create_api_token(u, "h", "ci", "h-all", None, None).unwrap();
+        db.create_api_token(u, "h", "one", "h-one", Some(p), Some(now() + 60)).unwrap();
+        db.create_api_token(u, "h", "old", "h-old", None, Some(now() - 1)).unwrap();
+        assert!(db.create_api_token(u, "h", "ci", "h2", None, None).unwrap_err().to_string().contains("already have"));
+        assert!(db.create_api_token(other, "h", "ci", "h3", None, None).is_ok(), "names are per user");
 
         let (user, token) = db.user_for_api_token("h-one").unwrap().unwrap();
         assert_eq!((user.username.as_str(), token.project_id, token.last_used_at), ("admin", Some(p), None));

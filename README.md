@@ -16,7 +16,7 @@ a SQLite file (or your own PostgreSQL).
 
 > **Status: pre-1.0, milestones 1 to 5 of [the roadmap](#roadmap) are done.** Read this before exposing it to the internet:
 >
-> - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of Rhino Serve, and add `--secure-cookies` if it does not send `X-Forwarded-Proto`.
+> - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of Rhino Serve, and add `--secure-cookies` so that the session cookie is never sent over plain HTTP. You can leave that out only if the TLS proxy runs on this machine and sends `X-Forwarded-Proto: https`; if it reaches the dashboard through `--proxy-bind`, that also takes `--trust-local-proxy`.
 > - **Keep a copy of the secret key.** Variables, webhook secrets and tokens are encrypted in the database with the key in `/etc/rhinoserve/secret.key`. Without it they are gone: run `rhinoserve key export` and keep what it prints somewhere else.
 > - **Apps may bind `0.0.0.0`**, so block their ports at your firewall; only the proxy's ports need to be public.
 > - Only public repos and repos reachable with an SSH key in the agent work. There are no per-project deploy keys yet.
@@ -211,7 +211,7 @@ Global options go before or after the subcommand. Every one can be set with an e
 | `--bind` | `RHINOSERVE_BIND` | `127.0.0.1:8080` | Dashboard address |
 | `--proxy-bind` | `RHINOSERVE_PROXY_BIND` | off | Run the app proxy here, e.g. `0.0.0.0:80` |
 | `--dashboard-host` | `RHINOSERVE_DASHBOARD_HOST` | | Also serve the dashboard through the proxy on this host (needs `--proxy-bind`) |
-| `--secure-cookies` | | off | Always mark the session cookie `Secure`. Without it, that happens for sign-ins that came over HTTPS |
+| `--secure-cookies` | | off | Always mark the session cookie `Secure`. Without it, that happens for sign-ins that came over HTTPS according to a proxy on this machine |
 | `--poll-interval` | `RHINOSERVE_POLL_INTERVAL` | `60` | Seconds between `git ls-remote` checks of auto-deploy projects (0 = never) |
 | `--check-interval` | `RHINOSERVE_CHECK_INTERVAL` | `60` | Seconds between uptime checks (0 = never) |
 | `--monitor-interval` | `RHINOSERVE_MONITOR_INTERVAL` | `60` | Seconds between housekeeping and metric samples |

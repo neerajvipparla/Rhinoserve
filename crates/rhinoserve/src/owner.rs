@@ -45,7 +45,7 @@ pub fn user(db: &Db, command: UserCommand) -> Result<()> {
     match command {
         UserCommand::DisableTwoFactor { username } => {
             let user = find(&username)?;
-            if !db.disable_two_factor(user.id)? {
+            if !db.disable_two_factor(user.id, None)? {
                 println!("two-factor sign-in was not on for `{}`; nothing changed", user.username);
                 return Ok(());
             }
@@ -58,7 +58,7 @@ pub fn user(db: &Db, command: UserCommand) -> Result<()> {
         UserCommand::ResetPassword { username, password_stdin } => {
             let user = find(&username)?;
             let password = read_password(password_stdin)?;
-            db.set_password(user.id, &auth::hash_password(&password)?, None)?;
+            db.set_password(user.id, None, &auth::hash_password(&password)?, None)?;
             db.audit("command line", "", "account.password", &user.username, "reset")?;
             println!("the password of `{}` is changed, and they were signed out everywhere", user.username);
             if db.two_factor_on(user.id)? {

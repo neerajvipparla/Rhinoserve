@@ -163,7 +163,8 @@ enum Command {
 async fn main() -> Result<()> {
     // A password check needs 19 MB for a moment. After the first one, glibc would serve such blocks
     // from each thread's own heap and keep them; a fixed threshold has it hand them back.
-    // SAFETY: mallopt only sets a number in the allocator, and nothing else is running yet.
+    // SAFETY: mallopt takes the allocator's own lock and changes one number. The runtime's threads
+    // are there already, but have nothing to do yet.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20)

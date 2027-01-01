@@ -18,6 +18,8 @@ use maud::Markup;
 use serde::Deserialize;
 use rhinoserve_core::models::{Project, RequestTotals, User, status};
 use rhinoserve_core::auth::{self, Limit};
+use rhinoserve_core::sql::SqlError;
+use rhinoserve_core::store::CredentialsChanged;
 use rhinoserve_core::{config, util};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
@@ -150,6 +152,10 @@ impl IntoResponse for AppError {
                 Html(views::error_page(None, 503, "Too many people are signing in right now. Try again in a few seconds.").into_string()),
             )
                 .into_response(),
+            Self::Internal(e) if e.is::<CredentialsChanged>() => html_status(
+                StatusCode::UNAUTHORIZED,
+                views::login(Some("Your password or two-factor sign-in was changed in the meantime. Sign in again."), false),
+            ),
             Self::Internal(e) => {
                 tracing::error!("request failed: {e:#}");
                 (
@@ -374,17 +380,18 @@ async fn login(State(state): State<AppState>, ClientIp(ip): ClientIp, SecureCook
     };
     if state.db.two_factor(user.id)?.is_some() {
         // The failure count stays until the code is right as well.
-        return Ok(html(account::code_page(&pending_sign_in(&state, user.id, &hash), None)));
+        return Ok(account::private(html(account::code_page(&pending_sign_in(&state, user.id, &hash), None))));
     }
-    start_session(&state, &user, &ip, secure, "")
+    start_session(&state, &user, &hash, None, &ip, secure)
 }
 
-/// Sign the user in, once everything asked of them was right.
-fn start_session(state: &AppState, user: &User, ip: &str, secure: bool, how: &str) -> Res {
-    state.throttle.clear(&password_limits(&user.username, ip)[0].key);
-    state.audit(&user.username, ip, "login", &user.username, how);
+/// Sign the user in, once everything asked of them was right: the password, checked against `hash`,
+/// and how they gave the second factor, if they have one.
+fn start_session(state: &AppState, user: &User, hash: &str, second: Option<&str>, ip: &str, secure: bool) -> Res {
     let token = auth::new_token();
-    state.db.create_session(&auth::sha256_hex(&token), user.id, SESSION_TTL)?;
+    state.db.sign_in(&auth::sha256_hex(&token), user.id, SESSION_TTL, hash, second.is_some())?;
+    state.throttle.clear(&password_limits(&user.username, ip)[0].key);
+    state.audit(&user.username, ip, "login", &user.username, second.unwrap_or(""));
     let mut res = Redirect::to("/").into_response();
     res.headers_mut().insert(SET_COOKIE, session_cookie(secure, &token, SESSION_TTL));
     Ok(res)
@@ -399,12 +406,13 @@ fn pending_sign_in(state: &AppState, user_id: i64, password_hash: &str) -> Strin
     format!("{claim}.{signature}")
 }
 
-fn user_of_pending(state: &AppState, pending: &str) -> anyhow::Result<Option<User>> {
+/// The user, and the password hash that the claim covers.
+fn user_of_pending(state: &AppState, pending: &str) -> anyhow::Result<Option<(User, String)>> {
     let Some((claim, signature)) = pending.rsplit_once('.') else { return Ok(None) };
     let Some((Ok(id), Ok(expires))) = claim.split_once('.').map(|(id, t)| (id.parse::<i64>(), t.parse::<i64>())) else { return Ok(None) };
     let Some((user, hash)) = state.db.user_by_id(id)? else { return Ok(None) };
     let good = auth::verify_webhook(&state.sign_in_key, format!("{claim}.{hash}").as_bytes(), signature);
-    Ok((good && expires > util::now()).then_some(user))
+    Ok((good && expires > util::now()).then_some((user, hash)))
 }
 
 #[derive(Deserialize)]
@@ -417,27 +425,30 @@ struct CodeForm {
 async fn login_code(State(state): State<AppState>, ClientIp(ip): ClientIp, SecureCookie(secure): SecureCookie, Form(f): Form<CodeForm>) -> Res {
     let user = user_of_pending(&state, &f.pending)?;
     let two_factor = match &user {
-        Some(user) => state.db.two_factor(user.id)?,
+        Some((user, _)) => state.db.two_factor(user.id)?,
         None => None,
     };
-    let (Some(user), Some(two_factor)) = (user, two_factor) else {
+    let (Some((user, password_hash)), Some(two_factor)) = (user, two_factor) else {
         return Ok(html_status(StatusCode::UNAUTHORIZED, views::login(Some("That took too long, or something changed since. Sign in again."), false)));
     };
-    let again = |status: StatusCode, message: &str| Ok(html_status(status, account::code_page(&f.pending, Some(message))));
+    let again = |status: StatusCode, message: &str| Ok(account::private(html_status(status, account::code_page(&f.pending, Some(message)))));
+    let locked = |wait: Duration, whose: &str, instead: &str| {
+        state.audit_unauth("anonymous", &ip, "login.locked", &user.username, "too many wrong two-factor codes");
+        again(StatusCode::TOO_MANY_REQUESTS, &format!("Too many wrong {whose}. Wait {} minute(s){instead}.", wait.as_secs() / 60 + 1))
+    };
 
     let recovery = auth::recovery_code_hash(&f.code);
-    let [_, address] = password_limits(&user.username, &ip);
-    let codes = Limit { key: format!("codes {}", user.id), max: MAX_CODES, period: CODE_WINDOW };
-    let codes_key = codes.key.clone();
+    let [_, address] = password_limits(&user.username, &ip).map(|limit| [limit]);
+    let codes = [Limit { key: format!("codes {}", user.id), max: MAX_CODES, period: CODE_WINDOW }];
+    // This one holds up recovery codes too, so do not suggest one.
+    if let Err(wait) = state.throttle.attempt(&address) {
+        return locked(wait, "passwords and codes from your network address", " and try again");
+    }
     // Recovery codes are far too long to guess, so they are not held up by someone who has the
     // password and keeps trying codes. That is the owner's way in meanwhile.
-    let limits = if recovery.is_some() { vec![address] } else { vec![address, codes] };
-    if let Err(wait) = state.throttle.attempt(&limits) {
-        state.audit_unauth("anonymous", &ip, "login.locked", &user.username, "too many wrong two-factor codes");
-        return again(
-            StatusCode::TOO_MANY_REQUESTS,
-            &format!("Too many wrong codes. Wait {} minute(s), or use a recovery code.", wait.as_secs() / 60 + 1),
-        );
+    if recovery.is_none() && let Err(wait) = state.throttle.attempt(&codes) {
+        state.throttle.give_back(&address);
+        return locked(wait, "codes", ", or use a recovery code");
     }
     let how = if let Some(hash) = recovery {
         state.db.use_recovery_code(user.id, &hash)?.then(|| format!("with a recovery code, {} left", two_factor.codes_left - 1))
@@ -451,9 +462,9 @@ async fn login_code(State(state): State<AppState>, ClientIp(ip): ClientIp, Secur
         state.audit_unauth("anonymous", &ip, "login.failed", &user.username, "wrong two-factor code");
         return again(StatusCode::UNAUTHORIZED, "That code is wrong or was used before. Wait for the next one and try again.");
     };
-    state.throttle.give_back(&limits);
-    state.throttle.clear(&codes_key);
-    start_session(&state, &user, &ip, secure, &how)
+    state.throttle.give_back(&address);
+    state.throttle.clear(&codes[0].key);
+    start_session(&state, &user, &password_hash, Some(&how), &ip, secure)
 }
 
 async fn logout(State(state): State<AppState>, ClientIp(ip): ClientIp, SecureCookie(secure): SecureCookie, headers: HeaderMap) -> Res {

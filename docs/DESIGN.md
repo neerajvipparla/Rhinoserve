@@ -265,7 +265,10 @@ Where the code differs from, or narrows, the design above:
   non-GET. Guesses are counted in memory for a user *and* address (5 in 5 minutes) and for an
   address (60), where an IPv6 /64 is one address; so an attacker locks out themselves. Password
   checks cost 19 MB each and run one at a time, 8 may wait (2 places per address), and the rest get
-  a 503. `check_password` in `routes.rs` is the one way to check a password.
+  a 503. `check_password` in `routes.rs` is the one way to check a password. It returns the hash it
+  checked against, and everything done on the strength of it (`Db::sign_in`, changing the password or
+  two-factor sign-in, making an API token) fails if that is no longer the user's hash: otherwise
+  someone waiting in the queue with the old password would get in after it was changed.
 - **Two-factor sign-in:** TOTP (SHA-1, 6 digits, one step of drift, each code once), 10 wrong codes
   an hour per user. Ten recovery codes, stored hashed, are not held up by that limit. Between the
   password and the code the browser holds a signed claim; the server keeps nothing. Turning it on

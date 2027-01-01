@@ -183,7 +183,16 @@ stop_server; start_server
 half_way 192.0.2.2
 rhinoserve user disable-two-factor --username ADMIN >/dev/null
 [ "$(sign_in "$PASSWORD" 192.0.2.3 -c "$JAR")" = 303 ] && pass "an owner without phone and codes gets back in from the command line" || fail "disable-two-factor did not help"
+# Someone who knows the old password keeps signing in while it is changed by another process.
+race=()
+for i in 1 2 3 4 5 6; do
+  (for n in 1 2 3 4; do sign_in "$PASSWORD" "192.0.2.1$i" -c "$WORK/race-$i-$n.txt" >/dev/null; done) & race+=($!)
+done
+sleep 0.1
 printf 'a new password' | rhinoserve user reset-password --username admin --password-stdin >/dev/null
+wait "${race[@]}"
+for jar in "$WORK"/race-*.txt; do [ "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$BASE/")" = 303 ] || fail "a sign-in with the old password outlived it"; done
+pass "nobody who was signing in with the old password at that moment stays signed in"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" "$BASE/")" = 303 ] && [ "$(sign_in 'a new password' 192.0.2.3 -c "$JAR")" = 303 ] && pass "a forgotten password can be reset there too, which ends open sessions" || fail "reset-password"
 # With the key gone, an owner must still be able to do both.
 mv "$KEY" "$WORK/key.kept"
@@ -195,7 +204,8 @@ mv "$WORK/key.kept" "$KEY"
 # ---- API tokens ----
 echo "API tokens"
 post /projects -d 'name=other&branch=main&repo_url=/srv/nothing' >/dev/null
-make_token() { [ "$(post /account/tokens -d "$1")" = 200 ] || fail "no token made"; shown; }
+make_token() { [ "$(post /account/tokens -d "$1&password=$PASSWORD")" = 200 ] || fail "no token made"; shown; }
+[ "$(post /account/tokens -d 'name=all&project=&days=90&password=guess')" = 400 ] && pass "making a token needs the password" || fail "a token was made without the password"
 ALL="$(make_token 'name=all&project=&days=90')"; ONE="$(make_token 'name=one&project=1&days=')"
 with() { curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $1" "${@:3}" "$BASE$2"; }
 [ "$(with "$ALL" /api/v1/projects/2)" = 200 ] && [ "$(with "$ALL" /api/v1/audit)" = 200 ] && pass "a token for everything reads everything" || fail "token refused"

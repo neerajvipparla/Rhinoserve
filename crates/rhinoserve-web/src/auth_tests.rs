@@ -384,6 +384,33 @@ async fn changing_the_password_needs_the_old_one_and_signs_out_other_sessions() 
     assert_eq!(client.sign_in("admin", "new password").await.status(), StatusCode::SEE_OTHER);
 }
 
+/// Password checks wait in a queue. Someone who keeps signing in with a leaked password is in there
+/// at the moment its owner changes it.
+#[tokio::test]
+async fn whoever_was_still_signing_in_with_the_old_password_does_not_get_in() {
+    let state = with_admin();
+    let attempts: Vec<_> = (0..6)
+        .map(|i| {
+            let client = Client::new(&state, &format!("198.51.100.{i}"));
+            tokio::spawn(async move { client.sign_in("admin", PASSWORD).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // What `rhinoserve user reset-password` does, and, with the old hash, the account page.
+    state.db.set_password(1, None, "another hash", None).unwrap();
+    let mut told = 0;
+    for attempt in attempts {
+        let res = attempt.await.unwrap();
+        if let Some(cookie) = session(&res) {
+            let inside = Client::new(&state, "198.51.100.9").with("cookie", &cookie);
+            assert_eq!(location(&inside.get("/").await), "/login", "an old sign-in still works");
+        } else if text(res).await.contains("changed in the meantime. Sign in again") {
+            told += 1;
+        }
+    }
+    assert!(told > 0, "nobody was waiting, so nothing was tested");
+}
+
 #[tokio::test]
 async fn a_stolen_session_cannot_be_used_to_guess_the_password() {
     let state = with_admin();
@@ -425,6 +452,7 @@ async fn turn_on(client: &Client) -> (App, Vec<String>) {
 async fn pending(client: &Client) -> String {
     let res = client.sign_in("admin", PASSWORD).await;
     assert_eq!((res.status(), session(&res)), (StatusCode::OK, None));
+    assert_eq!(res.headers()["cache-control"], "no-store", "it holds the proof of the password");
     hidden(&text(res).await, "pending")
 }
 
@@ -469,7 +497,8 @@ async fn sign_in_then_asks_for_a_code_that_works_once() {
     assert_eq!(client.clone().with("cookie", &format!("rhinoserve_session={step_one}")).get("/").await.status(), StatusCode::SEE_OTHER, "half-way is not in");
 
     assert_eq!(enter(&client, &step_one, &app.code(0)).await.status(), StatusCode::UNAUTHORIZED, "the code it was turned on with was used");
-    assert_eq!(enter(&client, &step_one, &app.code(3)).await.status(), StatusCode::UNAUTHORIZED, "too far ahead");
+    let res = enter(&client, &step_one, &app.code(3)).await;
+    assert_eq!((res.status(), &res.headers()["cache-control"]), (StatusCode::UNAUTHORIZED, &"no-store".parse().unwrap()), "too far ahead");
     let next = app.code(1);
     let res = enter(&client, &step_one, &next).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
@@ -496,7 +525,7 @@ async fn the_proof_of_the_password_cannot_be_made_up_or_kept() {
     let old = format!("{old}.{}", auth::sign_webhook(&state.sign_in_key, format!("{old}.{hash}").as_bytes()));
     assert_eq!(enter(&client, &old, &codes[0]).await.status(), StatusCode::UNAUTHORIZED);
     // A new password ends sign-ins that were half done with the old one.
-    state.db.set_password(1, &auth::hash_password("something else").unwrap(), None).unwrap();
+    state.db.set_password(1, None, &auth::hash_password("something else").unwrap(), None).unwrap();
     assert_eq!(enter(&client, &good, &codes[0]).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(state.db.two_factor(1).unwrap().unwrap().codes_left, 10, "no recovery code was used up");
 }
@@ -516,6 +545,18 @@ async fn codes_cannot_be_guessed_but_a_recovery_code_still_gets_the_owner_in() {
     let res = enter(&client, &step_one, &app.code(1)).await;
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(text(res).await.contains("use a recovery code"));
+
+    // Except from an address with too many wrong attempts. That one is not told to try one.
+    let busy = Client::new(&state, "198.51.100.66");
+    let from_there = pending(&busy).await;
+    let [_, address] = crate::routes::password_limits("admin", "198.51.100.66");
+    while state.throttle.attempt(std::slice::from_ref(&address)).is_ok() {}
+    for code in [&app.code(1), &codes[4]] {
+        let res = enter(&busy, &from_there, code).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let page = text(res).await;
+        assert!(page.contains("from your network address. Wait") && !page.contains("or use a recovery code"), "{page}");
+    }
 
     let typed = codes[3].to_lowercase().replace('-', "+");
     assert_eq!(enter(&client, &step_one, &typed).await.status(), StatusCode::SEE_OTHER);
@@ -548,7 +589,7 @@ async fn turning_two_factor_off_or_replacing_codes_needs_the_password() {
 
 /// Make a token through the page. Returns a client that sends it.
 async fn token(owner: &Client, form: &str) -> (Client, String) {
-    let res = owner.post("/account/tokens", form).await;
+    let res = owner.post("/account/tokens", &format!("{form}&password=correct+horse")).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["cache-control"], "no-store");
     let token = shown_once(&text(res).await).remove(0);
@@ -569,7 +610,7 @@ async fn a_token_is_shown_once_stored_hashed_and_stops_when_revoked() {
     assert!(state.db.api_tokens(1).unwrap()[0].last_used_at.is_some());
     // It opens the API, not the dashboard: no page, and no making of more tokens.
     assert_eq!(location(&api.get("/").await), "/login");
-    assert_eq!(location(&api.post("/account/tokens", "name=x&project=&days=").await), "/login");
+    assert_eq!(location(&api.post("/account/tokens", "name=x&project=&days=&password=correct+horse").await), "/login");
 
     // Another user cannot revoke it.
     let other = state.db.create_user("bob", "h").unwrap();
@@ -594,9 +635,21 @@ async fn unclear_choices_make_no_token() {
     let preview = state.db.create_preview(p, "api-x", "/r", "x").unwrap();
     let owner = Client::new(&state, "203.0.113.5").signed_in().await;
     for form in ["name=&project=&days=", "name=a&project=999&days=", "name=a&project=x&days=", "name=a&project=&days=x", "name=a&project=&days=-1", "name=a%0Ab&project=&days=", &format!("name={}&project=&days=", "a".repeat(41)), &format!("name=a&project={preview}&days=")] {
-        assert_eq!(owner.post("/account/tokens", form).await.status(), StatusCode::BAD_REQUEST, "{form}");
+        assert_eq!(owner.post("/account/tokens", &format!("{form}&password=correct+horse")).await.status(), StatusCode::BAD_REQUEST, "{form}");
     }
     assert!(state.db.api_tokens(1).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stolen_session_cannot_make_itself_a_token() {
+    let state = with_admin();
+    let thief = Client::new(&state, "203.0.113.5").signed_in().await;
+    let res = thief.post("/account/tokens", "name=ci&project=&days=&password=guess").await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(text(res).await.contains("not your password"));
+    assert_eq!(thief.post("/account/tokens", "name=ci&project=&days=").await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(state.db.api_tokens(1).unwrap().is_empty());
+    assert!(text(thief.get("/account").await).await.contains("id=\"tw\" type=\"password\""), "the form asks for it");
 }
 
 #[tokio::test]
@@ -617,7 +670,8 @@ async fn a_bad_token_is_refused_even_with_a_good_session() {
 #[tokio::test]
 async fn an_expired_token_is_refused() {
     let state = with_admin();
-    state.db.create_api_token(1, "old", &auth::sha256_hex("rhs_old"), None, Some(util::now() - 1)).unwrap();
+    let hash = state.db.user_by_id(1).unwrap().unwrap().1;
+    state.db.create_api_token(1, &hash, "old", &auth::sha256_hex("rhs_old"), None, Some(util::now() - 1)).unwrap();
     assert_eq!(Client::new(&state, "192.0.2.1").with("authorization", "Bearer rhs_old").get("/api/v1/projects").await.status(), StatusCode::UNAUTHORIZED);
 }
 
