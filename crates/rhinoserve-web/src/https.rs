@@ -109,6 +109,8 @@ const K_MODE: &str = "https.mode";
 const K_EMAIL: &str = "https.email";
 /// The name the dashboard was given with [`start_dashboard`] (empty: none).
 const K_DASHBOARD: &str = "https.dashboard_host";
+/// The name that was seen to work over HTTPS. Another one may be set and still wait for its certificate.
+const K_DASHBOARD_WORKS: &str = "https.dashboard_works";
 /// The last Cloudflare ranges that were downloaded, kept for when Cloudflare cannot be reached.
 const K_CF_RANGES: &str = "https.cf_ranges";
 
@@ -984,7 +986,7 @@ impl Https {
         }
     }
 
-    fn begin(&self) -> Result<(), String> {
+    pub(crate) fn begin(&self) -> Result<(), String> {
         let mut j = self.job.lock().unwrap_or_else(|e| e.into_inner());
         if j.running {
             return Err("another HTTPS change is still running; wait for it to finish".into());
@@ -1191,6 +1193,13 @@ pub fn dashboard_hosts(state: &AppState) -> Vec<String> {
     hosts
 }
 
+/// The name the dashboard has over HTTPS, if [`start_dashboard`] went all the way and made sure of it.
+/// A restart can come in between, and then the name is set but nobody knows whether it works.
+pub fn working_dashboard(state: &AppState) -> Option<String> {
+    let works = state.db.get_setting(K_DASHBOARD_WORKS).ok().flatten()?;
+    (state.https.active() && dashboard_hosts(state).contains(&works)).then_some(works)
+}
+
 /// Make the dashboard answer on `domain` through the proxy, now and after a restart. Empty: on none.
 fn serve_dashboard_on(state: &AppState, domain: &str) -> Result<()> {
     state.db.set_setting(K_DASHBOARD, domain)?;
@@ -1250,7 +1259,8 @@ async fn dashboard_steps(state: &AppState, domain: &str, settings: &Settings, lo
         // Not before HTTPS is on: until then the name would show the sign-in page over plain HTTP.
         enable_steps(state, settings, log).await?;
         serve_dashboard_on(state, domain)?;
-        first_certificate(state, domain, settings.mode, log).await
+        first_certificate(state, domain, settings.mode, log).await?;
+        state.db.set_setting(K_DASHBOARD_WORKS, domain)
     }
     .await;
     if let Err(e) = done {
@@ -1325,6 +1335,7 @@ pub fn start_remove_dashboard(state: &AppState) -> Result<(), String> {
     let s = state.clone();
     spawn_job(state, async move {
         serve_dashboard_on(&s, "")?;
+        s.db.delete_setting(K_DASHBOARD_WORKS)?;
         Ok(format!("The dashboard's address was removed. Rhino Serve still serves the dashboard on {}.", s.opts.dashboard_bind))
     });
     Ok(())

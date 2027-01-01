@@ -771,9 +771,13 @@ pub(crate) const LOG_JS: &str = r#"
 })();
 "#;
 
-/// A failed deploy's error, and where to look next.
-pub(crate) fn failed(error: &str) -> Markup {
-    alert("destructive", &format!("{} The log below shows what happened. Fix the cause, then deploy again.", ui::sentence(error)))
+/// Why a deploy is not running, and for one that failed, where to look next.
+pub(crate) fn not_running(d: &Deploy) -> Markup {
+    let why = ui::sentence(d.error.as_deref().unwrap_or(if d.status == status::CANCELLED { "The deploy was cancelled" } else { "The deploy was stopped" }));
+    match d.status.as_str() {
+        status::FAILED => alert("destructive", &format!("{why} The log below shows what happened. Fix the cause, then deploy again.")),
+        _ => alert(if d.error.is_some() { "destructive" } else { "" }, &why),
+    }
 }
 
 pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
@@ -796,7 +800,7 @@ pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
                 a.btn.outline.sm href=(format!("/projects/{}/deploys/{}/app-log", p.id, d.id)) { "App output" }
             }
         }
-        @if let Some(e) = &d.error { div style="margin-bottom:16px" { (failed(e)) } }
+        @if d.error.is_some() { div style="margin-bottom:16px" { (not_running(d)) } }
         pre.log #log tabindex="0" aria-label="Build log" data-src=(src) {}
         script { (PreEscaped(LOG_JS)) }
     })

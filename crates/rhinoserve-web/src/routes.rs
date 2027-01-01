@@ -52,14 +52,14 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/v1/caddy/ask", get(crate::caddy::ask))
         .route("/setup", get(setup::page_get).post(setup::create_owner).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
-        .route("/setup/skip", post(setup::skip))
-        .route("/setup/finish", post(setup::finish))
-        .route("/setup/domain", post(setup::domain))
-        .route("/setup/key", post(setup::show_key))
-        .route("/setup/key/saved", post(setup::key_saved))
-        .route("/setup/project", post(setup::project))
-        .route("/setup/database", post(setup::database))
-        .route("/setup/deploy", post(setup::deploy))
+        .route("/setup/skip", get(setup::back).post(setup::skip))
+        .route("/setup/finish", get(setup::back).post(setup::finish))
+        .route("/setup/domain", get(setup::back).post(setup::domain))
+        .route("/setup/key", get(setup::back).post(setup::show_key))
+        .route("/setup/key/saved", get(setup::back).post(setup::key_saved))
+        .route("/setup/project", get(setup::back).post(setup::project))
+        .route("/setup/database", get(setup::back).post(setup::database))
+        .route("/setup/deploy", get(setup::back).post(setup::deploy))
         .route("/login", get(login_page).post(login).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
         .route("/login/code", post(login_code).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
         .route("/logout", post(logout))
@@ -218,8 +218,11 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
                 return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
             }
         }
-    let https = over_https(&state, req.extensions(), req.headers());
-    let link = if https { ui::Link::Https } else if is_local(&host_of(req.headers())) { ui::Link::Local } else { ui::Link::Open(state.opts.dashboard_bind) };
+    // `--secure-cookies` says that a proxy in front does the HTTPS. That cannot be when the browser came
+    // straight to a public port, so there the request has to say so itself. Anyone could, but then only
+    // their own page lacks the warning.
+    let by_proxy = state.opts.secure_cookies && (state.opts.dashboard_bind.ip().is_loopback() || says_https(req.headers()));
+    let link = if by_proxy || came_over_https(req.extensions(), req.headers()) { ui::Link::Https } else if is_local(&host_of(req.headers())) { ui::Link::Local } else { ui::Link::Open(state.opts.dashboard_bind) };
     let mut res = ui::LINK.scope(link, next.run(req)).await;
     let h = res.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
@@ -285,14 +288,17 @@ impl FromRequestParts<AppState> for SecureCookie {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Infallible> {
-        Ok(SecureCookie(over_https(state, &parts.extensions, &parts.headers)))
+        Ok(SecureCookie(state.opts.secure_cookies || came_over_https(&parts.extensions, &parts.headers)))
     }
 }
 
-fn over_https(state: &AppState, extensions: &Extensions, headers: &HeaderMap) -> bool {
+fn says_https(headers: &HeaderMap) -> bool {
+    headers.get("x-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"))
+}
+
+fn came_over_https(extensions: &Extensions, headers: &HeaderMap) -> bool {
     let local = extensions.get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().to_canonical().is_loopback());
-    let https = headers.get("x-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
-    state.opts.secure_cookies || (local && https)
+    local && says_https(headers)
 }
 
 /// Whether the browser asked for its own machine, as it does through an SSH tunnel.

@@ -49,6 +49,8 @@ const APP_PORTS: std::ops::RangeInclusive<u16> = 8100..=8119;
 /// What was tried for HTTPS (mode, domain, email), to fill in again if it did not work.
 const TRIED: &str = "setup.https";
 const DATABASE_URL: &str = "DATABASE_URL";
+/// The project this setup made, as [`mark`] writes it.
+const PROJECT: &str = "setup.project";
 
 /// What comes after the account.
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -139,6 +141,11 @@ pub struct StepQuery {
     step: Option<Step>,
 }
 
+/// For someone who opens the address a form was sent to, or whose page refreshes itself there.
+pub async fn back(AuthUser(_): AuthUser) -> Redirect {
+    Redirect::to("/setup")
+}
+
 pub async fn page_get(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StepQuery>) -> Res {
     let Some((user, _)) = session_of(&state, &headers)? else {
         if state.db.user_count()? > 0 {
@@ -164,24 +171,29 @@ pub struct OwnerForm {
 }
 
 pub async fn create_owner(State(state): State<AppState>, ClientIp(ip): ClientIp, SecureCookie(secure): SecureCookie, Form(f): Form<OwnerForm>) -> Res {
-    if state.db.user_count()? > 0 {
-        return Ok(html_status(StatusCode::GONE, views::login(Some("This server is set up already, so the setup link no longer works. Sign in instead."), false)));
-    }
     let code = f.code.rsplit('#').next().unwrap_or("").trim();
     let username = f.username.trim();
     let again = |status: StatusCode, why: &str, code: &str| Ok(private(html_status(status, owner_page(Some(why), code, username))));
+    let dead = || -> Res {
+        if state.db.user_count()? > 0 {
+            return Ok(html_status(StatusCode::GONE, views::login(Some("This server is set up already, so the setup link no longer works. Sign in instead."), false)));
+        }
+        again(StatusCode::GONE, BAD_LINK, "")
+    };
 
-    // Counted before it is checked, so that many at once cannot slip through together.
-    let limit = [Limit { key: format!("setup {}", auth::address_key(&ip)), max: MAX_CODES, period: CODE_WINDOW }];
-    if let Err(wait) = state.throttle.attempt(&limit) {
-        return again(StatusCode::TOO_MANY_REQUESTS, &format!("Too many wrong links from your network address. Wait {} minute(s) and try again.", wait.as_secs() / 60 + 1), "");
-    }
     let hash = auth::sha256_hex(code);
     if !state.db.setup_link_fits(&hash)? {
-        state.audit_unauth("anonymous", &ip, "setup.refused", "", "wrong or expired setup link");
-        return again(StatusCode::GONE, BAD_LINK, "");
+        // Only wrong codes count: through an SSH tunnel everybody has the same address, and someone else's
+        // mistakes must not keep the owner out. The code is far too long to guess.
+        if state.db.user_count()? == 0 {
+            let limit = [Limit { key: format!("setup {}", auth::address_key(&ip)), max: MAX_CODES, period: CODE_WINDOW }];
+            if let Err(wait) = state.throttle.attempt(&limit) {
+                return again(StatusCode::TOO_MANY_REQUESTS, &format!("Too many wrong links from your network address. Wait {} minute(s), or use the newest link.", wait.as_secs() / 60 + 1), "");
+            }
+            state.audit_unauth("anonymous", &ip, "setup.refused", "", "wrong or expired setup link");
+        }
+        return dead();
     }
-    state.throttle.give_back(&limit);
 
     // From here on the visitor holds the right code, so the work below is not for strangers.
     let wrong = if f.password != f.repeat { Err("the two passwords are not the same") } else { auth::check_username(username).and_then(|()| auth::check_new_password(&f.password)) };
@@ -189,9 +201,7 @@ pub async fn create_owner(State(state): State<AppState>, ClientIp(ip): ClientIp,
         return again(StatusCode::BAD_REQUEST, &format!("No account was created: {why}."), code);
     }
     let password_hash = state.passwords.hash(&ip, f.password).await.map_err(|auth::Busy| AppError::Busy)??;
-    let Some(id) = state.db.claim_setup_link(&hash, username, &password_hash, Step::Domain.as_str())? else {
-        return again(StatusCode::GONE, BAD_LINK, "");
-    };
+    let Some(id) = state.db.claim_setup_link(&hash, username, &password_hash, Step::Domain.as_str())? else { return dead() };
     state.audit(username, &ip, "setup.owner", username, "created with the setup link");
     let user = User { id, username: username.to_string() };
     let mut res = routes::start_session(&state, &user, &password_hash, None, &ip, secure)?;
@@ -201,9 +211,30 @@ pub async fn create_owner(State(state): State<AppState>, ClientIp(ip): ClientIp,
 
 // ---------- the steps ----------
 
-/// The project the setup is about: the newest one, so that going back and making another works too.
+/// What tells a project from every other, before and after it. SQLite gives the number of a deleted
+/// project to the next one, so the number alone does not.
+fn mark(p: &Project) -> String {
+    format!("{} {} {}", p.id, p.created_at, p.name)
+}
+
+/// The project the setup made, while it exists. Never another one: it is about to get a password.
 fn project_of(state: &AppState) -> anyhow::Result<Option<Project>> {
-    Ok(state.db.list_top_level_projects()?.into_iter().filter(|p| p.unreadable.is_none()).max_by_key(|p| p.id))
+    let made = state.db.get_setting(PROJECT)?.unwrap_or_default();
+    let Some(id) = made.split(' ').next().and_then(|id| id.parse().ok()) else { return Ok(None) };
+    Ok(state.db.find_project(id)?.filter(|p| p.unreadable.is_none() && mark(p) == made))
+}
+
+/// The project a form was sent for, if the setup is still about it: a page can stay open for long.
+fn project_sent(state: &AppState, sent: &str) -> anyhow::Result<Result<Project, String>> {
+    Ok(match project_of(state)? {
+        Some(p) if mark(&p) == sent => Ok(p),
+        Some(p) => Err(format!("The page you sent was about another project. The setup is now about {}: check that this is the one you mean, then try again.", p.name)),
+        None => Err("The project that page was about does not exist any more.".into()),
+    })
+}
+
+fn about(p: &Project) -> Markup {
+    markup! { input type="hidden" name="project" value=(mark(p)); }
 }
 
 fn current(state: &AppState) -> anyhow::Result<Step> {
@@ -217,7 +248,7 @@ fn has_database(p: &Project) -> bool {
 
 fn done(state: &AppState, project: Option<&Project>) -> anyhow::Result<[bool; 5]> {
     Ok([
-        state.https.active() && !https::dashboard_hosts(state).is_empty(),
+        https::working_dashboard(state).is_some(),
         state.db.get_setting(KEY_SAVED)?.is_some(),
         project.is_some(),
         project.is_some_and(has_database),
@@ -246,7 +277,7 @@ pub async fn skip(State(state): State<AppState>, AuthUser(_): AuthUser, Form(f):
 /// Close the setup. What was skipped can still be done from the other pages.
 pub async fn finish(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
     only_while_open!(state);
-    for key in [TRIED, KEY_SAVED, SETUP_STEP] {
+    for key in [TRIED, KEY_SAVED, PROJECT, SETUP_STEP] {
         state.db.delete_setting(key)?;
     }
     state.audit(&user.username, &ip, "setup.finish", "", "");
@@ -266,7 +297,7 @@ fn render(state: &AppState, user: &User, headers: &HeaderMap, step: Step, code: 
     let job = state.https.progress();
     let waiting = step == Step::Domain && job.running;
     let body = match step {
-        Step::Domain => domain_step(state, done[0], &job)?,
+        Step::Domain => domain_step(state, &job)?,
         Step::Key => key_step(done[1], reveal),
         Step::Project => project_step(project.as_ref(), &ProjectForm::default()),
         Step::Database => database_step(project.as_ref()),
@@ -278,8 +309,8 @@ fn render(state: &AppState, user: &User, headers: &HeaderMap, step: Step, code: 
 fn shell(user: &User, step: Step, done: &[bool; 5], waiting: bool, message: Message, body: Markup) -> Markup {
     page("Set up", Some(&user.username), Nav::None, waiting, markup! {
         div.setup {
-            (page_head("Set up Rhino Serve", Some("Every step can be skipped. You can stop at any time and go on later."), markup! {
-                form method="post" action="/setup/finish" { button.btn.ghost type="submit" { "Close setup" } }
+            (page_head("Set up Rhino Serve", Some("Every step can be skipped. Leave this page whenever you like: the dashboard leads back here until you end the setup."), markup! {
+                form method="post" action="/setup/finish" { button.btn.ghost type="submit" { "End setup" } }
             }))
             nav aria-label="Setup steps" { ol.steps {
                 li.done { span.num { (icon("check")) } span { "Account" } }
@@ -310,16 +341,15 @@ fn next_button(step: Step, done: bool) -> Markup {
 
 // ---------- domain and HTTPS ----------
 
-fn domain_step(state: &AppState, done: bool, job: &https::Progress) -> Result<Markup, AppError> {
-    let hosts = https::dashboard_hosts(state);
+fn domain_step(state: &AppState, job: &https::Progress) -> Result<Markup, AppError> {
     if job.running {
         return Ok(card(Some("Setting up HTTPS"), Some("This can take a few minutes. The page refreshes by itself, and you may close it: the work goes on."), markup! {
             p role="status" { (badge("warning", "working")) }
             pre.log style="margin-top:12px" { (job.log.join("\n")) }
         }));
     }
-    if let (true, Some(host), Some(addr)) = (done, hosts.first(), state.public_addr()) {
-        let url = views::public_url(host, addr);
+    if let (Some(host), Some(addr)) = (https::working_dashboard(state), state.public_addr()) {
+        let url = views::public_url(&host, addr);
         return Ok(card(Some("This dashboard has its own address"), None, markup! {
             p { (views::ext_link(&url)) }
             p.help { "From now on, sign in there from any computer, without SSH. You can go on with the setup here or there." }
@@ -341,8 +371,11 @@ fn domain_step(state: &AppState, done: bool, job: &https::Progress) -> Result<Ma
         Some(Err(why)) => Some(format!("That did not work: {why}")),
         _ => None,
     };
+    // Rhino Serve was stopped before it had seen the address work, or the name was never tried.
+    let unseen = https::dashboard_hosts(state).into_iter().next().filter(|_| failed.is_none() && state.https.active());
     Ok(markup! {
         @if let Some(why) = &failed { (alert("destructive", why)) }
+        @if let Some(host) = &unseen { (alert("", &format!("HTTPS is on, but it is not known yet whether https://{host} works. Press \"Turn on HTTPS\" to finish and check it."))) }
         (card(Some("A domain and HTTPS for this dashboard"), Some("With a domain of its own you can sign in from anywhere, and everything you send is encrypted. Certificates are free and renew themselves."), markup! {
             form method="post" action="/setup/domain" {
                 div.field {
@@ -372,6 +405,9 @@ pub struct DomainForm {
 
 pub async fn domain(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, headers: HeaderMap, Form(f): Form<DomainForm>) -> Res {
     only_while_open!(state);
+    if state.https.progress().running {
+        return Ok(Redirect::to("/setup?step=domain").into_response()); // a second click: show the work that goes on
+    }
     let domain = f.domain.trim();
     let started = match Mode::parse(&f.mode) {
         Some(mode) => {
@@ -503,8 +539,9 @@ pub async fn project(State(state): State<AppState>, AuthUser(user): AuthUser, Cl
         Ok(id) => id,
         Err(why) => return refuse(&why, None),
     };
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    state.db.set_setting(PROJECT, &mark(&p))?;
     if has_domain {
-        let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
         if let Err(why) = routes::set_domains(&state, &user, &ip, &p, &f.domain) {
             state.db.set_setting(SETUP_STEP, Step::Project.as_str())?;
             let done = done(&state, Some(&p))?;
@@ -527,25 +564,31 @@ pub async fn project(State(state): State<AppState>, AuthUser(user): AuthUser, Cl
 
 /// For the steps that are about a project, when there is none.
 fn project_first(step: Step) -> Markup {
-    card(Some("Add a project first"), Some("This step belongs to a project, and there is none yet."), markup! {
-        div.card-actions { a.btn href="/setup?step=project" { "Add a project" } (next_button(step, false)) }
+    card(Some("Add a project first"), Some("This step is for a project made in this setup, and there is none. Projects you made elsewhere have it on their own page."), markup! {
+        div.card-actions { a.btn href="/setup?step=project" { "Add a project" } @if step == Step::Deploy { (finish_button("btn outline")) } @else { (next_button(step, false)) } }
     })
+}
+
+fn finish_button(class: &str) -> Markup {
+    markup! { form method="post" action="/setup/finish" { button class=(class) type="submit" { "Finish setup" } } }
 }
 
 fn database_step(project: Option<&Project>) -> Markup {
     let Some(p) = project else { return project_first(Step::Database) };
     let has_one = has_database(p);
-    card(Some("A database for your app"), Some("If your app keeps data, it needs a database. The simplest is a hosted one: another company runs it and backs it up, and this server keeps its memory for your app."), markup! {
-        @if has_one { p { (badge("success", "set")) " " code { (DATABASE_URL) } " is set for " strong { (p.name) } ". Saving another address replaces it." } }
+    card(Some(&format!("A database for {}", p.name)), Some("If your app keeps data, it needs a database. The simplest is a hosted one: another company runs it and backs it up, and this server keeps its memory for your app."), markup! {
+        @if has_one { p { (badge("success", "set")) " " code { (DATABASE_URL) } " is set for " strong { (p.name) } ". Saving another address here replaces it, and the one it has now is gone." } }
         ol.howto {
             li { "Create a database at a provider, for example " (views::ext_link("https://supabase.com")) " or " (views::ext_link("https://neon.tech")) "." }
             li { "Copy its connection string. It starts with " code { "postgresql://" } ". At Supabase, press Connect and take the one called " strong { "Session pooler" } ": the direct one works only over IPv6." }
             li { "Put your database password into it, and paste it here." }
         }
         form method="post" action="/setup/database" {
+            (about(p))
+            @if has_one { input type="hidden" name="replace" value="yes"; }
             div.field { label for="du" { "Connection string" }
                 input.input #du type="text" name="url" data-secret placeholder="postgresql://user:password@host:5432/postgres" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="duh" required;
-                p.help #duh { "Your app gets it as " code { (DATABASE_URL) } ". It is stored encrypted, and not shown on this page again." } }
+                p.help #duh { strong { (p.name) } " gets it as " code { (DATABASE_URL) } ". It is stored encrypted, and not shown on this page again." } }
             div.field.row {
                 button.btn type="submit" name="action" value="check" { "Check and save" }
                 button.btn.outline type="submit" name="action" value="save" { "Save without checking" }
@@ -558,6 +601,11 @@ fn database_step(project: Option<&Project>) -> Markup {
 
 #[derive(Deserialize)]
 pub struct DatabaseForm {
+    #[serde(default)]
+    project: String,
+    /// The page said that the project has an address already, and that this one replaces it.
+    #[serde(default)]
+    replace: String,
     url: String,
     #[serde(default)]
     action: String,
@@ -571,9 +619,18 @@ fn with_variable(env: &str, key: &str, value: &str) -> String {
 
 pub async fn database(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, headers: HeaderMap, Form(f): Form<DatabaseForm>) -> Res {
     only_while_open!(state);
-    let Some(p) = project_of(&state)? else { return Ok(Redirect::to("/setup?step=database").into_response()) };
     let url = f.url.trim();
+    let target = || {
+        Ok::<_, AppError>(match project_sent(&state, &f.project)? {
+            Ok(p) if has_database(&p) && f.replace.is_empty() => Err(format!("{} got a {DATABASE_URL} after you opened that page. To replace it, enter the address again.", p.name)),
+            other => other,
+        })
+    };
     let refuse = |code: StatusCode, why: &str| render(&state, &user, &headers, Step::Database, code, Some(("destructive", why)), None);
+    let p = match target()? {
+        Ok(p) => p,
+        Err(why) => return refuse(StatusCode::CONFLICT, &format!("Nothing was saved. {why}")),
+    };
     if url.len() > 2000 || !url.contains("://") || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'')) {
         return refuse(StatusCode::BAD_REQUEST, "Nothing was saved: that is not a database address. Copy the whole connection string from your provider; it starts with postgresql:// and has no spaces or quotes.");
     }
@@ -591,8 +648,11 @@ pub async fn database(State(state): State<AppState>, AuthUser(user): AuthUser, C
             return refuse(StatusCode::BAD_REQUEST, &format!("Nothing was saved. {why}"));
         }
     }
-    // The check took a while: change what is stored now, not what was stored then.
-    let p = state.db.get_project(p.id)?.ok_or(AppError::NotFound)?;
+    // The check took a while, and the project may have changed or gone.
+    let p = match target()? {
+        Ok(p) => p,
+        Err(why) => return refuse(StatusCode::CONFLICT, &format!("Nothing was saved. {why}")),
+    };
     let env = with_variable(&p.env, DATABASE_URL, url);
     state.db.update_project_settings(p.id, &p.branch, &env)?;
     state.audit(&user.username, &ip, "project.settings", &p.name, &routes::env_key_changes(&p.env, &env));
@@ -603,11 +663,10 @@ pub async fn database(State(state): State<AppState>, AuthUser(user): AuthUser, C
 
 fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>, latest: Option<&rhinoserve_core::models::Deploy>, key_saved: bool) -> Result<Markup, AppError> {
     let Some(p) = project else { return Ok(project_first(Step::Deploy)) };
-    let button = |text: &str| markup! { form method="post" action="/setup/deploy" { button.btn type="submit" { (icon("play")) (text) } } };
-    let finish = |class: &str| markup! { form method="post" action="/setup/finish" { button class=(class) type="submit" { "Finish setup" } } };
+    let button = |class: &str, text: &str| markup! { form method="post" action="/setup/deploy" { (about(p)) button class=(class) type="submit" { (icon("play")) (text) } } };
     let Some(d) = latest else {
         return Ok(card(Some(&format!("Deploy {}", p.name)), Some("Rhino Serve fetches the code, builds it, starts it, and checks that it answers. You can watch."), markup! {
-            div.card-actions { (button("Deploy")) (finish("btn ghost")) }
+            div.card-actions { (button("btn", "Deploy")) (finish_button("btn ghost")) }
             @if has_database(p) { p.help { "It gets " code { (DATABASE_URL) } " from the step before." } }
         }));
     };
@@ -621,14 +680,16 @@ fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>,
             (card(Some(&format!("{} is running", p.name)), None, markup! {
                 (app_link(state, headers, p)?)
                 @if !key_saved { div style="margin-top:16px" { (alert("", "You have not saved your recovery key yet. You need it if you ever lose this server.")) } }
-                div.card-actions { (finish("btn")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Open the project" } @if !key_saved { a.btn.ghost href="/setup?step=key" { "Save the recovery key" } } }
+                div.card-actions { (finish_button("btn")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Open the project" } @if !key_saved { a.btn.ghost href="/setup?step=key" { "Save the recovery key" } } }
+                p.help style="margin-top:16px" { "It runs with the variables it had when it was deployed. If you changed one since, such as " code { (DATABASE_URL) } ", deploy it again." }
+                (button("btn outline sm", &format!("Deploy {} again", p.name)))
             }))
         } @else if !status::is_active(&d.status) {
-            (views::failed(d.error.as_deref().unwrap_or("The deploy was stopped")))
-            div.row { (button("Try again")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Change its settings" } (finish("btn ghost")) }
-            p.help { "Is the repository address wrong? Delete the project on its page, then create it again in the Project step." }
+            (views::not_running(d))
+            div.row { (button("btn", &format!("Deploy {} again", p.name))) a.btn.outline href=(format!("/projects/{}", p.id)) { "Change its settings" } (finish_button("btn ghost")) }
+            @if d.status == status::FAILED { p.help { "Is the repository address wrong? Delete the project on its page, then create it again in the Project step." } }
         }
-        section.card { div.card-header { (head("Build log")) } div.card-content { (log) } }
+        section.card { div.card-header { (head(&format!("Build log of {}", p.name))) } div.card-content { (log) } }
     })
 }
 
@@ -655,9 +716,18 @@ fn app_link(state: &AppState, headers: &HeaderMap, p: &Project) -> Result<Markup
     })
 }
 
-pub async fn deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
+#[derive(Deserialize)]
+pub struct DeployForm {
+    #[serde(default)]
+    project: String,
+}
+
+pub async fn deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, headers: HeaderMap, Form(f): Form<DeployForm>) -> Res {
     only_while_open!(state);
-    let Some(p) = project_of(&state)? else { return Ok(Redirect::to("/setup?step=deploy").into_response()) };
+    let p = match project_sent(&state, &f.project)? {
+        Ok(p) => p,
+        Err(why) => return render(&state, &user, &headers, Step::Deploy, StatusCode::CONFLICT, Some(("destructive", &format!("Nothing was deployed. {why}"))), None),
+    };
     // A second click shows the deploy that is running instead of queueing another.
     if !state.db.list_deploys(p.id, 1)?.first().is_some_and(|d| status::is_active(&d.status)) {
         let id = deploys::trigger(&state, p.id, "manual").await?;

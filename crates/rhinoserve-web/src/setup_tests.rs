@@ -3,7 +3,7 @@
 
 use crate::auth_tests::{Client, PASSWORD, location, session, text, with_admin};
 use crate::https::{FakeHost, Host};
-use crate::state::{AppState, test_state, test_state_after_restart, test_state_with_host};
+use crate::state::{AppState, Opts, test_state, test_state_after_restart, test_state_restarted_with, test_state_with_host};
 use axum::http::StatusCode;
 use rhinoserve_core::auth::sha256_hex;
 use rhinoserve_core::store::SETUP_STEP;
@@ -30,6 +30,26 @@ async fn owner_of(state: &AppState) -> Client {
 /// A port that Caddy could have. Not 443: on Linux only root may listen there.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
+}
+
+/// What the form on this step sends along unseen, as the page that is open right now has it.
+async fn unseen(owner: &Client, step: &str) -> String {
+    let page = text(owner.get(&format!("/setup?step={step}")).await).await;
+    let form = page.split(&format!("action=\"/setup/{step}\"")).nth(1).unwrap_or_else(|| panic!("no form: {page}"));
+    let hidden = form.split("</form>").next().unwrap().split("type=\"hidden\" name=\"").skip(1);
+    hidden
+        .map(|field| {
+            let (name, value) = field.split_once("\" value=\"").unwrap();
+            format!("{name}={}&", value.split('"').next().unwrap().replace(' ', "+"))
+        })
+        .collect()
+}
+
+async fn https_settled(state: &AppState) {
+    while state.https.progress().running {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    state.https.progress().last.expect("it ran").expect("it worked");
 }
 
 fn stored(state: &AppState) -> Option<String> {
@@ -77,15 +97,16 @@ async fn a_wrong_expired_or_replaced_link_gets_the_same_answer_and_is_not_repeat
 }
 
 #[tokio::test]
-async fn guessing_codes_is_limited_per_address() {
+async fn wrong_codes_are_limited_per_address_and_never_keep_the_right_one_out() {
     let state = test_state();
     let owner = with_link(&state);
     let guesser = Client::new(&state, "198.51.100.66");
     for _ in 0..10 {
         assert_eq!(guesser.post("/setup", &form("guess")).await.status(), StatusCode::GONE);
     }
-    assert_eq!(guesser.post("/setup", &form(CODE)).await.status(), StatusCode::TOO_MANY_REQUESTS, "the right guess no longer helps");
-    // Somebody else's guesses are not the owner's, and neither are the owner's own typing mistakes.
+    assert_eq!(guesser.post("/setup", &form("guess")).await.status(), StatusCode::TOO_MANY_REQUESTS);
+    // Neither do the owner's own typing mistakes, and through a tunnel all of them come from one address.
+    let owner = Client { headers: guesser.headers.clone(), ..owner };
     for _ in 0..12 {
         let res = owner.post("/setup", &format!("code={CODE}&username=owner&password=correct+horse&repeat=other")).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -118,12 +139,17 @@ async fn two_people_with_the_same_link_do_not_both_become_owner() {
     let claims: Vec<_> = (0..4)
         .map(|i| {
             let client = Client::new(&state, &format!("203.0.113.{i}"));
-            tokio::spawn(async move { client.post("/setup", &form(CODE).replace("owner", &format!("owner{i}"))).await.status() })
+            tokio::spawn(async move { client.post("/setup", &form(CODE).replace("owner", &format!("owner{i}"))).await })
         })
         .collect();
     let mut owners = 0;
     for claim in claims {
-        owners += usize::from(claim.await.unwrap() == StatusCode::SEE_OTHER);
+        let res = claim.await.unwrap();
+        if res.status() == StatusCode::SEE_OTHER {
+            owners += 1;
+        } else {
+            assert!(text(res).await.contains("set up already"), "asking for a new link would not help");
+        }
     }
     assert_eq!((owners, state.db.user_count().unwrap()), (1, 1));
 }
@@ -155,6 +181,7 @@ async fn the_setup_goes_on_where_it_was_after_a_restart_and_ends_when_it_is_clos
     let owner = Client { state: after.clone(), ..owner };
     assert!(text(owner.get("/setup").await).await.contains("Add a project first"));
     assert!(text(owner.get("/").await).await.contains("Finish setting up"));
+    assert!(text(owner.get("/setup").await).await.contains("the dashboard leads back here until you end the setup"));
     assert!(text(owner.get("/setup?step=domain").await).await.contains("Turn on HTTPS"), "earlier steps can be looked at again");
     assert!(text(owner.get("/setup").await).await.contains("Add a project first"), "without going back to them");
 
@@ -196,6 +223,42 @@ async fn the_domain_step_turns_https_on_and_a_failure_is_shown_with_what_was_typ
 }
 
 #[tokio::test]
+async fn the_address_of_a_form_leads_back_to_the_setup_and_a_second_click_shows_the_work() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    for path in ["/setup/key", "/setup/key/saved", "/setup/skip", "/setup/finish", "/setup/domain", "/setup/project", "/setup/database", "/setup/deploy"] {
+        assert_eq!(location(&owner.get(path).await), "/setup", "{path}");
+        assert_eq!(location(&Client::new(&state, "203.0.113.9").get(path).await), "/login", "{path}");
+    }
+    // A page that refreshes itself has to stay where it can be asked for.
+    state.https.begin().unwrap();
+    let res = owner.post("/setup/domain", "domain=dash.example.com&mode=letsencrypt").await;
+    assert_eq!((res.status(), location(&res)), (StatusCode::SEE_OTHER, "/setup?step=domain"));
+    assert!(text(owner.get("/setup?step=domain").await).await.contains("http-equiv=\"refresh\""));
+}
+
+#[tokio::test]
+async fn a_restart_in_the_middle_of_turning_https_on_does_not_count_as_done() {
+    let state = test_state_with_host(Host::Fake(FakeHost { ports: (0, free_port()), ..Default::default() }));
+    let owner = owner_of(&state).await;
+    owner.post("/setup/domain", "domain=dash.example.com&mode=internal").await;
+    https_settled(&state).await;
+    let restarted = || async {
+        let after = test_state_after_restart(&state);
+        crate::https::startup(&after).await.unwrap();
+        https_settled(&after).await;
+        text(Client { state: after, ..owner.clone() }.get("/setup?step=domain").await).await
+    };
+    assert!(restarted().await.contains("own address"));
+
+    // The name is stored before the certificate is there. Stopped in between, this is what is left.
+    state.db.delete_setting("https.dashboard_works").unwrap();
+    let page = restarted().await;
+    assert!(page.contains("not known yet whether https://dash.example.com works") && page.contains("Turn on HTTPS"), "{page}");
+    assert!(!page.contains("own address"));
+}
+
+#[tokio::test]
 async fn the_recovery_key_takes_the_password_and_has_to_be_confirmed() {
     let state = test_state();
     let owner = owner_of(&state).await;
@@ -231,10 +294,82 @@ async fn an_app_without_a_domain_gets_a_port_and_the_last_step_links_to_it() {
     let page = text(owner.get("/setup?step=deploy").await).await;
     assert!(page.contains("api is running") && page.contains(&format!("href=\"http://box.example:{port}\"")), "{page}");
     assert!(!page.contains("41234"), "the app's own port is not for visitors");
+    assert!(page.contains("If you changed one since") && page.contains("Deploy api again"), "a new variable needs a new deploy: {page}");
 
     crate::ports::change(&state, p.id, None).await.unwrap();
     let page = text(owner.get("/setup?step=deploy").await).await;
     assert!(page.contains("Visitors cannot reach it yet"), "{page}");
+}
+
+#[tokio::test]
+async fn only_a_deploy_that_failed_is_said_to_need_fixing() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    owner.post("/setup/project", "name=api&branch=main&repo_url=%2Fr").await;
+    let p = state.db.list_projects().unwrap().remove(0);
+    let advice = "Fix the cause";
+    let deploy = state.db.create_deploy(p.id, "main", "manual").unwrap();
+    assert!(state.db.cancel_deploy(deploy).unwrap());
+    let page = text(owner.get("/setup?step=deploy").await).await;
+    assert!(page.contains("The deploy was cancelled") && !page.contains(advice) && page.contains("Deploy api again"), "{page}");
+
+    let deploy = state.db.create_deploy(p.id, "main", "manual").unwrap();
+    state.db.fail_deploy(deploy, "the build stopped with code 1").unwrap();
+    for path in ["/setup?step=deploy".to_string(), format!("/projects/{}/deploys/{deploy}", p.id)] {
+        let page = text(owner.get(&path).await).await;
+        assert!(page.contains("The build stopped with code 1.") && page.contains(advice), "{path}: {page}");
+    }
+}
+
+#[tokio::test]
+async fn a_form_acts_only_on_the_project_its_page_named() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    let url = "url=postgresql%3A%2F%2Fu%3As3cret%40127.0.0.1%3A5432%2Fapp&action=save";
+    let saved = || -> Vec<(String, bool)> { state.db.list_projects().unwrap().into_iter().map(|p| (p.name, p.env.contains("s3cret"))).collect() };
+    let refused = |step: &'static str, form: String, why: &'static str| {
+        let owner = owner.clone();
+        async move {
+            let res = owner.post(&format!("/setup/{step}"), &form).await;
+            assert_eq!(res.status(), StatusCode::CONFLICT, "{form}");
+            let page = text(res).await;
+            assert!(page.contains(why) && !page.contains("s3cret"), "{page}");
+        }
+    };
+    owner.post("/setup/project", "name=api&branch=main&repo_url=%2Fr").await;
+    // Made elsewhere while the setup is open: none of its business.
+    state.db.create_project("other", "/r", "main").unwrap();
+    for (step, title) in [("database", "A database for api"), ("deploy", "Deploy api")] {
+        assert!(text(owner.get(&format!("/setup?step={step}")).await).await.contains(title));
+    }
+    let (database, deploy) = (unseen(&owner, "database").await, unseen(&owner, "deploy").await);
+    assert_eq!(location(&owner.post("/setup/database", &format!("{database}{url}")).await), "/setup");
+    assert_eq!(saved(), [("api".into(), true), ("other".into(), false)]);
+
+    // A second tab goes back and makes another project, while the first still shows api.
+    owner.post("/setup/project", "name=web&branch=main&repo_url=%2Fr").await;
+    refused("database", format!("{database}{url}"), "The setup is now about web").await;
+    refused("deploy", deploy, "The setup is now about web").await;
+    refused("database", url.into(), "Nothing was saved").await;
+    let web = state.db.list_projects().unwrap().into_iter().find(|p| p.name == "web").unwrap();
+    assert!(!web.env.contains("DATABASE_URL") && state.db.list_deploys(web.id, 9).unwrap().is_empty());
+
+    // An address that came in after the page was opened is not replaced without a word.
+    let before = unseen(&owner, "database").await;
+    state.db.update_project_settings(web.id, "main", "DATABASE_URL=old").unwrap();
+    refused("database", format!("{before}{url}"), "web got a DATABASE_URL after you opened that page").await;
+    assert_eq!(state.db.get_project(web.id).unwrap().unwrap().env, "DATABASE_URL=old");
+    assert!(text(owner.get("/setup?step=database").await).await.contains("replaces it"));
+    let (database, deploy) = (unseen(&owner, "database").await, unseen(&owner, "deploy").await);
+
+    // Deleted, and SQLite gives its number to the next one.
+    state.db.delete_project(web.id).unwrap();
+    state.db.create_project("next", "/r", "main").unwrap();
+    refused("database", format!("{database}{url}"), "does not exist any more").await;
+    refused("deploy", deploy, "does not exist any more").await;
+    assert!(saved().iter().all(|(name, has)| *has == (name == "api")));
+    let page = text(owner.get("/setup?step=deploy").await).await;
+    assert!(page.contains("Add a project first") && page.contains("Finish setup") && !page.contains("Skip"), "nothing comes after it: {page}");
 }
 
 #[tokio::test]
@@ -261,16 +396,17 @@ async fn a_project_with_its_domain_and_database() {
     state.db.update_project_settings(p.id, "main", "A=1\nDATABASE_URL=old").unwrap();
     let env = |state: &AppState| state.db.get_project(p.id).unwrap().unwrap().env;
     let url = "postgresql%3A%2F%2Fu%3As3cret%40127.0.0.1%3A5432%2Fapp";
+    let about = unseen(&owner, "database").await;
     // Inside the server: not tried, not saved, not repeated.
-    let res = owner.post("/setup/database", &format!("url={url}&action=check")).await;
+    let res = owner.post("/setup/database", &format!("{about}url={url}&action=check")).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let page = text(res).await;
     assert!(page.contains("No database server with a public address") && !page.contains("s3cret"), "{page}");
     assert_eq!(env(&state), "A=1\nDATABASE_URL=old");
     for bad in ["hello", "postgresql%3A%2F%2Fu%3Ap%40h%2Fd%0AEVIL%3D1", ""] {
-        assert_eq!(owner.post("/setup/database", &format!("url={bad}&action=save")).await.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(owner.post("/setup/database", &format!("{about}url={bad}&action=save")).await.status(), StatusCode::BAD_REQUEST, "{bad}");
     }
-    assert_eq!(location(&owner.post("/setup/database", &format!("url={url}&action=save")).await), "/setup");
+    assert_eq!(location(&owner.post("/setup/database", &format!("{about}url={url}&action=save")).await), "/setup");
     assert_eq!(env(&state), "A=1\nDATABASE_URL=postgresql://u:s3cret@127.0.0.1:5432/app");
     for page in ["/setup?step=database", "/setup", "/audit"] {
         assert!(!text(owner.get(page).await).await.contains("s3cret"), "{page}");
@@ -282,25 +418,27 @@ async fn a_project_with_its_domain_and_database() {
 async fn trying_databases_is_limited() {
     let state = test_state();
     let owner = owner_of(&state).await;
-    state.db.create_project("api", "/r", "main").unwrap();
+    owner.post("/setup/project", "name=api&branch=main&repo_url=%2Fr").await;
+    let form = format!("{}url=postgresql%3A%2F%2Fu%3Ap%40127.0.0.1%2Fd", unseen(&owner, "database").await);
     for _ in 0..10 {
-        assert_eq!(owner.post("/setup/database", "url=postgresql%3A%2F%2Fu%3Ap%40127.0.0.1%2Fd").await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(owner.post("/setup/database", &form).await.status(), StatusCode::BAD_REQUEST);
     }
-    assert_eq!(owner.post("/setup/database", "url=postgresql%3A%2F%2Fu%3Ap%40127.0.0.1%2Fd").await.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(owner.post("/setup/database", &form).await.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
 async fn a_page_that_asks_for_a_secret_says_so_when_the_connection_is_open() {
     let warning = "This connection is not encrypted.";
     let state = test_state();
-    let warned = |host: &str, peer: &str, https: bool, path: &'static str| {
-        let mut client = Client::new(&state, peer);
+    let asked = |state: &AppState, host: &str, peer: &str, https: bool, path: &'static str| {
+        let mut client = Client::new(state, peer);
         client.headers[0].1 = host.into();
         if https {
             client = client.with("x-forwarded-proto", "https");
         }
         async move { text(client.get(path).await).await.contains(warning) }
     };
+    let warned = |host: &str, peer: &str, https: bool, path: &'static str| asked(&state, host, peer, https, path);
     assert!(warned("198.51.100.7:8080", "203.0.113.5", false, "/setup").await);
     assert!(warned("dash.example.com", "203.0.113.5", false, "/login").await);
     assert!(!warned("localhost:8080", "127.0.0.1", false, "/setup").await, "through the SSH tunnel");
@@ -308,8 +446,15 @@ async fn a_page_that_asks_for_a_secret_says_so_when_the_connection_is_open() {
     assert!(!warned("dash.example.com", "127.0.0.1", true, "/setup").await, "through our own proxy");
     assert!(warned("dash.example.com", "203.0.113.5", true, "/setup").await, "anyone can send that header");
 
+    // `--secure-cookies` stands for a proxy that does the HTTPS, which someone can still walk around.
+    let flagged = |bind: &str| test_state_restarted_with(&state, Opts { secure_cookies: true, dashboard_bind: bind.parse().unwrap(), ..state.opts.clone() });
+    let (open, behind) = (flagged("0.0.0.0:8080"), flagged("127.0.0.1:8080"));
+    assert!(asked(&open, "198.51.100.7:8080", "203.0.113.5", false, "/login").await, "straight to the public port");
+    assert!(!asked(&open, "dash.example.com", "203.0.113.5", true, "/login").await, "through a proxy on another machine");
+    assert!(!asked(&behind, "dash.example.com", "127.0.0.1", false, "/login").await, "only the proxy gets here");
+
     let owner = owner_of(&state).await;
-    state.db.create_project("api", "/r", "main").unwrap();
+    owner.post("/setup/project", "name=api&branch=main&repo_url=%2Fr").await;
     for path in ["/setup?step=key", "/setup?step=database", "/account"] {
         assert!(text(owner.get(path).await).await.contains(warning), "{path}");
     }
@@ -341,10 +486,7 @@ async fn the_webhook_address_is_the_one_other_machines_can_use() {
     let p = state.db.create_project("api", "/r", "main").unwrap();
     state.db.set_webhook_secret(p, "s").unwrap();
     owner.post("/setup/domain", "domain=dash.example.com&mode=internal").await;
-    while state.https.progress().running {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    state.https.progress().last.expect("it ran").expect("it worked");
+    https_settled(&state).await;
     owner.headers[0].1 = "localhost:8080".into();
     assert!(!unreachable(owner.clone()).await);
     assert_eq!(shown(owner).await, format!("https://dash.example.com:{tls}/hooks/github/1"));
