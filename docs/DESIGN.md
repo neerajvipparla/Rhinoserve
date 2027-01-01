@@ -409,7 +409,7 @@ Where the code differs from, or narrows, the design above:
     use netlink and read `/proc/meminfo` and `/proc/cpuinfo` (no `ProcSubset=pid`).
   - Memory: `MemoryMax` and an equal `MemorySwapMax`, so a leak ends instead of filling the swap.
     Builds get half of the machine's memory (`--build-memory-mb`), `OOMPolicy=kill` and
-    `OOMScoreAdjust=500`; Node.js in a build gets a heap of 75% of that through `NODE_OPTIONS`, unless the
+    `OOMScoreAdjust=1000`; Node.js in a build gets a heap of 75% of that through `NODE_OPTIONS`, unless the
     project sets its own. Apps get the project's setting, or else `app.memory`; it is read at every
     start. When systemd reports `oom-kill`, the deploy says which limit was hit, and for a live app an
     `ExecStopPost` line in the app's own log does.
@@ -466,7 +466,9 @@ Where the code differs from, or narrows, the design above:
     to replace one with a link. The release gets an absolute link, placed while it is still root's alone;
     a link or file in the repository on the way there is refused. After the build root compares what the
     link says, without following it. A `+unused+<name>` mark stays until something of the app first runs,
-    so a failed first deploy does not settle the contents. What is inside is hostile: whoever copies
+    so a failed first deploy does not settle the contents. The repository's files are moved there, not copied,
+    while the release is still root's alone. Giving them away and deleting others happens off the async
+    threads and only inside the release, so a cancelled deploy can leave that running. What is inside is hostile: whoever copies
     or measures it must not follow links.
   - **The command before a deploy** uses the unit name of a build step, so cancelling, shutting down, the
     clean-up at startup and deletion cover it without more code. It is asked to stop with SIGTERM, not
@@ -490,8 +492,15 @@ Where the code differs from, or narrows, the design above:
     minute or a clock that is set back need no case of their own.
   - **Memory:** everything but builds runs in `rhinoserve-<project>.slice`. Its limit is the sum of the limits
     of the app units that are running in it, plus that of a release about to start; it is worked out
-    again when one of them is gone. Each unit keeps its own limit as well. An app that was started by
+    again when one of them is gone. Each unit keeps its own limit as well. Jobs and the command before a
+    deploy have `OOMScoreAdjust=1000`, like builds, workers 999 and the app 0. The kernel adds these thousandths of
+    the limit to what a process uses, so the app is the last to go whatever the others use. With
+    900, an app at 95% of the limit would go before a small worker. An app that was started by
     an older Rhino Serve joins the slice with its next deploy.
+- **Requests that change something** run in a task of their own (`guard` in `routes.rs`), to their end, also when
+  the browser goes away. Before that, closing the tab left a stop or a rollback half done. Stopping and
+  deleting write to the database first, so a restart in the middle finishes the stop. Only signing in goes
+  with its request.
 - **Branch previews:** a preview is a child project (`parent_id`), so deploys, the proxy, rollback,
   deletion and the sandbox user are reused unchanged; the dashboard lists only top-level projects
   and shows "+N previews".

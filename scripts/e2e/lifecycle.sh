@@ -149,6 +149,7 @@ check "it starts with the files of the repository" [ "$(inside shop 'cat uploads
 ok" ]
 echo "shipped later" >"$WORK/shop/uploads/logo"; commit shop
 D2=$(deploy "$S"); goes_live "$D2"
+check "which belong to the project's user, in a place that does not" [ "$(stat -c %U "$DATA/projects/$S/keep/uploads/logo" "$DATA/projects/$S/keep/uploads" "$DATA/projects/$S/keep" | tr '\n' ' ')" = "sv-$S sv-$S root " ]
 check "a file the app wrote survives a deploy" [ "$(inside shop 'cat uploads/photo data/db/x uploads/logo')" = "photo
 row
 shipped" ]
@@ -303,11 +304,51 @@ D9=$(deploy "$H"); goes_live "$D9"
 killed() { [ "$(awk '$1=="oom_kill"{print $2}' "/sys/fs/cgroup/rhinoserve.slice/rhinoserve-$H.slice/memory.events")" -gt 0 ]; }
 check "app and workers together hit the limit" soon killed
 check "a log says so" soon eval 'cat "'"$DATA/projects/$H/logs/"'"*.log | has "ran out of memory and was stopped. Either it reached its limit of 160 MB"'
+check "their own app goes on" [ "$(systemctl show -p NRestarts --value "rhinoserve-$D9")$(systemctl is-active "rhinoserve-$D9")" = 0active ]
 check "another app does not notice" [ "$(via shop /)" = "$SHOP" -a "$(main_pid "rhinoserve-worker-$S-$D6-queue")" = "$SHOP_WORKER" ]
 
+echo "== who goes first when memory runs short"
+app lean
+cat >"$WORK/lean/grow.py" <<'PY'
+import time
+held = []
+while True: # a little more every moment, until something stops it
+    held.append(bytearray(1 << 20))
+    for i in range(0, 1 << 20, 4096): held[-1][i] = 1
+    print(len(held), flush=True)
+    time.sleep(0.02)
+PY
+toml lean <<'TOML'
+[app]
+start = "exec python3 server.py"
+[workers]
+small = "while [ ! -e go ]; do sleep 0.2; done; exec python3 grow.py"
+[cron.small]
+schedule = "0 0 29 2 *"
+run = "exec python3 grow.py"
+TOML
+M=$(create lean)
+post --data-urlencode "env=BALLAST_MB=140" -d "memory=200&branch=main" "$BASE/projects/$M/settings" >/dev/null
+D10=$(deploy "$M"); goes_live "$D10"
+soon eval '[ "$(slice_max '"$M"')" = '$((200 * MB))' ]' || fail "the limit of the project is $(slice_max "$M")"
+systemctl set-property --runtime "rhinoserve-$M.slice" MemorySwapMax=0 # or it would take the server's swap to fill first
+LEAN=$(via lean /)
+post -d name=small "$BASE/projects/$M/jobs/run" >/dev/null
+check "a job that fills the rest of the limit is stopped for it" soon eval 'runs '"$M"' small | has "|ran out of memory"'
+HAD=$(grep -hE '^[0-9]+$' "$DATA/projects/$M/logs/job-"*-small.log | tail -1)
+echo "    it had $HAD MB, and the app 140 MB"
+check "though it had far less than the app" [ "$HAD" -lt 70 ]
+check "and the app goes on" [ "$(via lean /)" = "$LEAN" ]
+inside lean 'touch go' >/dev/null
+check "the same with a worker" soon eval 'has "this worker ran out of memory and was stopped" <"'"$DATA/projects/$M/logs/worker-$D10-small.log"'"'
+check "and the app goes on again" [ "$(via lean /)" = "$LEAN" ]
+inside lean 'rm go' >/dev/null
+
 echo "== stop and delete"
-post "$BASE/projects/$H/stop" >/dev/null
-check "stopping a project stops its workers" [ -z "$(workers "$H")$(units "rhinoserve-$D9.service")" ]
+inside hog 'sleep 3' >/dev/null & # so that the stop has to wait
+sleep 0.5
+check "(precondition) the browser leaves before a stop is done" [ "$(post -m 1 "$BASE/projects/$H/stop" || true)" = 000 ]
+check "the project is stopped all the same" soon eval '[ "$(status_of '"$D9"')" = stopped -a -z "$(workers '"$H"')$(units rhinoserve-'"$D9"'.service)" ]'
 inside shop "ln -s $VICTIM uploads/out; (setsid sleep 7474 >/dev/null 2>&1 &)" >/dev/null # with our output it would hold up the answer
 run_job long >/dev/null
 check "(precondition) a job and a process of its own are running" soon eval '[ -n "$(units "rhinoserve-job-'"$S"'-*long*")" -a -n "$(pgrep -f "sleep 7474")" ]'
@@ -315,6 +356,7 @@ check "(precondition) the projects have a limit set" has "rhinoserve-$S.slice.d"
 post "$BASE/projects/$S/delete" >/dev/null
 post "$BASE/projects/$H/delete" >/dev/null
 post "$BASE/projects/$L/delete" >/dev/null
+post "$BASE/projects/$M/delete" >/dev/null
 check "no unit, slice or timer is left" nothing "$(ours; systemctl list-timers --all --no-legend 'rhinoserve*')"
 check "no process is left" [ -z "$(ps -eo user:20,pid,args | grep -E '^sv-' || true)$(pgrep -f 'sleep 7474|worker\.sh|hog\.py' || true)" ]
 check "no user, no files, no variables" [ -z "$(grep '^sv-' /etc/passwd || true)$(ls "$DATA/projects")$(ls "$DATA/env")" ]

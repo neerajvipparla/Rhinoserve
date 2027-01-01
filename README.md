@@ -171,13 +171,18 @@ What is set on the page is used instead of the same list in the file. A change a
 deploy, and a rollback brings back what that version had. All of it runs as the project's own
 user, with its variables and the sandbox of the app, and together with the app it stays under the
 project's **memory limit**. During a deploy, when the old and the new version run side by side, each
-has the full limit. If memory runs short, jobs are stopped first, then workers, and the app last.
+has the full limit. If memory runs short, a job or a worker is stopped before the app, even a small
+one. Among those it is usually the one that uses most.
 
 **Kept folders.** Everything else an app writes into its own directory is gone after the next
 deploy. A kept folder is outside the versions, and each version has a link to it in the same place.
 
 - The first time, it starts with the files the repository has there. After the app has run once, the
   kept files win: later changes to them in the repository are not copied, and the deploy's log says so.
+- **Does the app store files there already?** They are not copied: the kept folder starts as above, and
+  the old files stay in the version that wrote them. They are deleted with it, once 3 newer versions
+  have gone live. The page and the deploy's log give the full path. Copy what you need, with the
+  project stopped if it is a database.
 - A build can read it but not write to it. If the build deletes or replaces it, the deploy fails.
 - To move a file into it from elsewhere in the project, copy it. A plain rename fails (`EXDEV`),
   because it is a place of its own.
