@@ -54,7 +54,7 @@ are deleted.
 | To run | `git`, and `curl` (alert and Doppler delivery shell out to it) |
 | Dev mode (`--dev`) | macOS or Linux. Apps run as plain child processes. |
 | Production mode | Linux with systemd, running as root. Without `--dev`, `serve` refuses to start otherwise. |
-| Your apps | Their toolchains (`node`, `go`, `cargo`, ...) must be on the system `PATH` |
+| Your apps | Nothing to install for Node.js, Python and Go: see [Versions](#nodejs-python-and-go-versions). Rust apps are best built elsewhere; to build one here, install `cargo` for all users. In dev mode, apps use what your computer has |
 
 ## Quickstart (local, dev mode)
 
@@ -116,8 +116,9 @@ Rhino Serve picks the first match, in this order:
 | Found in repo | Stack | Default build | Default start |
 |---|---|---|---|
 | `Cargo.toml` | Rust | `cargo build --release` | `./target/release/<package name>` |
-| `go.mod` | Go | `go build -o app .` | `./app` |
+| `go.mod` | Go | `go build -o app .`, or `./cmd/<name>` instead of `.` if that is the only program | `./app` |
 | `package.json` | Node | `pnpm`, `yarn` or `npm ci` by lockfile (else `npm install`), then the `build` script if there is one | the `start` script, else `main`, else `index.js` |
+| `uv.lock`, `poetry.lock`, `requirements.txt`, `pyproject.toml` | Python | uv, Poetry or pip, into a `.venv` of each release | the `web:` line of a `Procfile`, else a Django, FastAPI or Flask app in the usual files. Without `gunicorn` or `uvicorn` in your list, Rhino Serve adds the one it needs |
 | `index.html` | Static site | none | served by Rhino Serve |
 
 Your app must listen on **`$PORT`**. Rhino Serve assigns a fresh port per release, so a redeploy never
@@ -126,6 +127,22 @@ changes what the proxy exposes.
 Nothing detected, or the guess is wrong? Either add a `rhinoserve.toml` to the repo, or fill in the
 **Build and start commands** card on the project page (dashboard values replace anything from
 `rhinoserve.toml` or detection; blank fields leave detection in charge).
+
+### Node.js, Python and Go versions
+
+In production mode Rhino Serve downloads the version your repo asks for and keeps it for as long as a
+release uses it. The build log says which one it picked and why. The first file that names one counts:
+
+| | Looks in | Otherwise |
+|---|---|---|
+| Node.js | `.nvmrc`, `.node-version`, `engines.node` in `package.json`, `.tool-versions` | 24 |
+| Python | `.python-version`, `runtime.txt`, `requires-python` in `pyproject.toml`, `.tool-versions` | 3.13 |
+| Go | `toolchain` and then `go` in `go.mod`, `.tool-versions` | the newest |
+| pnpm, Yarn | `packageManager` in `package.json`, then the format of the lock file | |
+
+Ranges work (`>=20 <23`, `>=3.11,<3.14`). A Node.js or Go that you installed on the server for all users is
+used instead when its version fits. The downloads go to `/opt/rhinoserve/tools`, which apps can read but not
+change, and need about 600 MB of free disk space.
 
 ```toml
 [app]
@@ -332,6 +349,6 @@ Its "As built" section records where the code differs from the original design.
 4. ✅ Triggers: webhooks, polling, auto-deploy, branch previews
 5. ✅ Observability: logs, metrics, uptime, alerts, audit log
 6. **Next:** TLS (ACME), `rhinoserve install`. Done: encrypted secrets, API tokens, two-factor sign-in
-7. Later: workers and cron, Python stack, multi-server agent mode, managed services
+7. Later: workers and cron, multi-server agent mode, managed services
 
 Rhino Serve is modeled on [Ox](https://deploywithox.com) and Coolify.

@@ -167,7 +167,8 @@ check_modes() {
 MODES
 }
 check_modes; pass "Caddy can reach its files, and only root can change them"
-[ "$(ls -A /opt/rhinoserve)" = caddy ] && pass "nothing is left over from the download" || fail "leftovers: $(ls -A /opt/rhinoserve)"
+# (`tools` is for the apps: see runtimes.sh)
+[ "$(ls -A /opt/rhinoserve | grep -vx tools)" = caddy ] && pass "nothing is left over from the download" || fail "leftovers: $(ls -A /opt/rhinoserve)"
 if as_nobody cat "$SECRET" 2>/dev/null || as_nobody ls /etc/rhinoserve 2>/dev/null; then fail "opening the folder for Caddy exposed what else is in it"; else pass "a secret next to Caddy's folder is still private"; fi
 PID=$(systemctl show "$UNIT" -p MainPID --value)
 [ "$(stat -c %u "/proc/$PID")" != 0 ] && pass "Caddy does not run as root" || fail "Caddy runs as root"
