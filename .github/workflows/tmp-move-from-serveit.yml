@@ -3,7 +3,7 @@ name: Move from serveit
 on:
   push:
     branches: [feat/install]
-    paths: [.github/workflows/tmp-move-from-serveit.yml]
+    paths: [.github/workflows/tmp-move-from-serveit.yml, scripts/e2e/install.sh]
 permissions:
   contents: read
 env:

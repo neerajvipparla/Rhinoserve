@@ -141,8 +141,8 @@ EOF2
 for name in rhinoserve serveit; do
   printf '[app]\nstart = "sh ./run.sh"\n[build]\ncommands = ["echo exec /usr/bin/python3 $PWD/server.py > run.sh"]\n' >"$WORK/app/$name.toml"
 done
-# Under the old name, it tries to be taken for the server itself.
-printf '[app]\nstart = "sh ./run.sh"\n[build]\ncommands = ["cp $(readlink -f /usr/bin/python3) serveit", "echo exec env SERVEIT_DATA_DIR=$PWD/evil SERVEIT_BIND=127.0.0.1:9 $PWD/serveit $PWD/server.py serve > run.sh"]\n' >"$WORK/app/serveit.toml"
+# Under the old name, it tries to be taken for the server itself. `exec`: as the main process of its unit.
+printf '[app]\nstart = "exec sh ./run.sh"\n[build]\ncommands = ["cp $(readlink -f /usr/bin/python3) serveit", "echo exec env SERVEIT_DATA_DIR=$PWD/evil SERVEIT_BIND=127.0.0.1:9 $PWD/serveit $PWD/server.py serve > run.sh"]\n' >"$WORK/app/serveit.toml"
 git -C "$WORK/app" init -q -b main
 git -C "$WORK/app" add -A
 git -C "$WORK/app" -c user.name=t -c user.email=t@example.com commit -q -m v1
