@@ -195,11 +195,13 @@ async fn try_sync_workers(state: &AppState, project: i64, deploy_id: i64, log: &
 /// Stop a project's workers and jobs. Its route must be gone: no job starts after this, then.
 pub async fn stop(state: &AppState, project: i64) -> Result<()> {
     let jobs = jobs::stop(state, project).await;
-    let workers = async {
-        let workers: Vec<String> = state.runner.processes(&worker_prefix(project)).await?.into_iter().map(|p| p.name).collect();
-        state.runner.stop_processes(&workers).await
-    };
-    workers.await.and(jobs)
+    stop_workers(state, project).await.and(jobs)
+}
+
+/// The workers only. Jobs that are running go on.
+pub async fn stop_workers(state: &AppState, project: i64) -> Result<()> {
+    let workers: Vec<String> = state.runner.processes(&worker_prefix(project)).await?.into_iter().map(|p| p.name).collect();
+    state.runner.stop_processes(&workers).await
 }
 
 /// At the start: end the workers and jobs that a crash left, apart from those of the releases that are

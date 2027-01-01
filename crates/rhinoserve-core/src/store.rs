@@ -1659,6 +1659,8 @@ impl Db {
                     |r| r.get(0),
                 )?;
                 let t = now();
+                // A restart of what is live is not a new release: its jobs that fell due in the gap still run.
+                let since = "CASE WHEN status = ?2 AND finished_at IS NOT NULL THEN finished_at ELSE ?3 END";
                 if let Some(prev) = previous.filter(|p| *p != deploy_id) {
                     tx.execute(
                         "UPDATE deploys SET status = ?2, pid = NULL, port = NULL WHERE id = ?1",
@@ -1666,7 +1668,7 @@ impl Db {
                     )?;
                 }
                 tx.execute(
-                    "UPDATE deploys SET status = ?2, error = NULL, finished_at = ?3 WHERE id = ?1",
+                    &format!("UPDATE deploys SET status = ?2, error = NULL, finished_at = {since} WHERE id = ?1"),
                     params![deploy_id, status::LIVE, t],
                 )?;
                 tx.execute(
@@ -1732,6 +1734,17 @@ mod tests {
         assert_eq!(db.get_deploy(d2).unwrap().unwrap().status, status::LIVE);
         assert_eq!(db.get_project(p).unwrap().unwrap().current_deploy_id, Some(d2));
         assert_eq!(db.runnable_deploys(p).unwrap().len(), 2);
+
+        // When a release went live: kept through a restart, and new after a rollback to it.
+        let long_ago = |d: i64| db.with(|c| Ok(c.execute("UPDATE deploys SET finished_at = 5 WHERE id = ?1", [d])?)).unwrap();
+        let since = |d| db.get_deploy(d).unwrap().unwrap().finished_at;
+        long_ago(d1);
+        long_ago(d2);
+        assert_eq!(db.promote_deploy(p, d2).unwrap(), None);
+        assert_eq!(since(d2), Some(5));
+        db.promote_deploy(p, d1).unwrap();
+        assert!(since(d1) > Some(5));
+        db.promote_deploy(p, d2).unwrap();
 
         db.delete_project(p).unwrap();
         assert!(db.get_deploy(d1).unwrap().is_none(), "deploys cascade");
