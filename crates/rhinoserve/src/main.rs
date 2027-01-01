@@ -89,9 +89,10 @@ enum Command {
     /// Print a new link for setting up Rhino Serve in the browser. It makes the first account, works
     /// once and for an hour, and replaces any earlier link.
     SetupLink {
-        /// Where the dashboard listens (`serve --bind`).
-        #[arg(long, default_value = "127.0.0.1:8080", env = "RHINOSERVE_BIND")]
-        bind: SocketAddr,
+        /// Where the dashboard listens (`serve --bind`). Defaults to what the installed service uses,
+        /// otherwise 127.0.0.1:8080.
+        #[arg(long, env = "RHINOSERVE_BIND")]
+        bind: Option<SocketAddr>,
     },
     /// Print a Caddyfile that puts HTTPS (Let's Encrypt certificates) in front of rhinoserve.
     CaddyConfig {
@@ -245,7 +246,7 @@ async fn main() -> Result<()> {
         }
         // On an installed server these work on the service's data, wherever its settings say that is.
         // Otherwise `init` could create the admin in a database nobody looks at.
-        Command::Init { .. } | Command::Db { .. } | Command::User { .. } | Command::Key { .. } if !cli.dev => {
+        Command::Init { .. } | Command::SetupLink { .. } | Command::Db { .. } | Command::User { .. } | Command::Key { .. } if !cli.dev => {
             data = data.or_installed(&sys).context("run this as root (sudo)")?;
         }
         _ => {}
@@ -277,6 +278,11 @@ async fn main() -> Result<()> {
         Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::SetupLink { bind } => {
+            let bind = match bind {
+                Some(bind) => bind,
+                None if cli.dev => sys::Settings::default().bind()?,
+                None => sys::Settings::load(&sys).context("run this as root (sudo)")?.unwrap_or_default().bind()?,
+            };
             println!("{}", owner::setup_link(&db, bind)?);
             Ok(())
         }

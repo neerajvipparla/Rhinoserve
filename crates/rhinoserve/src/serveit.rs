@@ -11,6 +11,7 @@ use crate::service::{self, replace_database};
 use crate::sys::{BIN, CONFIG_DIR, DEFAULT_DATA_DIR, ENV_FILE, OPT_DIR, SERVICE, Settings, Sys, UNIT, Undo, ask, copy_file, db_files, free_bytes, human, make_dir, remove_if_there, rename, same_contents, say, write_file};
 use anyhow::{Context, Result, bail};
 use rhinoserve_core::db;
+use std::io::IsTerminal;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -399,7 +400,7 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
     if !apps.is_empty() {
         report_apps(sys, &apps);
     }
-    say(install::summary(sys, &settings)?);
+    say(install::summary(sys, &settings, std::io::stdout().is_terminal())?);
     say(leftovers(sys, &settings, old_unit.as_deref(), moves));
     Ok(())
 }

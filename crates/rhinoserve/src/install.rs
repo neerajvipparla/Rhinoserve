@@ -3,9 +3,10 @@
 
 use crate::service::{self, Release};
 use crate::sys::{self, BIN, CONFIG_DIR, ENV_FILE, OPT_DIR, SERVICE, Settings, Sys, UNIT, make_dir, same_contents, say, write_file};
-use crate::{serveit, swap};
+use crate::{owner, serveit, swap};
 use anyhow::{Context, Result, bail};
 use rhinoserve_core::db::Db;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -97,7 +98,7 @@ pub fn run(sys: &Sys, args: &Args, data: &Data, program: &Path) -> Result<()> {
         }
     }
     place(sys, &settings, program, args.yes)?;
-    say(summary(sys, &settings)?);
+    say(summary(sys, &settings, std::io::stdout().is_terminal())?);
     Ok(())
 }
 
@@ -380,18 +381,19 @@ fn place(sys: &Sys, settings: &Settings, me: &Path, yes: bool) -> Result<()> {
 
 // ---- what to do next ----
 
-/// How the owner gets their first account. The web setup will print its one-time link here instead.
-fn first_sign_in(_settings: &Settings) -> String {
-    "Create your account:\n  sudo rhinoserve init --username admin".to_string()
-}
-
-fn has_user(sys: &Sys, settings: &Settings) -> bool {
+/// How the owner gets their first account, while there is none. The link is a secret, and what does not
+/// go to a terminal can end up in a log, for example of the tool that sets the server up.
+fn first_sign_in(sys: &Sys, settings: &Settings, terminal: bool) -> Result<Option<String>> {
     let db = match (settings.get("RHINOSERVE_DATABASE_URL"), settings.get("RHINOSERVE_DATABASE_URL_FILE")) {
         (Some(url), _) => Db::connect(url),
         (None, Some(file)) => crate::database_url(None, Some(Path::new(file))).and_then(|url| Db::connect(&url.unwrap_or_default())),
         (None, None) => Db::open(&sys.path(settings.data_dir()).join("rhinoserve.db")),
-    };
-    db.and_then(|db| db.user_count()).is_ok_and(|n| n > 0)
+    }?;
+    Ok(match db.user_count()? {
+        0 if terminal => Some(owner::setup_link(&db, settings.bind()?)?),
+        0 => Some("Next, make your account in the browser. Run this in a terminal on the server to get a private link:\n  sudo rhinoserve setup-link".into()),
+        _ => None,
+    })
 }
 
 /// This server's address as other machines see it, as far as it knows. Sends nothing.
@@ -404,7 +406,8 @@ fn own_address() -> String {
         .map_or_else(|_| "your-server".into(), |a| a.ip().to_string())
 }
 
-pub fn summary(sys: &Sys, settings: &Settings) -> Result<String> {
+/// `terminal`: is this going to be read there, and not kept anywhere?
+pub fn summary(sys: &Sys, settings: &Settings, terminal: bool) -> Result<String> {
     let bind = settings.bind()?;
     let port = bind.port();
     let address = own_address();
@@ -416,14 +419,17 @@ pub fn summary(sys: &Sys, settings: &Settings) -> Result<String> {
         let host = if bind.ip().is_unspecified() { address } else { bind.ip().to_string() };
         format!("Dashboard: http://{host}:{port}\nThis address has no HTTPS yet: what you type there, including your password, can be read on the way.")
     };
-    let first = if has_user(sys, settings) { String::new() } else { format!("\n\n{}", first_sign_in(settings)) };
+    let next = match first_sign_in(sys, settings, terminal) {
+        Ok(first) => first.unwrap_or(dashboard),
+        Err(e) => format!("{dashboard}\n\nNo link for making your account could be made: {e:#}\nTo try again, run: sudo rhinoserve setup-link"),
+    };
     let mut ports: Vec<u16> = settings.proxy_bind()?.map(|a| a.port()).into_iter().chain([443]).collect();
     if !bind.ip().is_loopback() {
         ports.push(port);
     }
     let rules: String = ports.iter().map(|p| format!("\n  ufw allow {p}/tcp")).collect();
     Ok(format!(
-        "\nRhino Serve {} is running.\n\n{dashboard}{first}\n\nFirewall: nothing was changed. Visitors need these ports; with ufw:{rules}\nIf your provider has a firewall or security group of its own, open them there too.",
+        "\nRhino Serve {} is running.\n\n{next}\n\nFirewall: nothing was changed. Visitors need these ports; with ufw:{rules}\nIf your provider has a firewall or security group of its own, open them there too.",
         env!("CARGO_PKG_VERSION")
     ))
 }
@@ -780,6 +786,24 @@ mod tests {
             s.write(KEY, "the key");
             uninstall::run(&s.sys, &how).unwrap();
             assert_eq!((s.exists(KEY), s.exists(DB)), (stays, stays));
+        }
+    }
+
+    #[test]
+    fn the_setup_link_is_printed_in_a_terminal_only_and_only_until_there_is_an_account() {
+        let s = Server::new();
+        run(&s.sys, &Args { bind: Some("127.0.0.1:9000".parse().unwrap()), ..args() }, &Data::default(), &version_1(&s)).unwrap();
+        let (db, settings) = (Db::open(&s.path(DB)).unwrap(), Settings::load(&s.sys).unwrap().unwrap());
+        let text = summary(&s.sys, &settings, true).unwrap();
+        let code = text.split("http://localhost:9000/setup#").nth(1).unwrap().split_whitespace().next().unwrap();
+        let works = || db.setup_link_fits(&rhinoserve_core::auth::sha256_hex(code)).unwrap();
+        assert!(works() && text.matches("ssh -L").count() == 1, "{text}");
+        let text = summary(&s.sys, &settings, false).unwrap();
+        assert!(!text.contains("/setup#") && text.contains("sudo rhinoserve setup-link") && works(), "{text}");
+        db.create_user("owner", "hash").unwrap();
+        for terminal in [true, false] {
+            let text = summary(&s.sys, &settings, terminal).unwrap();
+            assert!(!text.contains("setup") && text.contains("Dashboard: "), "{text}");
         }
     }
 

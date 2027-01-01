@@ -177,6 +177,7 @@ SU_PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games
 ! PATH=$SU_PATH command -v useradd >/dev/null || echo "  note: useradd is in a folder of every user here, so this does not show that it is found"
 PATH=$SU_PATH sh -s -- --no-swap <"$WORK/install.sh" >"$WORK/out" 2>&1 || fail "install.sh failed"
 cat "$WORK/out"
+! has '/setup#' <"$WORK/out" && has 'sudo rhinoserve setup-link' <"$WORK/out" && pass "the private link is not written into a file; it says how to get it" || fail "the setup link"
 check "curl | sh installs and starts the service, also from a shell without the sbin folders" healthy
 [ "$(mode $BIN) $(mode /etc/systemd/system/rhinoserve.service) $(mode /etc/rhinoserve) $(mode /etc/rhinoserve/rhinoserve.env) $(mode /opt/rhinoserve) $(mode $DATA) $(mode $DATA/rhinoserve.db)" = "755 644 755 600 755 711 600" ] \
   && pass "files and folders have the intended permissions" || fail "permissions: $(stat -c '%a %n' $BIN /etc/rhinoserve /etc/rhinoserve/* /opt/rhinoserve $DATA $DATA/*)"
