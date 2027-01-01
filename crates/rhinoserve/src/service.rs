@@ -558,16 +558,20 @@ pub fn start(sys: &Sys, url: &str) -> Result<()> {
     result
 }
 
-/// Everything named `rhinoserve-*`: apps, builds, Caddy. That prefix is ours. systemd also lists the
+/// systemd makes it for the slices `rhinoserve-<project id>.slice`, and keeps it when they are gone.
+const SLICES: &str = "rhinoserve.slice";
+
+/// Everything named `rhinoserve-*`: apps, builds, workers, Caddy, and the slices of projects with the one
+/// that holds them. That prefix is ours. systemd also lists the
 /// name of a unit whose file is gone while something still refers to it. Unless that is running, there
 /// is nothing to stop, and systemd would call it an error to try.
 pub fn our_units(sys: &Sys) -> Result<Vec<String>> {
-    let text = sys.run("systemctl", &["list-units", "--all", "--plain", "--no-legend", "--no-pager", "rhinoserve-*"])?;
+    let text = sys.run("systemctl", &["list-units", "--all", "--plain", "--no-legend", "--no-pager", "rhinoserve*"])?;
     let unit = |line: &str| {
         let mut words = line.split_whitespace();
         let (name, load, active) = (words.next()?, words.next()?, words.next()?);
         let only_a_name = ["not-found", "error", "bad-setting"].contains(&load) && active == "inactive";
-        (name.starts_with("rhinoserve-") && !only_a_name).then(|| name.to_string())
+        ((name.starts_with("rhinoserve-") || name == SLICES) && !only_a_name).then(|| name.to_string())
     };
     Ok(text.lines().filter_map(unit).collect())
 }
