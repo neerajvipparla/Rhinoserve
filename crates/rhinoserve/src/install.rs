@@ -128,6 +128,9 @@ fn check_machine(sys: &Sys) -> Result<()> {
     if !missing.is_empty() {
         bail!("missing on this server: {}. Install with `apt-get update && apt-get install -y git curl tar passwd systemd iproute2 dbus`, then run this again", missing.join(", "));
     }
+    if let Some(note) = for_private_repositories(sys.has("ssh"), knows_temporary_users(sys)) {
+        say(note);
+    }
     check_dbus(sys)?;
     // Apps are locked down with options that older versions ignore without a word.
     let version = sys.run("systemctl", &["--version"])?;
@@ -141,6 +144,19 @@ fn check_machine(sys: &Sys) -> Result<()> {
         say(format!("Note: {} is not tested. Ubuntu 24.04 and 26.04 and Debian 12 and 13 are. Continuing.", os.get("PRETTY_NAME").unwrap_or(id)));
     }
     Ok(())
+}
+
+/// Private repositories are fetched over SSH by a temporary user, and `ssh` refuses to run for a user
+/// it cannot look up. Everything else works without these.
+fn for_private_repositories(ssh: bool, temporary_users: bool) -> Option<String> {
+    let missing: Vec<&str> = [("openssh-client", ssh), ("libnss-systemd", temporary_users)].into_iter().filter(|(_, there)| !there).map(|(package, _)| package).collect();
+    (!missing.is_empty()).then(|| format!("Note: missing on this server: {}. Only private repositories need this. Install with `apt-get update && apt-get install -y {}`. Continuing.", missing.join(", "), missing.join(" ")))
+}
+
+/// Is libnss-systemd there, which answers for users that exist only while something of theirs runs?
+fn knows_temporary_users(sys: &Sys) -> bool {
+    let folders = std::fs::read_dir(sys.path("/usr/lib")).into_iter().flatten().flatten().map(|e| e.path());
+    folders.chain(["/usr/lib", "/usr/lib64"].map(|dir| sys.path(dir))).any(|dir| dir.join("libnss_systemd.so.2").exists())
 }
 
 pub const DBUS: &str = "/run/dbus/system_bus_socket";
@@ -858,6 +874,22 @@ mod tests {
         let err = run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap_err().to_string();
         assert!(err.contains("install -y dbus") && err.contains("Nothing was changed"), "{err}");
         assert!(!s.exists(BIN) && !s.exists(UNIT) && !s.exists(ENV_FILE) && !s.exists("/srv/rhinoserve"));
+    }
+
+    #[test]
+    fn what_only_private_repositories_need_is_named_and_does_not_stop_the_install() {
+        let s = Server::new();
+        assert!(!knows_temporary_users(&s.sys));
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        assert!(s.active(SERVICE));
+        s.write("/usr/lib/x86_64-linux-gnu/libnss_systemd.so.2", "");
+        assert!(knows_temporary_users(&s.sys));
+
+        for (ssh, users, packages) in [(false, false, "openssh-client libnss-systemd"), (true, false, "libnss-systemd"), (false, true, "openssh-client")] {
+            let note = for_private_repositories(ssh, users).unwrap();
+            assert!(note.contains(&format!("apt-get install -y {packages}`")), "{note}");
+        }
+        assert_eq!(for_private_repositories(true, true), None);
     }
 
     /// `user` and `key` change a database and the key that belongs to it. They have to be the ones that
