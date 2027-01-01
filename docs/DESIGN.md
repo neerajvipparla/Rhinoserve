@@ -660,7 +660,7 @@ Where the code differs from, or narrows, the design above:
     the cache disappears with it.
   - **Measured** (`scripts/bench.sh`, 64 connections, a laptop, release build; compare runs only on
     the same machine): idle 5 MB RSS and 0.0% CPU with two apps deployed (27.8 MB / 0.0% before
-    this work). Proxying to a very fast app: 94k req/s, p50 0.67 ms, 46 µs of rhinoserve CPU per
+    this work; 15.5 MB on 2027-01-01, with the features added since). Proxying to a very fast app: 94k req/s, p50 0.67 ms, 46 µs of rhinoserve CPU per
     request (the app alone does 189k req/s; this is the proxy's cost). Static site through the proxy:
     90k req/s at 58 µs/request (was 39k at 175). Dashboard: 20k renders/s (was 10k). The project page
     got slower to render (99 to 125 µs of CPU) because it now draws request charts; it still does
