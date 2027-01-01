@@ -1,6 +1,7 @@
 //! The systemd service: its unit, whether it is healthy, and replacing the program it runs with a
 //! way back. `install`, `update` and `update --rollback` all go through [`put_in_place`].
 
+use crate::update::order;
 use crate::sys::{ask, BIN, SERVICE, Settings, Sys, UNIT, copy_file, db_files, free_bytes, human, make_dir, remove_if_there, rename, same_contents, say, sync_dir, write_file};
 use anyhow::{Context, Result, bail};
 use rhinoserve_core::db;
@@ -163,9 +164,9 @@ const ONLY_COPY: &str = "only-copy";
 /// rename does that, so whether it is still here says whether it was.
 const NEXT: &str = "next.db";
 /// In `previous`: the change went straight through, and the version after it has worked on the
-/// database that grew out of this one. Without this mark, a kept database is only deleted right after
-/// it was put in use. The mark is written last, so whatever is cut short, fails or is not thought of
-/// here costs disk space, not data.
+/// database that grew out of this one. Without this mark, a kept database is never deleted. The mark is
+/// written last and going back removes it, so whatever is cut short, fails or is not thought of here
+/// costs disk space, not data.
 const SPARE: &str = "spare";
 
 /// Is the database in `previous` one that exists nowhere else?
@@ -229,7 +230,7 @@ pub fn retire(sys: &Sys, data: &Path, name: &str) -> Result<()> {
     if db.exists() && !spare {
         let version = if db.ends_with("serveit.db") { "serveit (its secrets are not encrypted)".to_string() } else { version_in(sys, &dir) };
         let to = set_aside(data, &db)?;
-        say(format!("Kept the database of {version} in {}. Delete it when you are sure you do not need it.", to.display()));
+        say(format!("Kept the database of {version} in {}, in case something is missing from the one in use now. Delete it when you are sure you do not need it.", to.display()));
     }
     discard(data, &dir)
 }
@@ -468,6 +469,12 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
         copy_as_it_is(copy, &preparing.join(NEXT))?;
     }
     let old = version_in(sys, &preparing);
+    // The owner may go back because of what the version in use did to the data. So the copy from before
+    // it is not a spare one, even if this is cut short: the mark goes before anything is replaced.
+    let older = |installed: Release| !matches!((order(&release.version), order(&installed.version)), (Ok(new), Ok(now)) if new >= now);
+    if database.is_some() || binary.starts_with(data.join(PREVIOUS)) || Release::of(sys, &bin).map_or(true, older) {
+        remove_if_there(&data.join(PREVIOUS).join(SPARE))?;
+    }
 
     sys.hold_signals();
     let mut starting = false;
@@ -506,10 +513,7 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
         if old_unit.is_none() && !has_db {
             return discard(&data, &updating);
         }
-        // `database` is the one from `previous`. This version has just started on a copy of it, which was
-        // put in place without being cut short, so that one is not needed any more.
-        let done = if database.is_some() { discard(&data, &data.join(PREVIOUS)) } else { Ok(()) };
-        return done.and_then(|()| finish(sys, &data, UPDATING, database.is_none())).with_context(|| format!("version {} is running, but tidying up after it failed", release.version));
+        return finish(sys, &data, UPDATING, database.is_none()).with_context(|| format!("version {} is running, but tidying up after it failed", release.version));
     };
 
     let what = if starting { "did not start" } else { "could not be put in place" };

@@ -288,6 +288,17 @@ has '^/rhinoserve.swap ' </proc/swaps && [ "$(mode /rhinoserve.swap)" = 600 ] &&
 [ "$(grep -c rhinoserve.swap /etc/fstab)" = 1 ] && [ "$(grep -c rhinoserve.swap /proc/swaps)" = 1 ] && pass "once, however often it is asked for" || fail "swap twice: $(cat /etc/fstab)"
 swapoff /rhinoserve.swap && swapon -a && has '^/rhinoserve.swap ' </proc/swaps && pass "the line in the boot table turns it on" || fail "fstab: $(cat /etc/fstab)"
 
+echo "a version that deletes data and works"
+"$WORK/v1" install --no-swap >"$WORK/out" 2>&1 || fail "could not go back to version $V1"
+publish "$V2" "$WORK/v2"; "$BIN" update >"$WORK/out" 2>&1 </dev/null || fail "the update failed"
+python3 -c "import sqlite3; c = sqlite3.connect('$DATA/rhinoserve.db', timeout=10); c.execute('DELETE FROM users'); c.commit()"
+"$BIN" update --rollback >"$WORK/out" 2>&1 </dev/null || fail "the rollback failed"
+KEPT=$(sed -n "s|^Kept the database of version $V1 in \($DATA/set-aside/[^ ,]*\), in case something is missing.*|\1|p" "$WORK/out")
+[ "$(version)" = "$V1" ] && healthy && ! login && [ -s "$KEPT" ] || fail "going back does not say where the copy from before is: $(cat "$WORK/out")"
+systemctl stop rhinoserve; rm -f "$DATA"/rhinoserve.db-*; install -m 0600 "$KEPT" "$DATA/rhinoserve.db"; systemctl start rhinoserve
+for _ in $(seq 1 50); do healthy && break; sleep 0.2; done
+healthy && login && pass "going back names the copy from before, and with it the account is there again" || fail "the copy from before is no use"
+
 echo "uninstall, keep the data"
 # Somebody deleted a unit file by hand. systemd goes on listing the name, but cannot stop it.
 ln -s /etc/systemd/system/rhinoserve-caddy.service /etc/systemd/system/multi-user.target.wants/rhinoserve-caddy.service

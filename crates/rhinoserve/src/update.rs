@@ -140,7 +140,7 @@ fn rollback(sys: &Sys, settings: &Settings, yes: bool) -> Result<()> {
 /// Sorts versions: numbers first, and `1.0.0-rc.1` before `1.0.0`. Refuses anything else, because
 /// a version becomes part of an address.
 // ponytail: pre-release names compare as text, so rc.10 sorts before rc.9; parse them if that ever matters.
-fn order(version: &str) -> Result<(u64, u64, u64, bool, String)> {
+pub fn order(version: &str) -> Result<(u64, u64, u64, bool, String)> {
     let parse = || {
         let (numbers, pre) = version.split_once('-').map_or((version, ""), |(n, p)| (n, p));
         let mut parts = numbers.split('.').map(|p| p.parse::<u64>().ok());
@@ -210,7 +210,7 @@ fn find_checksum(text: &str, file: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::tests::{installed, realistic, sql};
+    use crate::service::tests::{databases, installed, nothing_is_lost_from_here_on, realistic, sql};
     use crate::testing::Server;
     use rhinoserve_core::db::{self, Db};
 
@@ -340,7 +340,9 @@ mod tests {
     }
 
     fn set_aside(s: &Server) -> Vec<String> {
-        std::fs::read_dir(s.path("/srv/rhinoserve/set-aside")).into_iter().flatten().map(|e| names(s, &format!("/srv/rhinoserve/set-aside/{}", e.unwrap().file_name().to_string_lossy()))).collect()
+        let mut all: Vec<String> = std::fs::read_dir(s.path("/srv/rhinoserve/set-aside")).into_iter().flatten().map(|e| names(s, &format!("/srv/rhinoserve/set-aside/{}", e.unwrap().file_name().to_string_lossy()))).collect();
+        all.sort();
+        all
     }
 
     #[test]
@@ -355,7 +357,27 @@ mod tests {
         // And back: each version keeps its own.
         run(&s.sys, &args(None, true, true)).unwrap();
         assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.0.0", "later,owner"));
-        assert!(set_aside(&s).is_empty(), "nothing went wrong, so there is nothing more to keep");
+        assert_eq!(set_aside(&s).len(), 3, "the one each of them started from is kept as well");
+    }
+
+    /// Version 1.1.0 throws the users out and answers. Only the owner notices, and goes back.
+    #[test]
+    fn going_back_never_deletes_the_copy_from_before() {
+        for back in [args(None, true, false), args(Some("1.0.0"), false, false)] {
+            let mut s = installed();
+            publish(&s, "1.0.0", db::schema_versions(), "", None);
+            publish(&s, "1.1.0", db::schema_versions(), "sqlite3 $R/srv/rhinoserve/rhinoserve.db 'DELETE FROM users'", None);
+            run(&s.sys, &args(None, false, false)).unwrap();
+            assert_eq!((users(&s), s.exists("/srv/rhinoserve/previous/spare")), (0, true));
+            s.film();
+            run(&s.sys, &back).unwrap();
+            assert_eq!((s.installed().as_str(), set_aside(&s)), ("1.0.0", vec!["owner".to_string()]));
+            // Nor if it is cut short.
+            for moment in s.moments() {
+                s.power_cut_at(&moment);
+                nothing_is_lost_from_here_on(&s, &databases(&s), &moment.display().to_string());
+            }
+        }
     }
 
     #[test]
@@ -365,16 +387,16 @@ mod tests {
         publish(&s, "3.0.0", (sqlite, pg), "", None);
         run(&s.sys, &args(None, false, true)).unwrap();
         assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("3.0.0", "owner"));
-        assert_eq!(set_aside(&s), ["2.0.0,owner,two-weeks-of-work"]);
-        // One more update: nothing else to keep, and that one stays.
+        assert_eq!(set_aside(&s), ["2.0.0,owner,two-weeks-of-work", "owner"]);
+        // One more update: nothing else to keep, and those stay.
         publish(&s, "3.1.0", (sqlite, pg), "", None);
         run(&s.sys, &args(None, false, true)).unwrap();
-        assert_eq!(set_aside(&s).len(), 1);
+        assert_eq!(set_aside(&s).len(), 2);
         drop(s);
 
         let s = back_from_version_2();
         crate::uninstall::run(&s.sys, &crate::uninstall::Args { delete_data: false, yes: true }).unwrap();
-        assert_eq!((set_aside(&s), names(&s, DB).as_str()), (vec!["2.0.0,owner,two-weeks-of-work".to_string()], "owner"));
+        assert_eq!((set_aside(&s), names(&s, DB).as_str()), (vec!["2.0.0,owner,two-weeks-of-work".to_string(), "owner".to_string()], "owner"));
         assert!(!s.exists("/srv/rhinoserve/previous"), "the program is not needed any more");
     }
 
