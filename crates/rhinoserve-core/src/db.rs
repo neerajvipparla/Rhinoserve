@@ -179,6 +179,35 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![(1, 10, 1), (2, 10, 0), (3, 11, 1)], "same rows, same order, now with ids");
     }
+
+    #[test]
+    fn a_database_from_any_earlier_version_ends_up_like_a_new_one() {
+        let schema = |conn: &Connection| -> Vec<(String, String)> {
+            let mut all = conn.prepare("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY name").unwrap();
+            all.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let mut new = Connection::open_in_memory().unwrap();
+        migrate(&mut new).unwrap();
+        for stopped_at in 1..MIGRATIONS.len() {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for sql in &MIGRATIONS[..stopped_at] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", stopped_at as i64).unwrap();
+            conn.execute_batch(
+                "INSERT INTO users (username, password_hash, created_at) VALUES ('admin', 'h', 1);
+                 INSERT INTO projects (name, repo_url, branch, created_at, env) VALUES ('api', '/r', 'main', 1, 'A=1');",
+            )
+            .unwrap();
+            migrate(&mut conn).unwrap();
+            assert_eq!(schema(&conn), schema(&new), "from version {stopped_at}");
+            let kept: (String, Option<i64>, Option<String>) = conn
+                .query_row("SELECT p.env, p.memory_limit_mb, u.totp_secret FROM projects p, users u", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            assert_eq!(kept, ("A=1".into(), None, None), "from version {stopped_at}: kept, without a memory limit or two-factor sign-in");
+        }
+    }
     /// Applied migrations must never be edited: a database that already ran the old text would
     /// differ from a new one. `migrations/CHECKSUMS` pins every file; a new migration adds a line.
     #[test]
