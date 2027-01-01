@@ -158,7 +158,7 @@ pub fn test_state_with_proxy(addr: std::net::SocketAddr) -> AppState {
 /// Like [`test_state`], with a specific Caddy host (a fake) and an ephemeral internal proxy port.
 #[cfg(test)]
 pub fn test_state_with_host(host: crate::https::Host) -> AppState {
-    build_test_state(None, host)
+    build_test_state(None, host, 0)
 }
 
 /// A loopback port nothing listens on. Counted from a range the system does not hand out by itself,
@@ -191,11 +191,11 @@ pub async fn closes(port: u16) -> bool {
 
 #[cfg(test)]
 fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
-    build_test_state(proxy_bind, crate::https::Host::Fake(Default::default()))
+    build_test_state(proxy_bind, crate::https::Host::Fake(Default::default()), 0)
 }
 
 #[cfg(test)]
-fn build_test_state(proxy_bind: Option<std::net::SocketAddr>, host: crate::https::Host) -> AppState {
+pub fn build_test_state(proxy_bind: Option<std::net::SocketAddr>, host: crate::https::Host, internal_port: u16) -> AppState {
     // A directory of its own that exists, so the host sampler can measure its disk and tests
     // that write files (project ids repeat from 1) cannot see each other's.
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -220,7 +220,7 @@ fn build_test_state(proxy_bind: Option<std::net::SocketAddr>, host: crate::https
             repos_dir: None,
         },
         host,
-        0,
+        internal_port,
     )
 }
 
