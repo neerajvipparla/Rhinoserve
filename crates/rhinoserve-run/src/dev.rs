@@ -3,7 +3,7 @@
 //! Apps do not outlive rhinoserve. On startup the deploy layer re-launches whatever was live.
 
 use crate::exec::{append_log, kill_group, run_shell};
-use crate::{BuildStep, Runner, StartSpec, Started, StepEnd};
+use crate::{BuildStep, FetchStep, Runner, StartSpec, Started, StepEnd};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rhinoserve_core::models::RunKind;
@@ -168,6 +168,31 @@ impl Runner for DevRunner {
             Some(code) => StepEnd::Exited(code),
             None => StepEnd::Killed(status.signal().unwrap_or_default()),
         })
+    }
+
+    /// On a thread, with our own rights: there is nobody here to keep anything from.
+    async fn run_fetch(&self, step: FetchStep) -> Result<StepEnd> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = StopOnDrop(Arc::default());
+        let stopped = stop.0.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let mut log = OpenOptions::new().create(true).append(true).open(&step.log)?;
+            let key = step.key.map(|key| -> Result<_> {
+                let path = step.dir.join("key");
+                crate::exec::write_private(&path, key.as_bytes())?;
+                Ok(path)
+            });
+            crate::fetch::work(&step.dir, key.transpose()?.as_deref(), &mut log, &stopped)
+        });
+        work.await??;
+        Ok(StepEnd::Success)
     }
 
     async fn stop_all(&self) {

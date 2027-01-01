@@ -6,6 +6,7 @@
 
 pub mod dev;
 pub mod exec;
+pub mod fetch;
 pub mod health;
 pub mod stats;
 pub mod staticsite;
@@ -54,6 +55,25 @@ pub struct BuildStep {
     /// Output is appended here.
     pub log: PathBuf,
     pub timeout: Duration,
+}
+
+/// A job for [`fetch`], prepared in `dir`.
+pub struct FetchStep {
+    /// Names the unit, so only one of these can run at a time: see [`fetch_name`].
+    pub name: String,
+    /// Holds the job and takes the result. Its parent must be closed to everybody else.
+    pub dir: PathBuf,
+    pub rights: fetch::Rights,
+    /// A private SSH key. Only the fetch itself can read it.
+    pub key: Option<String>,
+    /// Output is appended here.
+    pub log: PathBuf,
+    pub timeout: Duration,
+}
+
+/// The fetch that belongs to a deploy. [`Runner::stop_build`] stops it with the rest of the deploy.
+pub fn fetch_name(deploy: i64) -> String {
+    format!("d{deploy}")
 }
 
 /// How a command that was run to its end finished.
@@ -133,14 +153,17 @@ pub trait Runner: Send + Sync {
     /// Dropping the future does not stop the command there: call [`stop_build`](Self::stop_build).
     async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd>;
 
-    /// Stop a deploy's build step, if one is running, with everything it started. An error means
-    /// that it may still be running.
+    /// Run `rhinoserve fetch-worker` and wait for it, like [`run_build_step`](Self::run_build_step).
+    async fn run_fetch(&self, step: FetchStep) -> Result<StepEnd>;
+
+    /// Stop a deploy's fetch or build step, if one is running, with everything it started. An error
+    /// means that it may still be running.
     async fn stop_build(&self, _deploy: i64) -> Result<()> {
         Ok(())
     }
 
-    /// Stop every build, whichever deploy it belongs to: for shutting down, and for what a crash
-    /// left running.
+    /// Stop every build and fetch, whichever deploy it belongs to: for shutting down, and for what a
+    /// crash left running.
     async fn stop_all_builds(&self) -> Result<()> {
         Ok(())
     }

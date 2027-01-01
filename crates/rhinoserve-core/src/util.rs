@@ -64,18 +64,29 @@ pub fn validate_branch(branch: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Read a file a repository controls, refusing symlinks. Releases are extracted from untrusted
+/// The largest file [`read_regular`] reads. Manifests and lock files are far smaller, and parsed they
+/// take many times this in memory.
+const MAX_READ: u64 = 2 << 20;
+
+/// Read a small file a repository controls, refusing symlinks. Releases are extracted from untrusted
 /// git content, and rhinoserve reads `package.json` etc. with its own privileges: a symlink to
-/// `/etc/shadow` must not be followed (a TOML parse error would even echo the content).
+/// `/etc/shadow` must not be followed (a TOML parse error would even echo the content), a pipe would
+/// never end, and an endless file would take all memory.
 pub fn read_regular(path: &std::path::Path) -> std::io::Result<String> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::other(format!(
-            "{} must be a regular file (not a symlink)",
-            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
-        )));
+    use std::io::Read;
+    let refuse = |why: &str| {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        std::io::Error::other(format!("{name} {why}"))
+    };
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(refuse("must be a regular file (not a symlink)"));
     }
-    std::fs::read_to_string(path)
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(MAX_READ + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_READ {
+        return Err(refuse(&format!("is larger than {} MB, which is more than Rhino Serve reads", MAX_READ >> 20)));
+    }
+    Ok(text)
 }
 
 /// `scheme`, `user:password` (if any), and the rest of a `scheme://` URL.

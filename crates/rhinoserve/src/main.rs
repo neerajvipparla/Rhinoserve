@@ -109,6 +109,9 @@ enum Command {
         #[command(subcommand)]
         command: owner::KeyCommand,
     },
+    /// Fetch a repository or unpack an upload, with hardly any rights. Started by rhinoserve itself.
+    #[command(name = "fetch-worker", hide = true)]
+    FetchWorker { dir: PathBuf },
     /// Internal: serve a directory of static files (run by systemd as the project's user).
     #[command(name = "static-server", hide = true)]
     StaticServer {
@@ -202,6 +205,9 @@ async fn main() -> Result<()> {
             .await
             .context("static server");
     }
+    if let Command::FetchWorker { dir } = &cli.command {
+        return rhinoserve_run::fetch::main(dir);
+    }
     if !cli.dev {
         // Everything rhinoserve creates (database, git mirrors, env files) is private to root by
         // default; directories project users must traverse are opened explicitly.
@@ -236,7 +242,7 @@ async fn main() -> Result<()> {
             owner::clear_unreadable(&db, &secret_key_file, delete, key_is_lost)
         }
         Command::Key { .. } => owner::import_key(&db, &secret_key_file),
-        Command::StaticServer { .. } | Command::CaddyConfig { .. } => unreachable!("handled above"),
+        Command::StaticServer { .. } | Command::FetchWorker { .. } | Command::CaddyConfig { .. } => unreachable!("handled above"),
         Command::Serve { bind, secure_cookies, proxy_bind, dashboard_host, poll_interval, monitor_interval, log_max_mb, build_memory_mb, check_interval, repos_dir, trust_local_proxy, no_repos_dir } => {
             // An explicit directory must exist; the home default is used only if it can be read.
             let repos_dir = match repos_dir {

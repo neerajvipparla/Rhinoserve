@@ -76,6 +76,20 @@ pub fn lchown(path: &Path, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Write a new file that only rhinoserve's own user can read, replacing whatever was there.
+pub fn write_private(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(content))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 /// A new, empty directory that only rhinoserve's own user can enter, replacing whatever was there.
 /// A release is filled in and read here before [`hand_over`] gives it to the project.
 pub fn private_dir(dir: &Path) -> Result<()> {

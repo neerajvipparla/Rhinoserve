@@ -5,6 +5,9 @@
 //! * **Builds are units too**, one per step (`rhinoserve-build-<deploy id>`). A process can leave its
 //!   parent's process group but not its unit, so when a step ends, fails, is cancelled or runs out
 //!   of time or memory, nothing it started is left.
+//! * **So is fetching a repository or unpacking an upload** (`rhinoserve-fetch-<name>`), which reads
+//!   what strangers wrote. It runs as a user that exists only for as long as it takes, sees nothing
+//!   of the data directory but its own folder, and is the only one that gets the project's SSH key.
 //! * **One unprivileged user per project** (`sv-<project id>`). Builds and the app both run as
 //!   it, and its units are sandboxed (read-only system, private /tmp and /dev, no capabilities,
 //!   a syscall filter, no access to the cloud metadata address).
@@ -21,13 +24,13 @@
 //! passwd parsing) are unit-tested everywhere; the rest is exercised by `scripts/smoke.sh` and
 //! `scripts/e2e/engine.sh` on a real systemd.
 
-use crate::exec::{append_log, lchown};
-use crate::{BuildStep, Runner, Sandbox, StartSpec, Started, StepEnd};
+use crate::exec::{append_log, lchown, write_private};
+use crate::fetch::Rights;
+use crate::{BuildStep, FetchStep, Runner, Sandbox, StartSpec, Started, StepEnd};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rhinoserve_core::models::RunKind;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -111,6 +114,12 @@ pub fn build_unit_name(deploy: i64) -> String {
     format!("rhinoserve-build-{deploy}")
 }
 
+/// Like [`build_unit_name`], never a number. Also the name of the user it runs as, which has room for
+/// 31 characters.
+fn fetch_unit_name(name: &str) -> String {
+    format!("rhinoserve-fetch-{name}")
+}
+
 fn build_env_name(deploy: i64) -> String {
     format!("build-{deploy}.env")
 }
@@ -188,14 +197,17 @@ impl SystemdRunner {
         std::fs::create_dir_all(&dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         let path = dir.join(name);
-        let _ = std::fs::remove_file(&path);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?
-            .write_all(env_file_contents(env, port).as_bytes())?;
+        write_private(&path, env_file_contents(env, port).as_bytes())?;
         Ok(path)
+    }
+
+    /// Delete the files with variables and keys that `which` picks by name.
+    fn forget_env(&self, which: impl Fn(&str) -> bool) {
+        for file in std::fs::read_dir(self.env_dir()).into_iter().flatten().flatten() {
+            if which(&file.file_name().to_string_lossy()) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
     }
 
     fn sandbox_for(&self, project: i64) -> Result<Sandbox> {
@@ -407,6 +419,67 @@ pub fn build_args(step: &BuildStep, sb: &Sandbox, env_file: &Path, memory_mb: Op
     .args()
 }
 
+/// The `systemd-run` argument list for [`fetch::work`](crate::fetch::work). `key_file` is only read
+/// by systemd, which shows the key to this unit's user and nobody else.
+pub fn fetch_args(step: &FetchStep, root: &Path, env_file: &Path, key_file: Option<&Path>, exe: &Path, memory_mb: Option<u32>) -> Vec<String> {
+    let name = fetch_unit_name(&step.name);
+    let mut props = vec![
+        "Type=oneshot".to_string(),
+        format!("TimeoutStartSec={}", step.timeout.as_secs().max(1)),
+        "KillSignal=SIGKILL".to_string(),
+        "TimeoutStopSec=10".to_string(),
+        "OOMPolicy=kill".to_string(),
+        "OOMScoreAdjust=500".to_string(),
+        // A crashed `ssh` must not leave the key in a core dump.
+        "LimitCORE=0".to_string(),
+        // The pack file with the repository. Unpacked files have a limit of their own.
+        "LimitFSIZE=2G".to_string(),
+        // Projects that are polled would fill the journal with starts and stops.
+        "LogLevelMax=notice".to_string(),
+        // Of the data directory it sees its own folder and nothing else: no database, no secrets, no
+        // other project.
+        format!("TemporaryFileSystem={}:ro", root.display()),
+        format!("BindPaths={}", step.dir.display()),
+        "InaccessiblePaths=-/etc/rhinoserve".to_string(),
+    ];
+    let (user, home) = match step.rights {
+        Rights::Nobody => {
+            props.push("DynamicUser=yes".to_string());
+            (name.as_str(), &*step.dir)
+        }
+        // The keys in root's home belong to root, so only root can use them. This one can do nothing
+        // else: no capabilities, and not one file it could change outside its folder.
+        Rights::Server => {
+            props.push("ProtectHome=read-only".to_string());
+            ("root", Path::new("/root"))
+        }
+        // Someone else's folder is unreadable without the capability. What was read cannot be sent
+        // anywhere.
+        Rights::LocalFolder => {
+            props.extend(["ProtectHome=read-only", "PrivateTmp=no", "PrivateNetwork=yes", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH"].map(String::from));
+            ("root", Path::new("/root"))
+        }
+    };
+    if let Some(key) = key_file {
+        props.push(format!("LoadCredential=key:{}", key.display()));
+    }
+    props.extend(BUILD_HARDENING.iter().map(|p| p.to_string()));
+    Unit {
+        description: format!("rhinoserve fetch {}", step.name),
+        name: name.clone(),
+        sandbox: &Sandbox { user: user.to_string(), uid: 0, gid: 0, home: home.to_path_buf() },
+        cwd: &step.dir,
+        env_file,
+        log: &step.log,
+        memory_mb,
+        writable: &[&step.dir],
+        flags: &["--wait"],
+        props,
+        command: vec![exe.display().to_string(), "fetch-worker".into(), step.dir.display().to_string()],
+    }
+    .args()
+}
+
 /// How a unit that did not succeed ended, from `systemctl show -p Result -p ExecMainStatus`. `None`
 /// if it never got as far as running its command.
 fn parse_end(show: &str) -> Option<StepEnd> {
@@ -588,20 +661,40 @@ impl Runner for SystemdRunner {
         end
     }
 
+    async fn run_fetch(&self, step: FetchStep) -> Result<StepEnd> {
+        let name = format!("fetch-{}", step.name);
+        let env_file = self.write_env_file(&format!("{name}.env"), &[], None)?;
+        let key_file = step.key.as_ref().map(|key| {
+            let path = self.env_dir().join(format!("{name}.key"));
+            write_private(&path, key.as_bytes()).map(|()| path)
+        });
+        let end = match key_file.transpose() {
+            Ok(key_file) => {
+                let args = fetch_args(&step, &self.root, &env_file, key_file.as_deref(), &self.exe, self.build_memory_mb);
+                run_to_end(&fetch_unit_name(&step.name), &args, step.timeout).await
+            }
+            Err(e) => Err(e),
+        };
+        self.forget_env(|file| file.starts_with(&format!("{name}.")));
+        if !matches!(end, Ok(StepEnd::Success)) && machine_is_stopping().await {
+            std::future::pending::<()>().await; // as for a build step
+        }
+        end
+    }
+
     async fn stop_build(&self, deploy: i64) -> Result<()> {
         // The file goes first. Without it a start request still on its way to systemd fails, so
         // the build either is there to be stopped or never runs.
-        let _ = std::fs::remove_file(self.env_dir().join(build_env_name(deploy)));
-        stop_units(&format!("{}.service", build_unit_name(deploy))).await
+        let (build, fetch) = (build_env_name(deploy), crate::fetch_name(deploy));
+        self.forget_env(|file| file == build || file.starts_with(&format!("fetch-{fetch}.")));
+        let fetch = stop_units(&format!("{}.service", fetch_unit_name(&fetch))).await;
+        stop_units(&format!("{}.service", build_unit_name(deploy))).await.and(fetch)
     }
 
     async fn stop_all_builds(&self) -> Result<()> {
-        for file in std::fs::read_dir(self.env_dir()).into_iter().flatten().flatten() {
-            if file.file_name().to_string_lossy().starts_with("build-") {
-                let _ = std::fs::remove_file(file.path());
-            }
-        }
-        stop_units("rhinoserve-build-*.service").await
+        self.forget_env(|file| file.starts_with("build-") || file.starts_with("fetch-"));
+        let fetches = stop_units("rhinoserve-fetch-*.service").await;
+        stop_units("rhinoserve-build-*.service").await.and(fetches)
     }
 
     fn build_memory_mb(&self) -> Option<u32> {
@@ -886,6 +979,39 @@ mod tests {
         let unlimited = build_args(&BuildStep { timeout: Duration::from_millis(3), ..step("x") }, &sandbox(), Path::new("/e"), None);
         assert!(!unlimited.iter().any(|a| a.starts_with("Memory")));
         assert!(unlimited.contains(&"TimeoutStartSec=1".to_string()), "0 would switch the time limit off");
+    }
+
+    #[test]
+    fn a_fetch_is_a_unit_of_nobody_that_sees_its_own_folder_and_keeps_the_key_out_of_its_arguments() {
+        let step = |rights, key: Option<&str>| FetchStep {
+            name: crate::fetch_name(7),
+            dir: "/srv/rhinoserve/fetch/d7".into(),
+            rights,
+            key: key.map(String::from),
+            log: "/srv/rhinoserve/projects/3/logs/7-build.log".into(),
+            timeout: Duration::from_secs(330),
+        };
+        let args = |rights, key: Option<&str>| {
+            fetch_args(&step(rights, key), Path::new("/srv/rhinoserve"), Path::new("/e"), key.map(|_| Path::new("/srv/rhinoserve/env/fetch-d7.key")), Path::new("/usr/local/bin/rhinoserve"), Some(512))
+        };
+        let nobody = args(Rights::Nobody, Some("PRIVATE-HALF"));
+        for p in [
+            "DynamicUser=yes", "User=rhinoserve-fetch-d7", "TemporaryFileSystem=/srv/rhinoserve:ro", "BindPaths=/srv/rhinoserve/fetch/d7",
+            "LoadCredential=key:/srv/rhinoserve/env/fetch-d7.key", "CapabilityBoundingSet=", "NoNewPrivileges=yes", "ProtectHome=yes",
+            "TimeoutStartSec=330", "MemoryMax=512M", "LimitCORE=0", "ReadWritePaths=/srv/rhinoserve/fetch/d7",
+        ] {
+            assert!(nobody.iter().any(|a| a == p), "{p} in {nobody:?}");
+        }
+        assert!(!nobody.join(" ").contains("PRIVATE"));
+        assert_eq!(nobody[nobody.len() - 3..], ["/usr/local/bin/rhinoserve", "fetch-worker", "/srv/rhinoserve/fetch/d7"]);
+
+        // The last of two values for one setting counts.
+        let last = |args: &[String], key: &str| args.iter().rfind(|a| a.starts_with(key)).cloned().unwrap();
+        let server = args(Rights::Server, None);
+        assert_eq!((last(&server, "User="), last(&server, "ProtectHome="), last(&server, "CapabilityBoundingSet=")), ("User=root".into(), "ProtectHome=read-only".into(), "CapabilityBoundingSet=".into()));
+        assert!(!server.iter().any(|a| a.starts_with("LoadCredential") || a == "DynamicUser=yes" || a == "PrivateNetwork=yes"));
+        let local = args(Rights::LocalFolder, None);
+        assert!(local.iter().any(|a| a == "PrivateNetwork=yes") && last(&local, "CapabilityBoundingSet=") == "CapabilityBoundingSet=CAP_DAC_READ_SEARCH");
     }
 
     #[test]
