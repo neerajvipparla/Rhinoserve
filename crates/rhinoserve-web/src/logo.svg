@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Rhino Serve</title>
+  <rect width="512" height="512" fill="#FF7A1A"/>
+  <path fill="#1D1E24" d="M128 214C100 176 98 122 128 82C168 104 192 146 190 194Z"/>
+  <path fill="#FF7A1A" d="M139 188C126 164 125 138 135 116C154 134 164 158 164 182Z"/>
+  <path fill="#1D1E24" d="M34 512C24 402 40 300 98 236C136 194 190 176 242 186C288 195 312 224 346 246C382 268 424 268 452 294C484 324 484 384 454 412C430 434 392 434 360 430C326 426 304 440 290 464C280 482 276 498 276 512Z"/>
+  <path fill="#FFF4E4" d="M366 258C396 218 424 160 452 84C482 156 488 238 464 306C436 276 402 264 366 258Z"/>
+  <path fill="#FFF4E4" d="M284 200C306 184 322 162 332 130C352 164 360 208 354 250C332 236 312 214 284 200Z"/>
+  <circle cx="262" cy="288" r="17" fill="#FFF4E4"/>
+  <circle cx="267" cy="288" r="8" fill="#1D1E24"/>
+  <ellipse cx="438" cy="346" rx="13" ry="9" fill="#FF7A1A" transform="rotate(28 438 346)"/>
+  <path d="M462 392C430 398 396 392 362 376" fill="none" stroke="#FF7A1A" stroke-width="9" stroke-linecap="round"/>
+</svg>

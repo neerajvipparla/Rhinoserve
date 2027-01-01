@@ -5,7 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
+license = "Apache-2.0"
 
 # argon2 is unusably slow at opt-level 0; keep it fast in dev builds.
 [profile.dev.package.argon2]
