@@ -77,3 +77,28 @@ fn the_same_repository_is_recognised_however_its_address_is_written() {
     }
     assert_ne!(repository("/srv/a"), repository("/srv/b"));
 }
+
+#[tokio::test]
+async fn a_redirect_is_not_followed_and_a_lost_change_is_not_repeated() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // Answers a redirect, then hangs up without an answer, then a gateway's time-out.
+    let served = tokio::spawn(async move {
+        for answer in ["HTTP/1.1 302 Found\r\nlocation: http://192.0.2.1/\r\ncontent-length: 0\r\n\r\n", "", "HTTP/1.1 504 Gateway Timeout\r\ncontent-length: 0\r\n\r\n"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let mut server = Server::new(Address::parse(&url).unwrap(), "rhs_x", false).unwrap();
+    let redirect = server.get("/api/v1/projects").await.unwrap_err();
+    assert!(redirect.message.contains("redirect") && redirect.exit == UNREACHABLE, "{}", redirect.message);
+    for _ in 0..2 {
+        server = Server::new(Address::parse(&url).unwrap(), "rhs_x", false).unwrap();
+        let lost = server.call(Method::POST, "/api/v1/projects/1/deploy", None, Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(lost.exit, UNKNOWN, "{}", lost.message);
+    }
+    served.await.unwrap();
+}

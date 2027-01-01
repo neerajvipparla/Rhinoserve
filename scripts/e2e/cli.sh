@@ -25,7 +25,8 @@ PORT="${PORT:-18600}"
 PPORT="${PPORT:-18650}"
 BASE="http://127.0.0.1:$PORT"
 JAR="$WORK/cookies.txt"
-SERVER_PID="" FOLLOW_PID="" WATCH_PID=""
+TLSPORT="${TLSPORT:-18690}"
+SERVER_PID="" FOLLOW_PID="" WATCH_PID="" TLS_PID=""
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 FAILED=0
@@ -51,7 +52,7 @@ clean_machine() {
   rm -rf "$DATA"
 }
 cleanup() {
-  for pid in $FOLLOW_PID $WATCH_PID $SERVER_PID; do kill "$pid" 2>/dev/null || true; done
+  for pid in $FOLLOW_PID $WATCH_PID $TLS_PID $SERVER_PID; do kill "$pid" 2>/dev/null || true; done
   [ -z "$SERVER_PID" ] || wait "$SERVER_PID" 2>/dev/null || true
   clean_machine
   rm -rf "$WORK"
@@ -141,6 +142,36 @@ CODE=0; echo "$TOKEN" | RHINOSERVE_CONFIG="$CONFIG" "$BIN" login "$BASE" --json 
 check "the token is read from standard input" eval 'exits 0 && [ "$(json "d[\"projects\"]" <"$WORK/out")" = 2 ]'
 check "only its owner can read the file" python3 -I -c 'import os,sys; sys.exit(os.stat(sys.argv[1]).st_mode & 0o777 != 0o600)' "$CONFIG"
 check "projects, as JSON" cli_json 0 '[p["name"] for p in d["projects"]] == ["brochure", "shop"]' projects
+
+echo "== over HTTPS"
+if command -v openssl >/dev/null; then
+  ( cd "$WORK" && openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 1 -subj /CN=e2e-ca &&
+    openssl req -newkey rsa:2048 -nodes -keyout tls.key -out tls.csr -subj /CN=localhost &&
+    printf 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' >tls.ext &&
+    openssl x509 -req -in tls.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out tls.pem -days 1 -extfile tls.ext ) >/dev/null 2>&1 || fail "no test certificate"
+  cat >"$WORK/tls.py" <<'PY'
+import http.server, ssl, sys, urllib.request
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        request = urllib.request.Request(sys.argv[1] + self.path, headers={"Authorization": self.headers["Authorization"]})
+        body = urllib.request.urlopen(request).read()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), H)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain("tls.pem", "tls.key")
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+PY
+  (cd "$WORK" && exec python3 tls.py "$BASE" "$TLSPORT" >tls.log 2>&1) &
+  TLS_PID=$!
+  for _ in $(seq 1 50); do curl -sk -o /dev/null "https://127.0.0.1:$TLSPORT/healthz" -H 'Authorization: x' && break; sleep 0.1; done
+  CONFIG="$WORK/tls.json"
+  CODE=0; echo "$TOKEN" | RHINOSERVE_CONFIG="$CONFIG" "$BIN" login "https://127.0.0.1:$TLSPORT" >"$WORK/out" 2>"$WORK/err" || CODE=$?
+  check "a certificate nobody vouches for is refused, and nothing is saved" eval 'exits 4 && says certificate && [ ! -e "$CONFIG" ]'
+  CODE=0; echo "$TOKEN" | RHINOSERVE_CA_FILE="$WORK/ca.pem" RHINOSERVE_CONFIG="$CONFIG" "$BIN" login "https://127.0.0.1:$TLSPORT" >"$WORK/out" 2>"$WORK/err" || CODE=$?
+  check "with its authority named, HTTPS works" eval 'exits 0 && says "2 project"'
+  CONFIG="$WORK/config/cli.json"
+fi
 
 echo "== deploying from the repository"
 cli deploy shop --wait

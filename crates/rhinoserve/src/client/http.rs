@@ -187,7 +187,12 @@ impl Server {
         let body = json.map(|v| v.to_string()).unwrap_or_default();
         let headers: &[(&str, String)] = if body.is_empty() { &[] } else { &[("content-type", "application/json".to_string())] };
         let length = body.len() as u64;
+        let changes = method != Method::GET;
         let (status, answer) = self.send(method, path, headers, length, || full(body), limit).await?;
+        // A proxy that gave up on the answer says nothing about whether the server did it.
+        if changes && matches!(status.as_u16(), 502 | 504) {
+            return Err(Fail::unknown(format!("{} answered {status}. It may or may not have happened: check with `rhinoserve status` before you repeat it", self.address.url)));
+        }
         read(&self.address.url, status, &answer)
     }
 

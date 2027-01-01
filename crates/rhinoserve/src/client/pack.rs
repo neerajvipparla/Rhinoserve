@@ -5,13 +5,15 @@
 
 use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub struct Packed {
-    pub archive: Temporary,
+    /// The `.tar.gz`, ready to be read. It has no name any more, so nothing is left behind however this
+    /// program ends.
+    pub archive: File,
     pub size: u64,
     pub sha256: String,
     pub files: usize,
@@ -19,7 +21,7 @@ pub struct Packed {
     pub left_out: Vec<String>,
 }
 
-/// A file that is deleted when done with.
+/// A file that is deleted when done with, if it is still there.
 pub struct Temporary(pub PathBuf);
 
 impl Drop for Temporary {
@@ -120,9 +122,11 @@ pub fn pack(folder: &Path, with_env: bool) -> io::Result<Packed> {
         return Err(io::Error::other("there is no file in it to upload"));
     }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
-    let archive = Temporary(std::env::temp_dir().join(format!("rhinoserve-upload-{}-{nanos}.tgz", std::process::id())));
+    let path = std::env::temp_dir().join(format!("rhinoserve-upload-{}-{nanos}.tgz", std::process::id()));
     // It may hold secrets, and the temporary folder is shared.
-    let out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&archive.0)?;
+    let mut archive = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
+    std::fs::remove_file(&path)?;
+    let out = archive.try_clone()?;
     let mut gzip = Command::new("gzip").args(["-n", "-c"]).stdin(Stdio::piped()).stdout(out).spawn().map_err(|e| io::Error::other(format!("starting gzip: {e}")))?;
     let input = gzip.stdin.take().ok_or_else(|| io::Error::other("gzip has no input"))?;
     let written = write(&entries, input);
@@ -132,17 +136,18 @@ pub fn pack(folder: &Path, with_env: bool) -> io::Result<Packed> {
         return Err(io::Error::other("gzip could not compress it. Is the disk full?"));
     }
     let mut hash = Sha256::new();
-    let mut file = File::open(&archive.0)?;
+    archive.rewind()?;
     let mut piece = vec![0; 64 << 10];
     let mut size = 0;
     loop {
-        let read = file.read(&mut piece)?;
+        let read = archive.read(&mut piece)?;
         if read == 0 {
             break;
         }
         hash.update(&piece[..read]);
         size += read as u64;
     }
+    archive.rewind()?;
     Ok(Packed { archive, size, sha256: format!("{:x}", hash.finalize()), files, left_out })
 }
 
@@ -152,7 +157,9 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn names(packed: &Packed) -> Vec<String> {
-        let out = Command::new("tar").arg("-tzf").arg(&packed.archive.0).output().unwrap();
+        let mut archive = packed.archive.try_clone().unwrap();
+        archive.rewind().unwrap();
+        let out = Command::new("tar").args(["-tzf", "-"]).stdin(archive).output().unwrap();
         let mut names: Vec<_> = String::from_utf8(out.stdout).unwrap().lines().map(|l| l.trim_end_matches('/').to_string()).collect();
         names.sort();
         names
@@ -174,11 +181,9 @@ mod tests {
         let mut left_out = packed.left_out.clone();
         left_out.sort();
         assert_eq!(left_out, [".env", ".env.local", ".git", "__pycache__", "env", "sub/.env"]);
-        assert_eq!(std::fs::metadata(&packed.archive.0).unwrap().permissions().mode() & 0o777, 0o600);
+        let meta = packed.archive.metadata().unwrap();
+        assert_eq!((meta.permissions().mode() & 0o777, std::os::unix::fs::MetadataExt::nlink(&meta)), (0o600, 0), "private, and gone already");
         assert!(names(&pack(dir.path(), true).unwrap()).contains(&"sub/.env".to_string()));
-        let archive = packed.archive.0.clone();
-        drop(packed);
-        assert!(!archive.exists());
     }
 
     #[test]

@@ -521,7 +521,7 @@ async fn upload(server: &mut Server, project: &Project, folder: &Path, with_env:
     note(format!("uploading {} file(s), {} KB", packed.files, packed.size.div_ceil(1024)));
     let mut headers = about(folder);
     headers.push(("x-sha256", packed.sha256.clone()));
-    let file = tokio::fs::File::open(&packed.archive.0).await.map_err(cannot)?;
+    let file = tokio::fs::File::from_std(packed.archive);
     let path = format!("/api/v1/projects/{}/upload", project.id);
     let (status, answer) = server.send(Method::POST, &path, &headers, packed.size, || http::from_file(file), Duration::from_secs(2 * 60 * 60)).await?;
     deploy_id(&http::read(&server.address.url, status, &answer)?)
@@ -553,7 +553,7 @@ async fn deploy(server: &mut Server, project: &Project, folder: Option<PathBuf>,
     note(format!("deploy {id} of {name}"));
     let watch = async {
         follow_build(server, project, id, true, timeout, if json { To::Stderr } else { To::Stdout }).await?;
-        patiently(server, &format!("/api/v1/deploys/{id}")).await
+        patiently(server, &format!("/api/v1/deploys/{id}")).await.map_err(|e| if e.exit == UNREACHABLE { Fail::unknown(format!("{}. Check with `rhinoserve status {name}`", e.message)) } else { e })
     };
     let deploy = tokio::select! {
         deploy = watch => deploy?,
@@ -794,7 +794,11 @@ async fn env(server: &mut Server, command: EnvCommand, json: bool) -> Result<(),
                     } else {
                         std::fs::read_to_string(&file).map_err(|e| Fail::usage(format!("{} could not be read: {e}", file.display())))?
                     };
-                    rhinoserve_core::config::parse_env(&text).map_err(|e| Fail::usage(format!("{}: {e}", file.display())))?.into_iter().collect()
+                    // Only the line's number: what is wrong with it may be a piece of a secret.
+                    rhinoserve_core::config::parse_env(&text)
+                        .map_err(|e| Fail::usage(format!("{}: {} is not NAME=value", file.display(), e.split(':').next().unwrap_or("a line"))))?
+                        .into_iter()
+                        .collect()
                 }
                 // Neither message repeats what was typed: it may be the value.
                 ([name], None) if !name.contains('=') => [(name.clone(), value_of(name)?)].into(),
