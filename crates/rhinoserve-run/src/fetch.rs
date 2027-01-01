@@ -855,7 +855,8 @@ mod tests {
         let servers = config(None, Rights::Server, false);
         assert!(servers.contains("StrictHostKeyChecking accept-new") && servers.contains("~/.ssh/known_hosts") && servers.ends_with("Include ~/.ssh/config\nInclude /etc/ssh/ssh_config\n"), "{servers}");
         for c in [own, servers] {
-            std::fs::write(place.at("c"), c).unwrap();
+            // Not with the settings of whoever runs this.
+            std::fs::write(place.at("c"), c.replace("~/.ssh", &place.at("ssh").display().to_string())).unwrap();
             let out = Command::new("ssh").arg("-G").arg("-F").arg(place.at("c")).arg("example.com").output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         }

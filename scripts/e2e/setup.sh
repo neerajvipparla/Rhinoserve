@@ -9,7 +9,15 @@ cd "$(dirname "$0")/../.."
 if [ -n "${RHINOSERVE_BIN:-}" ]; then BIN="$RHINOSERVE_BIN"; else cargo build -q -p rhinoserve; BIN="$PWD/target/debug/rhinoserve"; fi
 WORK="$(mktemp -d)"
 # Not under /tmp in system mode: units get a private one and would not see it.
-if [ "$MODE" = system ]; then DATA=/srv/rhinoserve-e2e-setup; else DATA="$WORK/data"; fi
+if [ "$MODE" = system ]; then DATA=/srv/rhinoserve-e2e-setup; else
+  DATA="$WORK/data"
+  # Nothing of the developer's: no keychain (Apple's Git asks it for every http(s) address, and stores
+  # there what worked), no Git settings, no SSH agent. The server passes this on to the Git it starts.
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 HOME="$WORK/home"
+  unset SSH_AUTH_SOCK
+  mkdir -p "$HOME"
+  [ -z "$(git config --get-all credential.helper)" ] || { echo "refusing to run: Git would use a credential helper"; exit 1; }
+fi
 [ ! -e "$DATA" ] || { echo "$DATA exists: left by an earlier run? Remove it first"; exit 2; }
 PORT="${PORT:-18280}"
 PPORT="${PPORT:-$((PORT + 1000))}"

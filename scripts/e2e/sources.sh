@@ -12,13 +12,19 @@ BIN="${RHINOSERVE_BIN:?set RHINOSERVE_BIN to the rhinoserve binary}"
 WORK=$(mktemp -d)
 FULL=/srv/rhinoserve-e2e-sources-full
 if [ "$MODE" = system ]; then
-  [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 1; }
+  [ "$(id -u)" = 0 ] && [ "$(uname)" = Linux ] || { echo "run this as root, on Linux"; exit 1; }
   [ ! -e /etc/systemd/system/rhinoserve.service ] || { echo "refusing to run: Rhino Serve is installed on this machine"; exit 1; }
   DATA=/srv/rhinoserve-e2e-sources # not under /tmp: units get a private one and would not see it
   export HOME=/root # where the units look, whatever `sudo` kept
   ls /usr/lib/*/libnss_systemd.so.2 >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libnss-systemd >/dev/null
 else
   DATA="$WORK/data"; DEV=--dev
+  # Nothing of the developer's: no keychain (Apple's Git asks it for every http(s) address, and stores
+  # there what worked), no Git settings, no SSH agent. The server passes this on to the Git it starts.
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 HOME="$WORK/home"
+  unset SSH_AUTH_SOCK
+  mkdir -p "$HOME"
+  [ -z "$(git config --get-all credential.helper)" ] || { echo "refusing to run: Git would use a credential helper"; exit 1; }
 fi
 SSHD=$(command -v sshd || echo /usr/sbin/sshd)
 for tool in jq "$SSHD"; do command -v "$tool" >/dev/null || { echo "skipped: $tool is not installed"; exit 0; }; done
