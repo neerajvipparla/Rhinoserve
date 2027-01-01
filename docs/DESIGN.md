@@ -277,6 +277,24 @@ Where the code differs from, or narrows, the design above:
   (the client IP is the TCP peer, never a client-supplied header). Upgrades (WebSocket) are
   tunnelled and keep the upstream "in flight" until they close. 404 unknown host, 503 no live
   release, 502 upstream failed, 504 no response headers within 120s, 429 rate limited.
+- **Slow and hostile clients:** the proxy, the public ports and the dashboard share one accept loop
+  (`rhinoserve-proxy/src/server.rs`). A client has 30s to send a whole request head, which is also
+  how long an idle keep-alive connection lasts, and 60s to make some progress on a request body or
+  on taking a response; how long an *app* takes is not counted. Request heads are read into at most
+  64 KB. Behind Caddy on the same machine the 30s become 150s, because Caddy reuses idle
+  connections for two minutes.
+  - At most 2,000 connections are open in all, WebSockets included. At the limit a new visitor takes
+    the place of the connection that has been idle longest; if none is idle, visitors wait in the
+    kernel's queue. Rhino Serve raises its own open files limit to 10,240 (systemd starts services
+    with 1,024). If it still runs out, it says so in the log, waits and carries on.
+  - Each release may have 200 requests in flight, and the dashboard too; beyond that the answer is a
+    503 with `Retry-After`, so one app that stops answering cannot take what the others need.
+    WebSockets and event streams do not count as requests in flight (up to 1,000 per release).
+    At most 64 idle connections to an app are kept, for 20s.
+  - There is no limit per client address, so one address can keep all 2,000 connections *busy*.
+- **The sign-in cookie** (`rhinoserve_session`) never reaches an app: browsers send it to every port
+  of the dashboard's host, and whoever has it is the admin. The proxy takes it out of `Cookie`
+  (everything else stays byte for byte) and drops a `Set-Cookie` of that name coming from an app.
 - **Swap:** the route table is `host -> project -> Arc<Upstream>`; swapping replaces the `Arc`
   under one write lock. Each `Upstream` counts in-flight requests via a guard that lives inside
   the response body, so the count drops only when the body finishes streaming.
@@ -322,11 +340,13 @@ Where the code differs from, or narrows, the design above:
 - **Auto-deploy (webhooks and polling):**
   - `POST /hooks/github/{project id}` accepts GitHub (and GitHub-compatible, e.g. Gitea) `push`
     events. The `X-Hub-Signature-256` HMAC-SHA256 is verified over the exact request bytes, in
-    constant time, before the body is parsed. 404 for an unknown project, one with no secret, or a
-    preview (hooks belong to the parent); 401 for a missing or wrong signature; 415 if the content
-    type is not `application/json`; `ping` answers 200. The handler only decides and queues work and
-    answers fast (GitHub gives up after ~10s); the reason it returns appears in GitHub's delivery log.
-    Bodies are capped at 5 MiB.
+    constant time, before the body is parsed. The same 401 for a missing or wrong signature, an
+    unknown project, one with no secret (or an empty one), and a preview (hooks belong to the
+    parent), so a stranger cannot learn which projects exist; 415 if the content type is not
+    `application/json`; `ping` answers 200. The handler only decides and queues work and answers
+    fast (GitHub gives up after ~10s); the reason it returns appears in GitHub's delivery log.
+    Without a well-formed signature header no body is read. With one it is, even for an unknown
+    project, because answering that sooner would give it away: at most 5 MiB, within 10s, 8 at a time.
   - The per-project secret (64 hex chars) is shown on the project page, can be regenerated, and is
     `#[serde(skip)]`: it never appears in the JSON API. Stored in plaintext until milestone 6.
   - Polling is a fallback for repos that cannot send webhooks: `serve --poll-interval 60` (0 = off)
@@ -552,8 +572,10 @@ Where the code differs from, or narrows, the design above:
   a redeploy never changes what is exposed. The listener binds on the IP of `--proxy-bind`
   (`0.0.0.0:80` publishes on every interface, `127.0.0.1:80` keeps it local) and needs the proxy
   to be on.
-  - **Safe changes.** The form binds the new port before keeping the setting: a port something else
-    holds, or one that needs root, is refused with the reason and the old port stays open. A port
+  - **Safe changes.** New ports are opened before old ones are closed: a port something else
+    holds, or one that needs root, is refused with the reason, and the old port stays open all the
+    time. A port that goes to another project is handed over without closing. If going back to the
+    old setting fails as well, the message says so. Changes happen one at a time. A port
     belongs to one project (unique index, friendly error). Moving or removing it closes the old
     listener and waits for the socket to be released, so the number can be reused at once;
     connections already in flight finish. Deleting a project closes its port. After a restart,
@@ -677,6 +699,9 @@ Where the code differs from, or narrows, the design above:
   concurrent slow requests and 800 simultaneous connections; a dead upstream gives a fast 502 while
   other projects keep serving; dashboard pages stay correct under load; memory does not grow over
   1.3 million further requests; idle CPU under 2%. Throughput is printed, not asserted.
+- **Hostile traffic test:** `scripts/e2e/proxy.sh` (dev mode and real systemd) holds real sockets
+  open against the real limits: slow headers, 2,500 idle connections, an app that never answers, a
+  WebSocket through all of it, the sign-in cookie, unsigned webhooks, and running out of files.
 - **Verification:** `cargo test --workspace` (122 unit tests); `scripts/smoke.sh` (184 end-to-end
   checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
   script against the real systemd runner inside a throwaway privileged Debian container (needs
