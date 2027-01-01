@@ -297,14 +297,14 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
         service::start(sys, &url)
     })();
     if let Err(e) = result {
-        say(format!("The move did not work: {e:#}"));
+        say("The move did not work.");
         say("Going back:");
         let problems = undo.run();
         if problems.is_empty() {
             bail!("the move did not work, so serveit is back as it was. Nothing was lost.\nWhy: {e:#}");
         }
         let postgres = if settings.uses_postgres() { " If serveit says that its database was created by a newer version, restore your PostgreSQL backup and start it again." } else { "" };
-        bail!("the move did not work ({e:#}), and going back did not fully work:\n  {}\nA copy of the database from before is in the folder `previous` with the rest of the data.{postgres}", problems.join("\n  "));
+        bail!("the move did not work, and going back did not fully work:\n  {}\nA copy of the database from before is in the folder `previous` with the rest of the data.{postgres}\nWhy it did not work: {e:#}", problems.join("\n  "));
     }
 
     if !apps.is_empty() {

@@ -100,11 +100,14 @@ pub fn wait_healthy(sys: &Sys, service: &str, url: &str) -> Result<()> {
     let url = format!("{url}/healthz");
     let deadline = Instant::now() + sys.patience;
     let (mut streak, mut streak_pid) = (0, String::new());
+    // systemd does not always start counting at zero: stopping a unit that waits for its next
+    // restart keeps the count, so a good version can inherit that of the broken one before it.
+    let mut before = None;
     loop {
         let text = sys.run("systemctl", &["show", service, "-p", "ActiveState", "-p", "NRestarts", "-p", "MainPID"])?;
         let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).unwrap_or("").to_string();
-        let (state, restarts, pid) = (field("ActiveState"), field("NRestarts").parse().unwrap_or(0), field("MainPID"));
-        if state == "failed" || restarts >= 2 {
+        let (state, restarts, pid) = (field("ActiveState"), field("NRestarts").parse::<u64>().unwrap_or(0), field("MainPID"));
+        if state == "failed" || restarts >= *before.get_or_insert(restarts) + 2 {
             bail!("it stops again right after starting");
         }
         // `-q`: no ~/.curlrc, and no proxy for a request to this machine.
@@ -260,7 +263,7 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
         return rename(&saved, &previous_dir(&data));
     };
     let reason = format!("{e:#}");
-    say(format!("Version {} did not start: {reason}", release.version));
+    say(format!("Version {} did not start.", release.version));
     let _ = std::fs::remove_file(&staged);
     say("Going back:");
     let problems = undo.run();
@@ -269,7 +272,7 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
         if settings.uses_postgres() {
             advice += " If the old version says that the database was created by a newer one, restore your PostgreSQL backup and run `systemctl restart rhinoserve`.";
         }
-        bail!("version {} did not start ({reason}), and going back did not fully work:\n  {}\n{advice}", release.version, problems.join("\n  "));
+        bail!("version {} did not start, and going back did not fully work:\n  {}\n{advice}\nWhy it did not start: {reason}", release.version, problems.join("\n  "));
     }
     remove_if_there(&saved)?;
     if old_unit.is_none() {

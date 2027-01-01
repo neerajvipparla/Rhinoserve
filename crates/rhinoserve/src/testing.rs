@@ -46,9 +46,12 @@ systemctl)
   is-enabled) [ -e "$R/enabled/$last" ];;
   cat) [ -e "$R/etc/systemd/system/$last" ];;
   show)
-    if [ -e "$R/crashed/$1" ]; then echo NRestarts=5; echo ActiveState=activating
-    elif [ -e "$R/active/$1" ]; then echo NRestarts=0; echo ActiveState=active; echo MainPID=42
-    else echo NRestarts=0; echo ActiveState=inactive; fi;;
+    # As in real systemd, the count outlives a stop of a unit that is waiting to be restarted.
+    n=$(cat "$R/restarts" 2>/dev/null || echo 0)
+    if [ -e "$R/crashed/$1" ]; then n=$((n + 1)); echo $n >"$R/restarts"; state=activating
+    elif [ -e "$R/active/$1" ]; then state=active
+    else state=inactive; fi
+    echo NRestarts=$n; echo ActiveState=$state; echo MainPID=42;;
   list-units) cd "$R/active" && for u in $last*; do case "$u" in *"*"*) ;; *) echo "$u loaded active running x";; esac; done;;
   esac;;
 curl)
