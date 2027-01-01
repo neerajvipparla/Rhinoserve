@@ -51,7 +51,7 @@ pub async fn poll_once(state: &AppState) -> Result<()> {
 }
 
 /// The commit `branch` points at on the remote, `None` if the remote has no such branch.
-async fn ls_remote(project: &Project) -> Result<Option<String>> {
+pub(crate) async fn ls_remote(project: &Project) -> Result<Option<String>> {
     let pattern = format!("refs/heads/{}", project.branch);
     let mut cmd = git(&["ls-remote", "--heads", &project.repo_url, &pattern]);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -59,7 +59,8 @@ async fn ls_remote(project: &Project) -> Result<Option<String>> {
         .await
         .map_err(|_| anyhow!("timed out after {}s", LS_REMOTE_TIMEOUT.as_secs()))??;
     if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        // Git quotes the address, which may have a token in it.
+        bail!("{}", rhinoserve_core::util::redact_urls(String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(parse_ls_remote(&String::from_utf8_lossy(&out.stdout), &pattern))
 }

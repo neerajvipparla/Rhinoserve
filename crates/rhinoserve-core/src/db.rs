@@ -1,4 +1,5 @@
 use crate::pg::{PgBackend, PgTarget};
+use crate::secrets::{SecretKey, process_key};
 use crate::sql::{Conn, Kind};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
@@ -12,8 +13,10 @@ const MIGRATIONS: &[&str] = include!(concat!(env!("OUT_DIR"), "/sqlite_migration
 
 /// The database: SQLite in a file under the data directory (the default), or a PostgreSQL server
 /// when a connection URL is given. Either way, one connection used by one caller at a time.
+///
+/// The second field is the key for the secrets in it, absent until [`Db::unlock`].
 #[derive(Clone)]
-pub struct Db(Arc<Inner>);
+pub struct Db(Arc<Inner>, Option<Arc<SecretKey>>);
 
 enum Inner {
     Sqlite { conn: Mutex<Connection>, what: String },
@@ -39,14 +42,22 @@ impl Db {
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, "SQLite (in memory)".into())
+        Ok(Self::init(Connection::open_in_memory()?, "SQLite (in memory)".into())?.with_key(process_key()))
     }
 
     /// Connect to a PostgreSQL server (Supabase, Neon, RDS, a local one...) and bring its schema
     /// up to date. `url` is a standard `postgresql://user:password@host:port/database` URL; add
     /// `?sslmode=verify-full&sslrootcert=/path/ca.crt` to verify the server's certificate.
     pub fn connect(url: &str) -> Result<Self> {
-        Ok(Self(Arc::new(Inner::Pg(Box::new(PgBackend::connect(PgTarget::parse(url)?)?)))))
+        Ok(Self(Arc::new(Inner::Pg(Box::new(PgBackend::connect(PgTarget::parse(url)?)?))), None))
+    }
+
+    pub(crate) fn with_key(self, key: Arc<SecretKey>) -> Self {
+        Self(self.0, Some(key))
+    }
+
+    pub(crate) fn key(&self) -> Option<&SecretKey> {
+        self.1.as_deref()
     }
 
     /// Where the data lives, for display: never includes a password.
@@ -87,7 +98,7 @@ impl Db {
                 use std::sync::atomic::{AtomicU32, Ordering};
                 static N: AtomicU32 = AtomicU32::new(0);
                 let schema = format!("t_{}_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed), rand::random::<u32>());
-                Ok(Self(Arc::new(Inner::Pg(Box::new(PgBackend::connect_in_new_schema(PgTarget::parse(&url)?, &schema)?)))))
+                Ok(Self(Arc::new(Inner::Pg(Box::new(PgBackend::connect_in_new_schema(PgTarget::parse(&url)?, &schema)?))), Some(process_key())))
             }
             _ => Self::open_in_memory(),
         }
@@ -98,7 +109,7 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut conn = conn;
         migrate(&mut conn)?;
-        Ok(Self(Arc::new(Inner::Sqlite { conn: Mutex::new(conn), what })))
+        Ok(Self(Arc::new(Inner::Sqlite { conn: Mutex::new(conn), what }), None))
     }
 
     /// Run `f` with the connection. Never hold it across an `.await`: queries are short, and the
@@ -167,6 +178,35 @@ mod tests {
             .collect::<std::result::Result<_, _>>()
             .unwrap();
         assert_eq!(rows, vec![(1, 10, 1), (2, 10, 0), (3, 11, 1)], "same rows, same order, now with ids");
+    }
+
+    #[test]
+    fn a_database_from_any_earlier_version_ends_up_like_a_new_one() {
+        let schema = |conn: &Connection| -> Vec<(String, String)> {
+            let mut all = conn.prepare("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY name").unwrap();
+            all.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let mut new = Connection::open_in_memory().unwrap();
+        migrate(&mut new).unwrap();
+        for stopped_at in 1..MIGRATIONS.len() {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for sql in &MIGRATIONS[..stopped_at] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", stopped_at as i64).unwrap();
+            conn.execute_batch(
+                "INSERT INTO users (username, password_hash, created_at) VALUES ('admin', 'h', 1);
+                 INSERT INTO projects (name, repo_url, branch, created_at, env) VALUES ('api', '/r', 'main', 1, 'A=1');",
+            )
+            .unwrap();
+            migrate(&mut conn).unwrap();
+            assert_eq!(schema(&conn), schema(&new), "from version {stopped_at}");
+            let kept: (String, Option<i64>, Option<String>) = conn
+                .query_row("SELECT p.env, p.memory_limit_mb, u.totp_secret FROM projects p, users u", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            assert_eq!(kept, ("A=1".into(), None, None), "from version {stopped_at}: kept, without a memory limit or two-factor sign-in");
+        }
     }
     /// Applied migrations must never be edited: a database that already ran the old text would
     /// differ from a new one. `migrations/CHECKSUMS` pins every file; a new migration adds a line.

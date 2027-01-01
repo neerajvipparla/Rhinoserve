@@ -91,7 +91,7 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
                         span.grow {}
                         @if let Some(user) = user {
                             div.user {
-                                span.small { (user) }
+                                a.btn.ghost.sm href="/account" title="Your account" { (user) }
                                 form method="post" action="/logout" {
                                     button.btn.ghost.sm type="submit" { (icon("out")) "Sign out" }
                                 }

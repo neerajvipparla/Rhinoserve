@@ -1,6 +1,9 @@
 //! The dashboard, JSON API and deploy pipeline.
 
+pub mod account;
 pub mod alerts;
+#[cfg(test)]
+mod auth_tests;
 pub mod caddy;
 pub mod charts;
 pub mod domaincheck;
@@ -16,6 +19,7 @@ pub mod ports;
 pub mod previews;
 pub mod routes;
 pub mod state;
+pub mod tokens;
 pub mod ui;
 pub mod views;
 

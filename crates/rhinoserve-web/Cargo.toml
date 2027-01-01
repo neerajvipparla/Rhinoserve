@@ -19,7 +19,9 @@ rhinoserve-run = { version = "0.1.0", path = "../rhinoserve-run" }
 sha2 = "0.10"
 tokio = { version = "1.54.0", features = ["full"] }
 tracing = "0.1.44"
+qrcodegen = "1.8"
 
 [dev-dependencies]
 async-trait = "0.1.92"
 tempfile = "3.27.0"
+tower = { version = "0.5", features = ["util"] }

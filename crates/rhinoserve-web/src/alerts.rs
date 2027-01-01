@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use rhinoserve_core::auth::{new_token, sign_webhook};
 use rhinoserve_core::db::Db;
 use rhinoserve_core::models::Alert;
+use rhinoserve_core::sql::SqlError;
 use rhinoserve_core::util::now;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -37,8 +38,11 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct AlertSettings {
     /// Where to deliver. `None` turns delivery off (alerts are still recorded).
     pub url: Option<String>,
-    /// HMAC key for the `X-Rhinoserve-Signature-256` header. Stored in plaintext until milestone 6.
+    /// HMAC key for the `X-Rhinoserve-Signature-256` header. Encrypted in the database.
     pub secret: String,
+    /// Why nothing can be delivered although there is an address: it or the key cannot be decrypted,
+    /// or there is no key to sign with. That must not keep alerts from being raised and shown.
+    pub unreadable: Option<String>,
     pub cpu_pct: f64,
     pub mem_pct: f64,
     pub disk_pct: f64,
@@ -53,9 +57,24 @@ impl AlertSettings {
         let num = |key: &str, default: f64| -> Result<f64> {
             Ok(db.get_setting(key)?.and_then(|v| v.parse().ok()).unwrap_or(default))
         };
+        let secret = |key: &str| match db.get_setting(key) {
+            Err(e) => match e.downcast_ref() {
+                Some(SqlError::Unreadable(why)) => Ok(Err(why.clone())),
+                _ => Err(e),
+            },
+            Ok(v) => Ok(Ok(v.filter(|v| !v.is_empty()))),
+        };
+        let (url, key) = (secret(K_URL)?, secret(K_SECRET)?);
+        let unreadable = match (&url, &key) {
+            (Err(why), _) | (Ok(Some(_)), Err(why)) => Some(why.clone()),
+            // Signed with an empty key, anyone could forge them.
+            (Ok(Some(_)), Ok(None)) => Some("there is no secret to sign them with. Press \"Regenerate secret\" on the Alerts page, then give the new one to your receiver".into()),
+            _ => None,
+        };
         Ok(Self {
-            url: db.get_setting(K_URL)?.filter(|u| !u.is_empty()),
-            secret: db.get_setting(K_SECRET)?.unwrap_or_default(),
+            url: url.ok().flatten(),
+            secret: key.ok().flatten().unwrap_or_default(),
+            unreadable,
             cpu_pct: num(K_CPU, 90.0)?,
             mem_pct: num(K_MEM, 90.0)?,
             disk_pct: num(K_DISK, 90.0)?,
@@ -221,10 +240,21 @@ pub fn notify(state: &AppState, event: Event<'_>) {
             return;
         }
     };
-    let Some(url) = settings.url.clone() else { return };
     if matches!(event, Event::DeployLive { .. }) && !settings.notify_live {
         return;
     }
+    let alert_id = match &event {
+        Event::Firing(a) | Event::Resolved(a) => Some(a.id),
+        _ => None,
+    };
+    if let Some(why) = settings.unreadable {
+        tracing::warn!("nothing was sent to the alert webhook: {why}");
+        if let Some(id) = alert_id {
+            let _ = state.db.set_alert_delivery_error(id, Some(&why));
+        }
+        return;
+    }
+    let Some(url) = settings.url else { return };
     let project_name = match &event {
         Event::Firing(a) | Event::Resolved(a) => a
             .project_id
@@ -233,10 +263,6 @@ pub fn notify(state: &AppState, event: Event<'_>) {
         _ => None,
     };
     let (name, body) = payload(&event, project_name.as_deref());
-    let alert_id = match &event {
-        Event::Firing(a) | Event::Resolved(a) => Some(a.id),
-        _ => None,
-    };
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
     let (root, db, secret) = (state.paths.root().to_path_buf(), state.db.clone(), settings.secret);
     tokio::spawn(async move {
@@ -259,6 +285,9 @@ pub fn notify(state: &AppState, event: Event<'_>) {
 /// Deliver a test event and report the outcome to the person who clicked the button.
 pub async fn send_test(state: &AppState) -> Result<()> {
     let settings = AlertSettings::load(&state.db)?;
+    if let Some(why) = settings.unreadable {
+        bail!(why);
+    }
     let Some(url) = settings.url else {
         bail!("no webhook URL is set");
     };
@@ -269,7 +298,7 @@ pub async fn send_test(state: &AppState) -> Result<()> {
 /// Announce how a deploy ended. Failures always go out; successes only if enabled, and never
 /// for previews (they would be noise).
 pub fn notify_deploy(state: &AppState, project_id: i64, deploy_id: i64, error: Option<&str>) {
-    let (Ok(Some(project)), Ok(Some(deploy))) = (state.db.get_project(project_id), state.db.get_deploy(deploy_id)) else {
+    let (Ok(Some(project)), Ok(Some(deploy))) = (state.db.find_project(project_id), state.db.get_deploy(deploy_id)) else {
         return;
     };
     match error {
