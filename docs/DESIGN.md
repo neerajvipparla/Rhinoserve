@@ -596,13 +596,24 @@ Where the code differs from, or narrows, the design above:
     last delivery error is shown on the alert, with the URL redacted. Without a key to sign with,
     nothing is sent, and the Alerts page says so. Email is not built.
   - **Metrics:** every `--monitor-interval` (default 60s) each live app and the host are
-    sampled. Under systemd an app's memory and CPU come from its cgroup (`memory.current`, and
-    `cpu.stat` deltas); in dev mode from `ps` over the process group. CPU is always a delta of
+    sampled. Under systemd CPU comes from the app's cgroup (`cpu.stat` deltas), and memory from the
+    project's slice, so with workers and jobs: `memory.current` with swap and without the page
+    cache, which the kernel gives up before anything runs out. While two releases run, only the
+    live one is measured. In dev mode from `ps` over the process group. CPU is always a delta of
     cumulative CPU time over wall time, so an instance's first sample has memory but no CPU
-    (never a fake 0). Raw samples are kept 24h, then folded into 15-minute averages (idempotent,
+    (never a fake 0). Raw samples are kept 24h, then folded into 15-minute averages, of memory the
+    highest value (idempotent,
     aligned to bucket boundaries, one transaction), kept 30 days. Keyed by project, so charts
     continue across redeploys. Charts are server-rendered SVG (`/projects/{id}`, `/system`); gaps
     in the data break the line. JSON: `/api/v1/projects/{id}/metrics`, `/api/v1/system/metrics`.
+  - **"Will it fit?"** (`fit.rs`): one pure function from numbers to an answer, shown by the pages,
+    the deploy log and `GET /api/v1/server`. A deploy is checked against what is free now: its build,
+    and the new release next to the old one. A new or stopped app is checked against what is left with
+    every running app at its highest of 7 days. Both also against the disk. "Yes" leaves a tenth of the
+    memory to the system. "Tight" goes into that tenth, or needs swap (at most half of the memory
+    counts), or depends on a guess. "No" is the rest, and the only one that warns. The needs of a build
+    are sampled four times a second and kept as the metrics scope `b:<project>`. Folders are measured
+    with `du` in the background, a project at a time, once a day and after each deploy.
   - **Dev-mode caveat:** on Linux, `ps` reports CPU time to whole seconds, so dev-mode CPU there is
     coarse; systemd mode is exact.
   - **Request metrics:** the proxy counts every request it handles, per project, with lock-free

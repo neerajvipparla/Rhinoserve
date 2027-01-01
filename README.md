@@ -366,6 +366,12 @@ there and set `app.memory` in `rhinoserve.toml` (the setting wins if both are se
 over is stopped and started again, and its log says so. A build gets half of the machine's memory
 (`--build-memory-mb`), and is what the kernel ends first if the server runs out.
 
+**Will it fit?** The dashboard says whether there is room for another app, a project's page whether its
+next deploy fits, and the System page shows the numbers: what each app uses, the most it used in 7 days,
+what it may use, what its builds need, and what is left of memory and disk. What was never measured is a
+guess, and says so. If a deploy probably does not fit, its page and its log say why and what helps. It is
+never stopped for that. As JSON: `GET /api/v1/server`.
+
 The dashboard uses argon2id passwords, optional two-factor sign-in, `HttpOnly; SameSite=Lax`
 sessions (only a hash is stored) and an `Origin` check on every non-GET request. Five wrong
 passwords for a user lock out the address they came from for five minutes, not the user.

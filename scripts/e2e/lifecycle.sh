@@ -288,6 +288,26 @@ check "a new version starts next to the old one, though both do not fit under it
 check "after that it is back" [ "$(slice_max "$H")" = $((160 * MB)) ]
 HAVE=$(cat "/sys/fs/cgroup/rhinoserve.slice/rhinoserve-$H.slice/memory.events" | awk '$1=="oom_kill"{print $2}')
 check "and nobody ran out of memory" [ "$HAVE" = 0 ]
+
+echo "== will it fit"
+fit() { api /api/v1/server | json "[p for p in d['projects'] if p['id']==$1][0]['$2']"; }
+between() { echo "    $(($2 / MB)) MB, expected $1 to $3"; [ "$2" -ge $(($1 * MB)) ] && [ "$2" -le $(($3 * MB)) ]; }
+check "the memory of the server is the kernel's number" [ "$(api /api/v1/server | json "d['memory']['total']//1024")" = "$(awk '$1=="MemTotal:"{print $2}' /proc/meminfo)" ]
+check "app and worker count together, against the limit they share" between 95 "$(fit "$H" memory_now)" 145
+check "with the limit they have" [ "$(fit "$H" memory_limit)" = $((160 * MB)) ]
+NOW=$(fit "$H" memory_now)
+inside hog 'dd if=/dev/zero of=big bs=1M count=100 conv=fsync 2>&1' >/dev/null
+CACHED=$(cat "/sys/fs/cgroup/rhinoserve.slice/rhinoserve-$H.slice/memory.current")
+echo "    with the files it wrote, the kernel counts $((CACHED / MB)) MB"
+check "(precondition) writing files makes the kernel's number grow" [ "$CACHED" -ge $((NOW + 20 * MB)) ]
+check "files that are only kept in memory are not counted" between $((NOW / MB - 10)) "$(fit "$H" memory_now)" $((NOW / MB + 10))
+inside hog 'rm big' >/dev/null
+check "an app that has been up for minutes has a highest use" between 5 "$(fit "$S" memory_highest | sed 's/None/0/')" 200
+printf '[build]\ncommands = ["python3 fill.py"]\n' >>"$WORK/hog/rhinoserve.toml"
+echo 'import time; b = bytearray(150 << 20); [b.__setitem__(i, 1) for i in range(0, len(b), 4096)]; time.sleep(2)' >"$WORK/hog/fill.py"; commit hog
+DB=$(deploy "$H"); goes_live "$DB"
+check "what a build needed is known" between 150 "$(fit "$H" build_highest | sed 's/None/0/')" 200
+
 # Each of them stays below the limit by itself, even with swap. Together they do not.
 SHOP=$(via shop /) SHOP_WORKER=$(main_pid "rhinoserve-worker-$S-$D6-queue")
 toml hog <<'TOML'

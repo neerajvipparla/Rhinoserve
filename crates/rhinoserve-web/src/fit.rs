@@ -33,7 +33,8 @@ use tokio::sync::watch;
 const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
 
-/// A small backend in Node.js or Python. Programs in Go or Rust need less.
+/// The upper end of what is usual, where half of it is often enough: only if not even that fits is the
+/// answer "no", or a guess would cry wolf. First a small backend in Node.js or Python.
 const GUESS_APP: u64 = 150 * MB;
 /// Installing packages and compiling TypeScript. Big front ends need more, and then the first build
 /// that ends here replaces this.
@@ -114,10 +115,22 @@ pub enum Fits {
     Yes,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum About {
+    /// The memory for the build.
+    Build,
+    /// The memory for the app.
+    Memory,
+    Disk,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Verdict {
     pub fits: Fits,
-    /// The tightest spot, in one or two sentences with the numbers.
+    /// What `why` is about: where it gets tightest.
+    pub about: About,
+    /// In one or two sentences, with the numbers.
     pub why: String,
     /// Whether `why` rests on a guess.
     pub guess: bool,
@@ -184,6 +197,9 @@ pub struct ProjectAnswer {
     pub memory_highest: Option<u64>,
     /// For how long `memory_highest` has been measured, at most a week.
     pub measured_secs: i64,
+    /// What it is taken to need in all sums: its highest, or a guess.
+    pub memory_counted: u64,
+    pub memory_guess: bool,
     /// `None`: no limit, so it may use everything.
     pub memory_limit: Option<u64>,
     /// For a running app without a limit that has been measured for a day.
@@ -204,13 +220,48 @@ fn signed(bytes: u64) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
+/// How much something takes: one number if it was measured, and a range if not.
+#[derive(Clone, Copy)]
+struct Need {
+    low: u64,
+    high: u64,
+    guess: bool,
+}
+
+impl Need {
+    fn measured(bytes: u64) -> Self {
+        Self { low: bytes, high: bytes, guess: false }
+    }
+
+    fn guessed(usual: u64) -> Self {
+        Self { low: usual / 2, high: usual, guess: true }
+    }
+
+    fn at_most(self, limit: Option<u64>) -> Self {
+        let limit = limit.unwrap_or(u64::MAX);
+        Self { low: self.low.min(limit), high: self.high.min(limit), ..self }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Self { guess: false, high, .. } => format!("about {}", size(high)),
+            Self { low, high, .. } if low == high => format!("about {} (a guess)", size(high)),
+            Self { low, high, .. } => format!("{} to {} (a guess)", size(low), size(high)),
+        }
+    }
+}
+
 impl App {
-    /// The memory it has to have for good, and whether that is a guess.
-    fn needs(&self) -> (u64, bool) {
+    /// The memory it has to have for good.
+    fn needs(&self) -> Need {
         let seen = self.peak.map_or(0, |p| p.0).max(self.now.unwrap_or(0));
-        let guess = self.peak.is_none_or(|p| p.1 < ENOUGH_SECS);
-        let bytes = if guess { seen.max(GUESS_APP) } else { seen };
-        (self.limit.map_or(bytes, |limit| bytes.min(limit)), guess)
+        let need = if self.peak.is_some_and(|p| p.1 >= ENOUGH_SECS) {
+            Need::measured(seen)
+        } else {
+            let usual = Need::guessed(GUESS_APP);
+            Need { low: usual.low.max(seen), high: usual.high.max(seen), guess: true }
+        };
+        need.at_most(self.limit)
     }
 
     /// Half more than it ever used, in steps that look like a limit.
@@ -229,17 +280,19 @@ fn reserve(m: &MachineMemory) -> u64 {
     m.total / 10
 }
 
-fn memory_check(m: &MachineMemory, need: u64, have: i64, guess: bool, text: String, advice: Vec<String>) -> Check {
+fn memory_check(m: &MachineMemory, about: About, need: Need, have: i64, text: String, advice: Vec<String>) -> Check {
     // Programs that do nothing can go to swap. Half of the memory again is what a server can stand
     // before it does little else than swapping.
     let swap = signed(m.swap_free.min(m.total / 2));
-    let over = have - signed(need);
+    let over = have - signed(need.high);
     let (fits, end) = if over >= signed(reserve(m)) {
         (Fits::Yes, "")
     } else if over >= 0 {
         (Fits::Tight, " That is only just enough.")
     } else if over + swap >= 0 {
         (Fits::Tight, " It fits only with swap, which is slow.")
+    } else if have + swap >= signed(need.low) {
+        (Fits::Tight, " That may not be enough.")
     } else {
         (Fits::No, " That is probably not enough.")
     };
@@ -250,11 +303,11 @@ fn memory_check(m: &MachineMemory, need: u64, have: i64, guess: bool, text: Stri
         }
         advice.push("Move to a server with more memory".into());
     }
-    (over, Verdict { fits, why: text + end, guess, advice })
+    (over, Verdict { fits, about, why: text + end, guess: need.guess, advice })
 }
 
-fn unknown(why: &str) -> Check {
-    (0, Verdict { fits: Fits::Unknown, why: why.into(), guess: false, advice: Vec::new() })
+fn unknown(about: About, why: &str) -> Check {
+    (0, Verdict { fits: Fits::Unknown, about, why: why.into(), guess: false, advice: Vec::new() })
 }
 
 impl Numbers {
@@ -269,7 +322,7 @@ impl Numbers {
 
     /// What is left with every running app at its highest, `except` one.
     fn left(&self, m: &MachineMemory, except: i64) -> i64 {
-        let apps: u64 = self.apps.iter().filter(|a| a.running && a.id != except).map(|a| a.needs().0).sum();
+        let apps: u64 = self.apps.iter().filter(|a| a.running && a.id != except).map(|a| a.needs().high).sum();
         signed(m.total) - signed(self.system(m) + self.own + apps)
     }
 
@@ -281,47 +334,45 @@ impl Numbers {
             let free_now = signed(m.available + self.build_now);
             let free = |bytes: i64| size(bytes.max(0) as u64);
             if app.builds {
-                let most = self.build_limit.unwrap_or(u64::MAX);
-                let need = app.build_peak.unwrap_or(GUESS_BUILD).min(most);
-                let guess = if app.build_peak.is_none() { " (a guess)" } else { "" };
-                let text = format!("Building {it} needs about {}{guess}, and {} of memory is free now.", size(need), free(free_now));
+                let need = app.build_peak.map_or(Need::guessed(GUESS_BUILD), Need::measured).at_most(self.build_limit);
+                let text = format!("Building {it} needs {}, and {} of memory is free now.", need.text(), free(free_now));
                 let advice = vec!["Build it elsewhere, for example with GitHub Actions, and upload the finished build".into()];
-                checks.push(memory_check(m, need, free_now, app.build_peak.is_none(), text, advice));
+                checks.push(memory_check(m, About::Build, need, free_now, text, advice));
             }
-            let (need, guessed) = app.needs();
-            let guess = if guessed { " (a guess)" } else { "" };
-            let biggest = self.apps.iter().filter(|a| a.running && a.id != app.id).max_by_key(|a| a.needs().0);
-            let biggest = biggest.map(|a| format!(". {} needs the most, {}", a.name, size(a.needs().0))).unwrap_or_default();
+            let need = app.needs();
+            let biggest = self.apps.iter().filter(|a| a.running && a.id != app.id).max_by_key(|a| a.needs().high);
+            let biggest = biggest.map(|a| format!(". {} needs the most, {}", a.name, size(a.needs().high))).unwrap_or_default();
             let advice = vec![format!("Stop an app you do not need, or give one a lower limit if it can do with less{biggest}")];
             checks.push(if app.running {
-                let text = format!("For a moment the new version runs next to the old one. It needs about {}{guess}, and {} of memory is free now.", size(need), free(free_now));
-                memory_check(m, need, free_now, guessed, text, advice)
+                let text = format!("For a moment the new version runs next to the old one. It needs {}, and {} of memory is free now.", need.text(), free(free_now));
+                memory_check(m, About::Memory, need, free_now, text, advice)
             } else {
                 let left = self.left(m, app.id);
                 let it = if new { "A new app" } else { "It" };
-                let text = format!("{it} needs about {} of memory{guess}, and {} is left when all running apps are at their highest.", size(need), free(left));
-                memory_check(m, need, left, guessed, text, advice)
+                let text = format!("{it} needs {} of memory, and {} is left when all running apps are at their highest.", need.text(), free(left));
+                memory_check(m, About::Memory, need, left, text, advice)
             });
         } else {
-            checks.push(unknown("The memory of this machine could not be read."));
+            checks.push(unknown(About::Memory, "The memory of this machine could not be read."));
         }
         checks.push(match self.disk {
-            None => unknown("The free space on the disk could not be read."),
+            None => unknown(About::Disk, "The free space on the disk could not be read."),
             Some((_, free)) => {
                 let newest = app.disk.as_ref().and_then(|d| d.releases.iter().max().map(|r| r.1));
-                let need = newest.unwrap_or(GUESS_RELEASE);
+                let need = newest.map_or(Need::guessed(GUESS_RELEASE), Need::measured);
                 // A deploy with less than this free is refused, before and after it fetched the code.
-                let over = signed(free) - signed(need + MIN_FREE_MB * MB);
-                let guess = if newest.is_none() { " (a guess)" } else { "" };
-                let text = format!("A release of {it} takes about {} on the disk{guess}, and {} is free.", size(need), size(free));
-                let (fits, end) = match over {
-                    o if o < 0 => (Fits::No, " That is probably not enough."),
+                let usable = signed(free) - signed(MIN_FREE_MB * MB);
+                let text = format!("A release of {it} takes {} on the disk, and {} is free.", need.text(), size(free));
+                let (fits, end) = if usable < signed(need.low) {
+                    (Fits::No, " That is probably not enough.")
+                } else if usable < signed(3 * need.high) {
                     // For this one, the two older ones that are kept, and what fetching and building leave.
-                    o if o < signed(2 * need) => (Fits::Tight, " That is only just enough, because up to three releases are kept."),
-                    _ => (Fits::Yes, ""),
+                    (Fits::Tight, " That is only just enough, because up to three releases are kept.")
+                } else {
+                    (Fits::Yes, "")
                 };
                 let advice = if fits == Fits::Yes { Vec::new() } else { vec!["Delete projects, previews or kept folders you no longer need".into(), "Use a bigger disk".into()] };
-                (over, Verdict { fits, why: text + end, guess: newest.is_none(), advice })
+                (usable - signed(need.high), Verdict { fits, about: About::Disk, why: text + end, guess: need.guess, advice })
             }
         });
         checks.into_iter().min_by_key(|(over, v)| (v.fits, *over)).expect("there is always a check of the disk").1
@@ -340,7 +391,7 @@ pub fn work_out(n: &Numbers) -> Answer {
         build_now: n.build_now,
         build_limit: n.build_limit,
         apps_now: n.apps.iter().filter_map(|a| a.now).sum(),
-        apps_highest: running().map(|a| a.needs().0).sum(),
+        apps_highest: running().map(|a| a.needs().high).sum(),
         apps_limit: running().map(|a| a.limit).sum(),
         left: n.left(m, 0).max(0) as u64,
         reserve: reserve(m),
@@ -384,7 +435,8 @@ pub fn work_out(n: &Numbers) -> Answer {
         projects: n
             .apps
             .iter()
-            .map(|a| ProjectAnswer {
+            .map(|a| (a, a.needs()))
+            .map(|(a, need)| ProjectAnswer {
                 id: a.id,
                 name: a.name.clone(),
                 parent_id: a.parent,
@@ -392,6 +444,8 @@ pub fn work_out(n: &Numbers) -> Answer {
                 memory_now: a.now,
                 memory_highest: a.peak.map(|p| p.0),
                 measured_secs: a.peak.map_or(0, |p| p.1),
+                memory_counted: need.high,
+                memory_guess: need.guess,
                 memory_limit: a.limit,
                 suggested_limit: a.suggested_limit(),
                 build_highest: a.build_peak,
@@ -610,23 +664,26 @@ fn word(fits: Fits) -> (&'static str, &'static str) {
 pub fn tile(state: &AppState) -> Markup {
     let Some(a) = for_page(state) else { return html! {} };
     let left = [a.memory.map(|m| format!("{} memory", size(m.left))), a.disk.map(|d| format!("{} disk", size(d.free)))];
-    let left: Vec<String> = left.into_iter().flatten().collect();
-    let tone = match a.new_app.fits {
-        Fits::Yes => "good",
-        Fits::No => "bad",
-        Fits::Tight | Fits::Unknown => "",
+    let left = left.into_iter().flatten().collect::<Vec<_>>().join(", ");
+    let (tone, sub) = match (a.new_app.fits, a.new_app.about) {
+        (Fits::Yes, _) => ("good", format!("{left} left")),
+        // Saying how much is left would sound like enough: it is for the app, but not for its build.
+        (Fits::Tight, About::Build) => ("", "little memory free to build it here".into()),
+        (Fits::No, About::Build) => ("bad", "too little memory free to build it here".into()),
+        (Fits::No, _) => ("bad", format!("{left} left")),
+        (Fits::Unknown | Fits::Tight, _) => ("", format!("{left} left")),
     };
     html! {
         a class=(format!("card stat {tone}")) href="/system#room" title=(a.new_app.why) {
             div.label { "Room for another app" }
             div.value { (word(a.new_app.fits).1) }
-            div.sub { (left.join(", ")) " left" }
+            div.sub { (sub) }
         }
     }
 }
 
 /// A question with its answer: a line while it fits, and a box with what to do once it does not.
-fn line(question: &str, v: &Verdict) -> Markup {
+fn line(question: &str, v: &Verdict, more: bool) -> Markup {
     let (variant, answer) = word(v.fits);
     html! {
         @if v.fits == Fits::No {
@@ -634,24 +691,24 @@ fn line(question: &str, v: &Verdict) -> Markup {
                 (icon("alert"))
                 div.alert-body {
                     strong { (question) " Probably not." } " " (v.why) " You can try all the same. What helps:"
-                    ul.plain { @for a in &v.advice { li { (a) "." } } }
+                    ul.plain { @for a in &v.advice { li { @for (i, part) in a.split('`').enumerate() { @if i % 2 == 1 { code { (part) } } @else { (part) } } "." } } }
                 }
             }
         } @else {
-            div.row.small { span { strong { (question) } " " (badge(variant, answer)) " " span.muted { (v.why) " " a href="/system#room" { "All numbers" } } } }
+            div.row.small { span { strong { (question) } " " (badge(variant, answer)) " " span.muted { (v.why) @if more { " " a href="/system#room" { "All numbers" } } } } }
         }
     }
 }
 
 /// Above the form for a new project.
 pub fn for_new_app(state: &AppState) -> Markup {
-    for_page(state).map_or(html! {}, |a| html! { div style="margin-bottom:16px;max-width:640px" { (line("Is there room for another app?", &a.new_app)) } })
+    for_page(state).map_or(html! {}, |a| html! { div style="margin-bottom:16px;max-width:640px" { (line("Is there room for another app?", &a.new_app, true)) } })
 }
 
 /// On a project's page, near the button that deploys it.
 pub fn for_project(state: &AppState, project: i64) -> Markup {
     let verdict = for_page(state).and_then(|a| a.projects.into_iter().find(|p| p.id == project)).map(|p| p.deploy);
-    verdict.map_or(html! {}, |v| line("Does the next deploy fit?", &v))
+    verdict.map_or(html! {}, |v| line("Does the next deploy fit?", &v, true))
 }
 
 /// A bar of parts that make up a whole, and what each is.
@@ -665,15 +722,6 @@ fn parts(title: &str, whole: u64, parts: &[(&str, &str, u64)]) -> Markup {
     }
 }
 
-/// How long something has been measured, where that is so short that it matters.
-fn measured_for(secs: i64) -> Option<String> {
-    match secs {
-        s if s < 3600 => Some(format!("measured for {} min", s / 60)),
-        s if s < 24 * 3600 => Some(format!("measured for {} h", s / 3600)),
-        _ => None,
-    }
-}
-
 /// The card on the system page, with all numbers.
 pub fn system_card(state: &AppState) -> Markup {
     let Some(a) = for_page(state) else { return alert("destructive", "What fits on this server could not be worked out. Rhino Serve's log says why") };
@@ -681,7 +729,7 @@ pub fn system_card(state: &AppState) -> Markup {
     html! {
         div #room {
             (card(Some("Will it fit?"), Some("What your apps, their builds and the system need, and what is left."), html! {
-                (line("Is there room for another app?", &a.new_app))
+                (line("Is there room for another app?", &a.new_app, false))
                 @if let Some(m) = &a.memory {
                     (parts("Memory, with every app at its highest", m.total, &[
                         ("System", "var(--muted-foreground)", m.system),
@@ -713,7 +761,9 @@ pub fn system_card(state: &AppState) -> Markup {
                         tbody { @for p in &a.projects { tr {
                             td { a.name href=(format!("/projects/{}", p.id)) { (p.name) } @if p.parent_id.is_some() { " " span.muted.small { "preview" } } }
                             td.num { @if p.running { (known(p.memory_now)) } @else { span.muted { "not running" } } }
-                            td.num { (known(p.memory_highest)) @if let Some(t) = p.memory_highest.and_then(|_| measured_for(p.measured_secs)) { div.muted.small.nowrap { (t) } } }
+                            td.num { (known(p.memory_highest)) 
+                                @if p.memory_guess { div.muted.small.nowrap { "counted as " (size(p.memory_counted)) " (a guess)" } }
+                                @else if p.measured_secs < 24 * 3600 { div.muted.small.nowrap { "measured for " (p.measured_secs / 3600) " h" } } }
                             td.num { @if let Some(limit) = p.memory_limit { (size(limit)) } @else { (badge("warning", "everything")) } }
                             td.num { (known(p.build_highest)) }
                             td.num { (known(p.disk.as_ref().map(Sizes::total))) }
@@ -783,21 +833,22 @@ mod tests {
         let cases: Vec<(&str, Numbers, Fits, Option<(Fits, &str)>)> = vec![
             ("1 GB, empty", server(960, 0, vec![]), Yes, None),
             ("1 GB, three apps: a first build is a guess", server(960, 0, several(3, 90, 120)), Tight, Some((Yes, "Building it needs about 250 MB, and 490 MB"))),
-            ("1 GB, five apps", server(960, 0, several(5, 90, 120)), No, Some((Tight, "only just enough"))),
+            ("1 GB, five apps: a build may fit or not", server(960, 0, several(5, 90, 120)), Tight, Some((Tight, "only just enough"))),
             ("the same with swap", server(960, 2048, several(5, 90, 120)), Tight, Some((Tight, "only just enough"))),
             ("1 GB, seven apps and swap", server(960, 2048, several(7, 90, 120)), Tight, Some((Tight, "only with swap"))),
             ("1 GB, much swap: no more than half the memory counts", server(960, 9999, several(12, 60, 120)), No, Some((Tight, "only with swap"))),
             ("2 GB, five apps", server(1960, 0, several(5, 120, 150)), Yes, Some((Yes, ""))),
             ("2 GB, twelve apps", server(1960, 0, several(12, 120, 150)), No, Some((Tight, "only just enough"))),
-            ("two versions of a big app do not fit side by side", server(960, 0, vec![app(1, 450, 500)]), No, Some((No, "next to the old one. It needs about 500 MB, and 310 MB"))),
+            ("1 GB, seven apps: not even a small build", server(960, 0, several(7, 90, 120)), No, Some((No, "needs about 250 MB, and 130 MB"))),
+            ("two versions of a big app do not fit side by side", server(960, 0, vec![app(1, 450, 500)]), Tight, Some((No, "next to the old one. It needs about 500 MB, and 310 MB"))),
             ("nothing to build here: only the app counts", with(|n| n.apps[0].builds = false), Tight, Some((Yes, "next to the old one. It needs about 120 MB, and 490 MB"))),
             ("a build never needs more than its limit", with(|n| n.apps[0].build_peak = Some(900 * MB)), Tight, Some((Tight, "about 480 MB"))),
             ("another build runs now, and is over when it is this one's turn", with(|n| { n.build_now = 300 * MB; n.memory.as_mut().unwrap().available -= 300 * MB }), Tight, Some((Yes, "490 MB of memory is free"))),
             ("a stopped app needs its memory for good, next to the others at their highest", with(|n| { n.apps[0].running = false; n.apps[0].now = None; n.apps[0].builds = false; n.apps[0].peak = Some((500 * MB, WEEK)); n.memory.as_mut().unwrap().available += 90 * MB }), Yes, Some((Tight, "about 500 MB of memory, and 520 MB is left"))),
-            ("measured for ten minutes: still a guess", with(|n| { n.apps[0].builds = false; n.apps[0].peak = Some((40 * MB, 600)); n.apps[0].now = Some(40 * MB) }), Tight, Some((Yes, "about 150 MB (a guess)"))),
-            ("but never more than its limit", with(|n| { n.apps[0].builds = false; n.apps[0].peak = None; n.apps[0].limit = Some(100 * MB) }), Tight, Some((Yes, "about 100 MB (a guess)"))),
+            ("measured for ten minutes: still a guess", with(|n| { n.apps[0].builds = false; n.apps[0].peak = Some((40 * MB, 600)); n.apps[0].now = Some(40 * MB) }), Tight, Some((Yes, "75 MB to 150 MB (a guess)"))),
+            ("but never more than its limit", with(|n| { n.apps[0].builds = false; n.apps[0].peak = None; n.apps[0].limit = Some(100 * MB) }), Tight, Some((Yes, "90 MB to 100 MB (a guess)"))),
             ("a full disk", with(|n| n.disk = Some((25 * GB, 500 * MB))), No, Some((No, "about 300 MB on the disk, and 500 MB is free"))),
-            ("an almost full disk", with(|n| n.disk = Some((25 * GB, 700 * MB))), No, Some((Tight, "three releases"))),
+            ("an almost full disk", with(|n| n.disk = Some((25 * GB, 700 * MB))), Tight, Some((Tight, "three releases"))),
             ("no memory known", with(|n| n.memory = None), Unknown, Some((Unknown, "could not be read"))),
             ("no memory known, and a full disk", with(|n| { n.memory = None; n.disk = Some((GB, 0)) }), No, Some((No, "on the disk"))),
             ("no disk known", with(|n| n.disk = None), Unknown, Some((Unknown, "disk could not be read"))),
@@ -835,7 +886,7 @@ mod tests {
         assert!(work_out(&n).notes[0].contains("1.5 GB, more than this server has. That is usual"), "limits are no reason to worry");
 
         let crowded = work_out(&server(960, 0, several(8, 90, 120))).new_app;
-        assert_eq!(crowded.fits, Fits::No);
+        assert_eq!((crowded.fits, crowded.about), (Fits::No, About::Build));
         let help = crowded.advice.join("\n");
         assert!(help.contains("upload the finished build") && help.contains("--swap 2G") && help.contains("more memory"), "{help}");
         let crowded = work_out(&server(960, 256, vec![App { builds: false, ..app(1, 100, 900) }, app(2, 500, 600)])).projects.remove(0).deploy;
@@ -867,11 +918,11 @@ mod tests {
         assert!(!log_of(&state, p, first).contains("fit"), "nothing to say about what is only tight");
         assert_eq!(state.db.memory_peaks(0).unwrap()[&build_scope(p)].0, 450 * MB as i64);
 
-        *runner.machine.lock().unwrap() = small_server(300);
+        *runner.machine.lock().unwrap() = small_server(150);
         let second = trigger(&state, p, "test").await.unwrap();
         assert_eq!(finished(&state, second).await.status, status::LIVE, "a warning never stops a deploy");
         let log = log_of(&state, p, second);
-        assert!(log.contains("may not fit on the server. Building it needs about 450 MB, and 300 MB of memory is free now.") && log.contains("upload the finished build"), "{log}");
+        assert!(log.contains("may not fit on the server. Building it needs about 450 MB, and 150 MB of memory is free now.") && log.contains("upload the finished build"), "{log}");
 
         // The pages and the API say the same.
         measure_folders(&state).await.unwrap();
