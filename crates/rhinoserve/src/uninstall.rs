@@ -138,6 +138,7 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
     if !problems.is_empty() {
         bail!("some things could not be removed:\n  {}\nThe program is still there: fix these and run `rhinoserve uninstall{}` again.", problems.join("\n  "), if args.delete_data { " --delete-data" } else { "" });
     }
+    remove_if_there(&sys.path(BIN).with_file_name(service::STAGED))?; // from an update that was cut short
     remove_if_there(&sys.path(BIN))?;
     say(goodbye(sys, args, &settings, &data_dir, key, &others));
     Ok(())

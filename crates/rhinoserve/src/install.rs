@@ -519,7 +519,9 @@ mod tests {
         let s = in_use();
         s.write("/rhinoserve.swap", "");
         s.write("/etc/fstab", "/rhinoserve.swap none swap sw,nofail 0 0\n");
+        s.write("/usr/local/bin/.rhinoserve.next", "from an update that was cut short");
         uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap();
+        assert!(!s.exists("/usr/local/bin/.rhinoserve.next"));
         assert!(!s.exists("/rhinoserve.swap") && s.read("/fstab-at-last-reload").is_empty(), "systemd makes a unit of the swap file until it reads the boot table again");
         for gone in [BIN, UNIT, "/etc/systemd/system/rhinoserve-caddy.service", OPT_DIR, "/srv/rhinoserve/previous", "/active/rhinoserve.service", "/active/rhinoserve-7.service", "/active/rhinoserve-caddy.service"] {
             assert!(!s.exists(gone), "{gone}");

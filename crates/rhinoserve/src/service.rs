@@ -140,6 +140,8 @@ pub fn recent_log(sys: &Sys) -> String {
 // folder's NAME says what state things are in. Changing it is a single rename, so a power cut leaves
 // one state or the other, never something in between that the next command could misread.
 
+/// The new program, next to the one it is going to replace.
+pub const STAGED: &str = ".rhinoserve.next";
 /// Being put together, or no longer needed. Always safe to delete.
 const PREPARING: &str = "preparing";
 /// What was there before a change that has begun to replace things and has not finished.
@@ -386,7 +388,7 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
         bail!("not enough disk space to keep a copy of the program and the database: {} needed in {}, {} free. Nothing was changed.", human(need), settings.data_dir().display(), human(free));
     }
     make_dir(&preparing, 0o700)?;
-    let staged = bin.with_file_name(".rhinoserve.next");
+    let staged = bin.with_file_name(STAGED);
     copy_file(binary, &staged, 0o755)?;
     if let Some(unit) = &old_unit {
         copy_file(&bin, &preparing.join("rhinoserve"), 0o755)?;
