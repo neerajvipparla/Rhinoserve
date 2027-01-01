@@ -25,10 +25,11 @@ for tool in jq "$SSHD"; do command -v "$tool" >/dev/null || { echo "skipped: $to
 PORT="${PORT:-18430}"
 PPORT="${PPORT:-19430}"
 SSHPORT="${SSHPORT:-18832}"
+WEBPORT="${WEBPORT:-18833}"
 BASE="http://127.0.0.1:$PORT"
 JAR="$WORK/cookies.txt"
 ME=$(id -un)
-SERVER_PID="" SSHD_PID="" LOOK_PID="" OWN_SSH=""
+SERVER_PID="" SSHD_PID="" LOOK_PID="" WEB_PID="" WATCH_PID="" OWN_SSH="" OWN_GIT=""
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 FAILED=0
@@ -61,9 +62,10 @@ clean_machine() {
   rm -rf "$DATA" "$FULL"
 }
 cleanup() {
-  for pid in $SERVER_PID $SSHD_PID $LOOK_PID; do kill "$pid" 2>/dev/null || true; done
+  for pid in $SERVER_PID $SSHD_PID $LOOK_PID $WEB_PID $WATCH_PID; do kill "$pid" 2>/dev/null || true; done
   [ -z "$SERVER_PID" ] || wait "$SERVER_PID" 2>/dev/null || true
   [ -z "$OWN_SSH" ] || rm -f "$HOME/.ssh/config" "$HOME/.ssh/rhinoserve-e2e" "$HOME/.ssh/rhinoserve-e2e.pub"
+  [ -z "$OWN_GIT" ] || { rm -f "$HOME/.git-credentials" "$HOME/rhinoserve-e2e-credentials"; git config --system --unset-all credential.helper || true; }
   clean_machine
   rm -rf "$WORK"
 }
@@ -105,8 +107,9 @@ count_deploys() { api "/api/v1/projects/$1" | json "len(d['deploys'])"; }
 nothing_left() { [ -z "$(ls -A "$DATA/uploads" "$DATA/fetch" 2>/dev/null | grep -v ':$' | grep -v '^$')" ]; }
 
 start_server() { # data-dir
+  # Without HOME, as systemd starts services of root's that do not ask for it.
   # shellcheck disable=SC2086
-  (RHINOSERVE_BUILD_MEMORY_MB=256 exec "$BIN" --data-dir "$1" serve $DEV --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --dashboard-host dash.localhost --poll-interval 0 --no-repos-dir \
+  ([ "$MODE" != system ] || unset HOME; RHINOSERVE_BUILD_MEMORY_MB=384 exec "$BIN" --data-dir "$1" serve $DEV --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --dashboard-host dash.localhost --poll-interval 0 --no-repos-dir \
     >>"$WORK/server.log" 2>&1) &
   SERVER_PID=$!
   soon curl -sf -o /dev/null "$BASE/healthz" || fail "the server did not start"
@@ -142,7 +145,7 @@ allow() { # key command: the key may do this and nothing else
   echo "restrict,command=\"$2\" $1" >>"$WORK/authorized_keys"
 }
 
-for port in "$PORT" "$PPORT" "$SSHPORT"; do ! nc -z 127.0.0.1 "$port" 2>/dev/null || { echo "port $port is in use"; exit 1; }; done
+for port in "$PORT" "$PPORT" "$SSHPORT" "$WEBPORT"; do ! nc -z 127.0.0.1 "$port" 2>/dev/null || { echo "port $port is in use"; exit 1; }; done
 [ "$MODE" != system ] || mkdir -p /run/sshd
 ssh-keygen -q -t ed25519 -N '' -f "$WORK/hostkey"; ssh-keygen -q -t ed25519 -N '' -f "$WORK/otherhostkey"
 touch "$WORK/authorized_keys" "$WORK/sshd.log"
@@ -240,7 +243,7 @@ S=$(create slow "$URL"); source_form "$S" create-key >/dev/null
 allow "$(public_key "$S")" "sleep $SLOW; git-upload-pack '$WORK/private'"
 echo 4 >"$WORK/private/seconds"; commit "$WORK/private" "Look for four seconds"
 source_form "$S" check >"$WORK/slow.code" & LOOK_PID=$!
-key_in_use() { if [ "$MODE" = system ]; then ls /run/credentials/rhinoserve-fetch-*/key; else ls "$DATA"/fetch/*/key* "$DATA"/env/fetch-*.key; fi >/dev/null 2>&1; }
+key_in_use() { if [ "$MODE" = system ]; then ls /run/credentials/rhinoserve-fetch-*/key; else ls "$DATA"/fetch/*/key; fi >/dev/null 2>&1; }
 if [ "$MODE" = system ]; then
   check "(precondition) another project's key is in use" soon key_in_use
   UNIT=$(systemctl list-units --plain --no-legend 'rhinoserve-fetch-*' | awk '{print $1; exit}')
@@ -251,7 +254,7 @@ if [ "$MODE" = system ]; then
   check "a fetch does not run as root" [ "${FETCH_UID:-0}" != 0 ]
   check "nor as a user that exists at other times" [ "$(shows DynamicUser)" = yes ]
   check "nor with any special right" [ "$(awk '/^Cap(Eff|Bnd|Prm)/{print $2}' "/proc/$PID/status" | sort -u)" = 0000000000000000 ]
-  check "its memory is limited" [ "$(shows MemoryMax)" = $((256 << 20)) ]
+  check "a look may use less memory than a build" [ "$(shows MemoryMax)" = $((256 << 20)) ]
   check "its time is limited" [ "$(shows TimeoutStartUSec)" != infinity ]
   # As root the same search finds the key, so it looks in the right places.
   ROOT_FOUND=$(cd "$WORK/private" && LOOK_IN="$DATA/env:$DATA/fetch:/run/credentials" PYTHONDONTWRITEBYTECODE=1 python3 -c 'import look; print("\n".join(look.search()))' | grep -v '/decoy$' || true)
@@ -278,6 +281,23 @@ check "the slow fetch itself worked" [ "$(cat "$WORK/slow.code")" = 200 ]
 check "no key is left behind" [ "$(ls "$DATA"/env 2>/dev/null | grep -c fetch)" = 0 ]
 check "no folder is left behind" nothing_left
 echo 0 >"$WORK/private/seconds"
+
+echo "a server that is killed during a fetch"
+source_form "$S" check >/dev/null & LOOK_PID=$!
+check "(precondition) a key is in use" soon key_in_use
+stop_server KILL
+wait "$LOOK_PID" || true; LOOK_PID=""
+check "(precondition) the key is still there" key_in_use
+[ "$MODE" != system ] || check "(precondition) also where the server keeps it" eval 'ls "$DATA"/env/fetch-*.key >/dev/null'
+fetch_units() { systemctl list-units --all --plain --no-legend 'rhinoserve-fetch-*' | grep .; }
+[ "$MODE" != system ] || check "(precondition) and the fetch still runs" fetch_units
+start_server "$DATA"
+check "the next start deletes its folder" soon nothing_left
+check "and the key" [ "$(ls "$DATA/env" 2>/dev/null | grep -c fetch)" = 0 ]
+if [ "$MODE" = system ]; then
+  check "and ends it" eval '! fetch_units'
+  check "and systemd has no copy of the key either" [ -z "$(ls -d /run/credentials/rhinoserve-fetch-* 2>/dev/null)" ]
+fi
 
 echo "a changed host key"
 stop_sshd; start_sshd "$WORK/otherhostkey"
@@ -306,14 +326,55 @@ if [ "$MODE" = system ] && [ ! -e "$HOME/.ssh/config" ]; then
   OWN_SSH=1; mkdir -p -m 700 "$HOME/.ssh"
   ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/rhinoserve-e2e"
   printf 'Host e2e-alias\n  HostName 127.0.0.1\n  Port %s\n  IdentityFile ~/.ssh/rhinoserve-e2e\n' "$SSHPORT" >"$HOME/.ssh/config"
-  allow "$(cat "$HOME/.ssh/rhinoserve-e2e.pub")" "git-upload-pack '$WORK/private'"
+  allow "$(cat "$HOME/.ssh/rhinoserve-e2e.pub")" "sleep 3; git-upload-pack '$WORK/private'"
   O=$(create own "ssh://$ME@e2e-alias$WORK/private")
+  source_form "$O" check >"$WORK/slow.code" & LOOK_PID=$!
+  running() { UNIT=$(systemctl list-units --plain --no-legend 'rhinoserve-fetch-*' | awk '{print $1; exit}'); [ -n "$UNIT" ]; }
+  soon running || say_failed "(precondition) a fetch with root's keys is running"
+  SOCKETS=$(shows RestrictAddressFamilies)
+  check "a fetch as root has the network and no local sockets: $SOCKETS" eval 'has AF_INET <<<"$SOCKETS" && ! has AF_UNIX <<<"$SOCKETS"'
+  wait "$LOOK_PID" || true; LOOK_PID=""
+  check "it has access all the same" [ "$(cat "$WORK/slow.code")" = 200 ]
+  if getent ahosts github.com >/dev/null; then
+    check "and names are found without local sockets" systemd-run --quiet --wait -p "RestrictAddressFamilies=$SOCKETS" getent ahosts github.com
+  fi
   D=$(deploy "$O"); goes_live "$D"
   check "a repository that uses root's keys and names keeps working" [ "$(via own /)" = "second page" ]
 fi
 
+if [ "$MODE" = system ] && [ ! -e "$HOME/.git-credentials" ] && ! git config --system credential.helper >/dev/null; then
+  echo "the server's own Git credentials"
+  git clone -q --bare "$WORK/private" "$WORK/web.git" && git -C "$WORK/web.git" update-server-info
+  cat >"$WORK/web.py" <<'PY'
+# Files behind a password.
+import base64, functools, http.server, sys
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Authorization") == "Basic " + base64.b64encode(b"bob:s3cret").decode(): return super().do_GET()
+        self.send_response(401); self.send_header("WWW-Authenticate", 'Basic realm="x"'); self.end_headers()
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), functools.partial(H, directory=sys.argv[2])).serve_forever()
+PY
+  python3 "$WORK/web.py" "$WEBPORT" "$WORK" & WEB_PID=$!
+  soon nc -z 127.0.0.1 "$WEBPORT" || say_failed "(precondition) the web server answers"
+  W=$(create web "http://127.0.0.1:$WEBPORT/web.git")
+  check "without them a repository behind a password cannot be read" [ "$(source_form "$W" check)" = 400 ]
+  told "and it says so" "asks for a password"
+  OWN_GIT=1
+  (umask 077; echo "http://bob:s3cret@127.0.0.1:$WEBPORT" >"$HOME/.git-credentials")
+  git config --system credential.helper store
+  D=$(deploy "$W"); goes_live "$D"
+  check "with them it goes live" [ "$(via web /)" = "second page" ]
+  check "and the password is not in the log" [ "$(log_of "$D" | grep -c s3cret)" = 0 ]
+  # Where they are is known from the settings for the whole machine alone.
+  mv "$HOME/.git-credentials" "$HOME/rhinoserve-e2e-credentials"
+  git config --system credential.helper "store --file=$HOME/rhinoserve-e2e-credentials"
+  check "also when only /etc/gitconfig says where they are" [ "$(source_form "$W" check)" = 200 ]
+  kill "$WEB_PID"; WEB_PID=""
+fi
+
 echo "hostile repositories"
-for bad in "ext::sh -c touch% $WORK/pwned" "--upload-pack=touch $WORK/pwned" "fd::17" "-oProxyCommand=touch"; do
+for bad in "git@[127.0.0.1:$SSHPORT]:x" "ext::sh -c touch% $WORK/pwned" "--upload-pack=touch $WORK/pwned" "fd::17" "-oProxyCommand=touch"; do
   check "the address '${bad:0:16}...' is refused" [ "$(source_form "$P" address --data-urlencode "repo_url=$bad")" = 400 ]
 done
 for bad in "--upload-pack=touch" "-x" "a b" 'a$(id)' "../x"; do
@@ -523,6 +584,23 @@ check "nothing of them is left" nothing_left
 check "what was live still is" [ "$(via uploads /which)" = "$STILL" ]
 
 if [ "$MODE" = system ]; then
+  echo "an archive that needs more memory than there is"
+  cat >"$WORK/name.py" <<'PY'
+# A file whose name is 1 GB long. Whoever unpacks it has to hold the name in memory.
+import io, sys, tarfile
+class Name(io.RawIOBase):
+    def read(self, n=-1): return b"a" * n
+with tarfile.open(sys.argv[1], "w:gz", compresslevel=1, format=tarfile.GNU_FORMAT) as t:
+    name = tarfile.TarInfo("././@LongLink"); name.type, name.size = tarfile.GNUTYPE_LONGNAME, 1 << 30
+    t.addfile(name, Name()); t.addfile(tarfile.TarInfo("x"))
+PY
+  python3 "$WORK/name.py" "$WORK/bad/memory.tar.gz"
+  (while sleep 0.1; do curl -sf -m 2 -o /dev/null "$BASE/healthz" || echo away >>"$WORK/away"; done) & WATCH_PID=$!
+  refused memory "ran out of memory"
+  kill "$WATCH_PID"; WATCH_PID=""
+  check "the server answers all the while" [ ! -e "$WORK/away" ]
+  check "nothing of it is left" nothing_left
+
   echo "a large upload, and a full disk"
   head -c 300000000 /dev/urandom >"$WORK/rust-app/noise"; tar -cf - -C "$WORK/rust-app" . | gzip -1 >"$WORK/large.tar.gz"; rm "$WORK/rust-app/noise"
   echo 5 >"/proc/$SERVER_PID/clear_refs"; peak() { awk '/^VmHWM/{print int($2/1024)}' "/proc/$SERVER_PID/status"; }
