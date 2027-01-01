@@ -83,12 +83,12 @@ On a server with systemd and D-Bus (Ubuntu 24.04 and 26.04, Debian 12 and 13), a
 
 ```sh
 sudo target/release/rhinoserve install   # from a build for Linux; asks about swap if the server has none
-sudo rhinoserve init --username admin
 ```
 
 `install` puts the program in `/usr/local/bin`, sets up a systemd service that starts with the server,
-and says what to do next. Run it again at any time: it repairs what is missing and leaves your data,
-your settings and a healthy service alone. Once there is a published release, this does the same
+and prints a private link that makes your account and sets up the rest in the browser. It works once,
+for an hour; `sudo rhinoserve setup-link` prints a new one. Run `install` again at any time: it repairs
+what is missing and leaves your data, your settings and a healthy service alone. Once there is a published release, this does the same
 without building anything:
 
 ```sh

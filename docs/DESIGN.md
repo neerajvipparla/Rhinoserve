@@ -207,8 +207,9 @@ processes, unresponsive sites, high CPU/memory, nearly full disk; email and sign
 - Username + password (argon2id), optional TOTP, session cookie (`HttpOnly`, `Secure`,
   `SameSite=Lax`), CSRF token on mutating requests, login rate limiting.
 - API tokens (hashed in DB) for the CLI.
-- First run: `rhinoserve setup-link` prints a private link to the setup in the browser. It works once, for
-  an hour, and only while there is no account. The code is in the part of the address after `#`, which
+- First run: `rhinoserve install` prints a private link to the setup in the browser, if its output goes to a
+  terminal; `rhinoserve setup-link` prints a new one. It works once, for an hour, and only while there is no
+  account. The code is in the part of the address after `#`, which
   browsers do not send, so it is in no log and no `Referer`. `rhinoserve init` makes the account without a browser.
 - Variables are encrypted with a key stored in `/etc/rhinoserve/secret.key` (mode 0600).
 - Webhooks are verified with `X-Hub-Signature-256`.
