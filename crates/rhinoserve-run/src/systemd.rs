@@ -21,8 +21,8 @@
 //! passwd parsing) are unit-tested everywhere; the rest is exercised by `scripts/smoke.sh` and
 //! `scripts/e2e/engine.sh` on a real systemd.
 
-use crate::exec::{append_log, lchown};
-use crate::{BuildStep, Runner, Sandbox, StartSpec, Started, StepEnd};
+use crate::exec::{append_log, hand_over, lchown};
+use crate::{BuildStep, Runner, Sandbox, StartSpec, Started, StepEnd, ToolStep};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rhinoserve_core::models::RunKind;
@@ -38,7 +38,7 @@ const STOP_TIMEOUT_SECS: u64 = 15;
 const CTL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `PATH` in every unit, unless the project sets its own. Units never see rhinoserve's environment.
-const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Hardening applied to every unit, apps and builds alike. Deliberately conservative: `MemoryDenyWriteExecute` is
 /// absent because JIT runtimes (Node, the JVM) need writable+executable memory, and
@@ -90,6 +90,14 @@ const APP_HARDENING: &[&str] = &["ProcSubset=pid", "RestrictAddressFamilies=AF_I
 /// On top of [`HARDENING`] for builds. Build tools size themselves from `/proc/cpuinfo` and
 /// `/proc/meminfo`, which `ProcSubset=pid` hides, and list network interfaces through netlink.
 const BUILD_HARDENING: &[&str] = &["RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK"];
+
+/// Node.js, Python and Go for the apps that need them. Outside the data directory: it is no data,
+/// and like Caddy it can be downloaded again.
+const TOOLS_DIR: &str = "/opt/rhinoserve/tools";
+/// Installs them. No app runs as this user and no app can write to what it owns.
+const TOOLS_USER: &str = "rhinoserve-tools";
+/// Plenty for unpacking an archive.
+const TOOLS_MEMORY_MB: u32 = 512;
 
 pub struct SystemdRunner {
     root: PathBuf,
@@ -199,12 +207,36 @@ impl SystemdRunner {
     }
 
     fn sandbox_for(&self, project: i64) -> Result<Sandbox> {
-        let user = project_user(project);
-        let passwd = std::fs::read_to_string("/etc/passwd")?;
-        let (uid, gid) = parse_passwd(&passwd, &user)
-            .with_context(|| format!("user {user} does not exist; the project was not prepared"))?;
-        Ok(Sandbox { user, uid, gid, home: self.project_dir(project).join("home") })
+        account(project_user(project), self.project_dir(project).join("home"))
     }
+}
+
+fn account(user: String, home: PathBuf) -> Result<Sandbox> {
+    let passwd = std::fs::read_to_string("/etc/passwd")?;
+    let (uid, gid) = parse_passwd(&passwd, &user)
+        .with_context(|| format!("user {user} does not exist; the project was not prepared"))?;
+    Ok(Sandbox { user, uid, gid, home })
+}
+
+/// Make a user that units can run as and nobody can log in as, if there is none yet.
+async fn ensure_user(user: &str, home: &Path) -> Result<()> {
+    let passwd = std::fs::read_to_string("/etc/passwd")?;
+    if parse_passwd(&passwd, user).is_none() {
+        let home = home.to_string_lossy();
+        let args = ["--system", "--user-group", "--no-create-home", "--home-dir", &home, "--shell", "/usr/sbin/nologin", user];
+        let out = ctl("useradd", &args).await?;
+        if !out.status.success() {
+            bail!("creating user {user}: {}", stderr_of(&out));
+        }
+    }
+    // Builds can write an SSH key to log in with into the home, and a login makes logind start the
+    // user's own systemd, outside every limit. PAM turns an expired account away. Units that
+    // systemd starts for rhinoserve do not ask PAM. Every time, for users made by older versions.
+    let out = ctl("usermod", &["--expiredate", "1", user]).await?;
+    if !out.status.success() {
+        bail!("closing the account {user} for logins: {}", stderr_of(&out));
+    }
+    Ok(())
 }
 
 /// `name:x:uid:gid:...` -> (uid, gid)
@@ -367,13 +399,12 @@ pub fn app_args(spec: &StartSpec, port: u16, sb: &Sandbox, env_file: &Path, exe:
     .args()
 }
 
-/// The `systemd-run` argument list for one build step.
-pub fn build_args(step: &BuildStep, sb: &Sandbox, env_file: &Path, memory_mb: Option<u32>) -> Vec<String> {
-    let tmp = sb.home.join("tmp");
-    let mut props = vec![
+/// For a unit that runs once while we wait for it: a build step, or the tool installer.
+fn run_once_props(timeout: Duration, tmp: &Path) -> Vec<String> {
+    vec![
         "Type=oneshot".to_string(),
         // 0 would mean no limit at all.
-        format!("TimeoutStartSec={}", step.timeout.as_secs().max(1)),
+        format!("TimeoutStartSec={}", timeout.as_secs().max(1)),
         // A build has nothing to tidy up, so when it ends or is stopped the rest goes at once.
         "KillSignal=SIGKILL".to_string(),
         "TimeoutStopSec=10".to_string(),
@@ -382,7 +413,35 @@ pub fn build_args(step: &BuildStep, sb: &Sandbox, env_file: &Path, memory_mb: Op
         "OOMScoreAdjust=500".to_string(),
         format!("Environment=TMPDIR={}", tmp.display()),
         "Environment=TERM=dumb".to_string(),
-    ];
+    ]
+}
+
+/// The `systemd-run` argument list for one run of the tool installer.
+pub fn tool_args(step: &ToolStep, sb: &Sandbox, env_file: &Path) -> Vec<String> {
+    let mut props = run_once_props(step.timeout, &sb.home.join("tmp"));
+    props.extend(BUILD_HARDENING.iter().map(|p| p.to_string()));
+    // After the sandbox's own: every app has to be able to read and run what this installs.
+    props.push("UMask=0022".into());
+    Unit {
+        name: build_unit_name(step.deploy),
+        description: format!("rhinoserve tools for deploy {}", step.deploy),
+        sandbox: sb,
+        cwd: Path::new("/"),
+        env_file,
+        log: &step.log,
+        memory_mb: Some(TOOLS_MEMORY_MB),
+        writable: &[&step.dir],
+        flags: &["--wait"],
+        props,
+        command: step.command.clone(),
+    }
+    .args()
+}
+
+/// The `systemd-run` argument list for one build step.
+pub fn build_args(step: &BuildStep, sb: &Sandbox, env_file: &Path, memory_mb: Option<u32>) -> Vec<String> {
+    let tmp = sb.home.join("tmp");
+    let mut props = run_once_props(step.timeout, &tmp);
     // `/tmp` can be a small RAM disk. Emptied and created by the project's user, not by root: the
     // home belongs to that user, who could have put a link there.
     if step.first {
@@ -469,6 +528,17 @@ async fn output_of(mut cmd: Command, program: &str) -> Result<Output> {
         .await
         .map_err(|_| anyhow::anyhow!("`{program}` timed out"))?
         .with_context(|| format!("running `{program}`"))
+}
+
+async fn run_build_unit(deploy: i64, args: &[String], env_file: &Path, timeout: Duration) -> Result<StepEnd> {
+    let end = run_to_end(&build_unit_name(deploy), args, timeout).await;
+    let _ = std::fs::remove_file(env_file);
+    if !matches!(end, Ok(StepEnd::Success)) && machine_is_stopping().await {
+        // Not the build's fault, and the next one would end the same way. Rhino Serve is about to be
+        // told to stop as well; the next start sorts it out.
+        std::future::pending::<()>().await;
+    }
+    end
 }
 
 /// Stop the units with this name or pattern and make sure that they did stop.
@@ -578,16 +648,22 @@ impl Runner for SystemdRunner {
         let sb = self.sandbox_for(step.project)?;
         let env_file = self.write_env_file(&build_env_name(step.deploy), &step.env, None)?;
         let args = build_args(&step, &sb, &env_file, self.build_memory_mb);
-        let end = run_to_end(&build_unit_name(step.deploy), &args, step.timeout).await;
-        let _ = std::fs::remove_file(&env_file);
-        if !matches!(end, Ok(StepEnd::Success)) && machine_is_stopping().await {
-            // Not the build's fault, and the next one would end the same way. Rhino Serve is about to be
-            // told to stop as well; the next start sorts it out.
-            std::future::pending::<()>().await;
-        }
-        end
+        run_build_unit(step.deploy, &args, &env_file, step.timeout).await
     }
 
+    fn tools_dir(&self) -> Option<PathBuf> {
+        Some(TOOLS_DIR.into())
+    }
+
+    async fn run_tool_step(&self, step: ToolStep) -> Result<StepEnd> {
+        let home = step.dir.join("work");
+        ensure_user(TOOLS_USER, Path::new("/nonexistent")).await?;
+        let sb = account(TOOLS_USER.into(), home.clone())?;
+        std::fs::create_dir_all(home.join("tmp"))?;
+        hand_over(&step.dir, sb.uid, sb.gid)?;
+        let env_file = self.write_env_file(&build_env_name(step.deploy), &step.env, None)?;
+        run_build_unit(step.deploy, &tool_args(&step, &sb, &env_file), &env_file, step.timeout).await
+    }
     async fn stop_build(&self, deploy: i64) -> Result<()> {
         // The file goes first. Without it a start request still on its way to systemd fails, so
         // the build either is there to be stopped or never runs.
@@ -652,34 +728,7 @@ impl Runner for SystemdRunner {
         let user = project_user(project);
         let pdir = self.project_dir(project);
         let home = pdir.join("home");
-        let passwd = std::fs::read_to_string("/etc/passwd")?;
-        if parse_passwd(&passwd, &user).is_none() {
-            std::fs::create_dir_all(&pdir)?;
-            let out = ctl(
-                "useradd",
-                &[
-                    "--system",
-                    "--user-group",
-                    "--no-create-home",
-                    "--home-dir",
-                    &home.to_string_lossy(),
-                    "--shell",
-                    "/usr/sbin/nologin",
-                    &user,
-                ],
-            )
-            .await?;
-            if !out.status.success() {
-                bail!("creating user {user}: {}", stderr_of(&out));
-            }
-        }
-        // Builds can write an SSH key to log in with into the home, and a login makes logind start the
-        // user's own systemd, outside every limit. PAM turns an expired account away. Units that
-        // systemd starts for rhinoserve do not ask PAM. Every time, for users made by older versions.
-        let out = ctl("usermod", &["--expiredate", "1", &user]).await?;
-        if !out.status.success() {
-            bail!("closing the account {user} for logins: {}", stderr_of(&out));
-        }
+        ensure_user(&user, &home).await?;
         let sb = self.sandbox_for(project)?;
         // Traverse-only for everyone, so the project user can reach its own subdirectories
         // without being able to list the others.
@@ -886,6 +935,27 @@ mod tests {
         let unlimited = build_args(&BuildStep { timeout: Duration::from_millis(3), ..step("x") }, &sandbox(), Path::new("/e"), None);
         assert!(!unlimited.iter().any(|a| a.starts_with("Memory")));
         assert!(unlimited.contains(&"TimeoutStartSec=1".to_string()), "0 would switch the time limit off");
+    }
+
+    #[test]
+    fn the_tool_installer_runs_sandboxed_as_its_own_user_and_writes_to_one_folder() {
+        let step = ToolStep {
+            deploy: 7,
+            dir: "/opt/t/node-1".into(),
+            command: vec!["/opt/t/mise".into(), "install-into".into(), "node@$(id)".into()],
+            env: vec![],
+            log: "/b.log".into(),
+            timeout: Duration::from_secs(60),
+        };
+        let sb = Sandbox { user: TOOLS_USER.into(), uid: 1, gid: 1, home: "/opt/t/node-1/work".into() };
+        let args = tool_args(&step, &sb, Path::new("/env"));
+        let p = props(&args);
+        assert!(p.contains(&"User=rhinoserve-tools") && p.contains(&"ReadWritePaths=/opt/t/node-1"), "{p:?}");
+        assert!(HARDENING.iter().all(|h| p.contains(h)));
+        assert!(p.contains(&"MemoryMax=512M") && p.contains(&"TimeoutStartSec=60") && p.contains(&"Environment=TMPDIR=/opt/t/node-1/work/tmp"));
+        assert_eq!(p.iter().rfind(|p| p.starts_with("UMask=")), Some(&"UMask=0022"), "the last one counts");
+        assert!(args.contains(&"--unit=rhinoserve-build-7".to_string()), "stopped like any other step");
+        assert_eq!(command(&args), ["/opt/t/mise", "install-into", "node@$$(id)"], "no shell");
     }
 
     #[test]

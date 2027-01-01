@@ -97,9 +97,9 @@ keep = ["uploads"]                # persisted across releases
 ```
 
 Detection order for v1: Rust (`Cargo.toml`), Go (`go.mod`), Node (`package.json` + lockfile),
-Python (`pyproject.toml`/`requirements.txt`), static (`index.html`). Toolchain versions come
-from `rust-toolchain.toml`, `.nvmrc`, `go.mod`, `.python-version`, installed on demand with `mise`
-(optional dependency; clear error if missing).
+Python (`uv.lock`, `poetry.lock`, `requirements.txt`, `pyproject.toml`), static (`index.html`). The versions of
+Node.js, Python and Go come from the repo's own files and are installed on demand (see "Tools for apps"). Rust is
+not: compiling it takes more memory than these servers have, so build it elsewhere.
 
 ## Runtime and isolation
 
@@ -269,7 +269,16 @@ Where the code differs from, or narrows, the design above:
   are failed with a message (whatever still runs for them is stopped first); queued ones run again.
 - **`rhinoserve.toml`:** only `app.start`, `app.health`, `app.memory`, `build.install`, `build.commands`,
   `static.dir`, `static.spa`. Designed-but-unbuilt keys log a warning in the build log; unknown
-  keys warn too. Toolchains must already be on `PATH` (no `mise` yet).
+  keys warn too.
+- **Tools for apps** (`tools.rs`; versions and ranges in `rhinoserve-build`): Rhino Serve reads the version from the
+  repo and passes it to a pinned `mise` as an argument. mise never sees the repo, because its configuration can
+  name commands to run, and gets `MISE_NO_CONFIG=1`. It runs in the deploy's build unit as `rhinoserve-tools`, with the
+  builds' sandbox, 512 MB, and one writable folder: `/opt/rhinoserve/tools/<tool>-<version>`. That folder is
+  closed until root takes it over and opens it as the very last step, so "root's and open" means complete.
+  `Plan::path` lists a release's folders and goes in front of `PATH` for its build and for every start; what no
+  startable or unfinished deploy and no project's newest one lists is deleted after each deploy. One installation at
+  a time. The default Node.js is 24 rather than 26, because 25 and later need `libatomic1`, which Debian 12 and Ubuntu 24.04 do not have
+  (Rhino Serve installs it with apt when a repo asks for those). Corepack is not used: Node.js 26 comes without it.
 - **Auth:** argon2id passwords; session token is 32 random bytes in an `HttpOnly; SameSite=Lax`
   cookie with only its SHA-256 stored; `Secure` with `--secure-cookies`, or when the sign-in came
   over HTTPS according to a proxy on this machine (not merely because HTTPS is on: an owner fixing
@@ -396,8 +405,8 @@ Where the code differs from, or narrows, the design above:
     `scripts/e2e/engine.sh` tries every socket a build can find.
   - One system user per project, `sv-<project id>`, created on first deploy and removed when the
     project is deleted. Builds and the app both run as it. Builds start from a cleared
-    environment (`PATH`, `HOME`, `TMPDIR`, project variables). Toolchains must be on the system `PATH` (per-user installs such as nvm are
-    not visible to the project user).
+    environment (`PATH`, `HOME`, `TMPDIR`, project variables). A Node.js or Go of the server's own is used when it is on
+    the system `PATH` and fits (per-user installs such as nvm are not visible to the project user).
   - Unit hardening: `NoNewPrivileges`, `ProtectSystem=strict` (writable only: the release and the
     project home), `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible`, kernel and
     cgroup protections, no capabilities, `RestrictNamespaces`, `RestrictAddressFamilies`,
@@ -418,7 +427,8 @@ Where the code differs from, or narrows, the design above:
   - Static sites run `rhinoserve static-server` (hidden subcommand) as a unit under the project user,
     so a symlink in a repo cannot make root serve `/etc/shadow`.
   - Untrusted repo content: `package.json`, `Cargo.toml` and `rhinoserve.toml` are read through
-    `read_regular`, which refuses symlinks (a TOML error would otherwise echo the target file);
+    `read_regular`, which refuses symlinks, also as a folder in the path if it leads out of the release (a TOML
+    error would otherwise echo the target file), and files over 4 MB;
     a release is extracted and read while only root can enter its directory, and then handed to the
     project user from the inside out, top directory last, without following symlinks. Root does not
     walk or read it again: the user may have processes that swap a directory for a link meanwhile.
@@ -836,4 +846,4 @@ Where the code differs from, or narrows, the design above:
 4. **Triggers (done):** GitHub webhook + polling, branch auto-deploy, previews.
 5. **Observability (done):** log streaming, metrics, uptime, alerts, audit log.
 6. **TLS + hardening:** ACME, encrypted variables, rate limits, `rhinoserve install` (unit + user + dirs).
-7. **Later:** workers/cron, Python stack, multi-server agent mode, services.
+7. **Later:** workers/cron, multi-server agent mode, services.
