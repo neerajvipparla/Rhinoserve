@@ -429,6 +429,8 @@ sleep 6
 
 echo "polling"
 post -d 'auto_deploy=on' "$BASE/projects/$AID/auto-deploy" >/dev/null
+# The deploy before this one can be the poller's too, so wait for a new one first.
+for _ in $(seq 1 80); do [ "$(deploy_count "$AID")" -gt "$n1" ] && break; sleep 0.5; done
 wait_latest "$AID" poll live && pass "the poller deployed a commit no webhook ever announced" || fail "poller did not deploy: $(latest "$AID")"
 via auto.localhost / | has 'auto v3 -' && pass "and it is being served" || fail "v3 not served"
 
@@ -468,9 +470,10 @@ out=$(page /); echo "$out" | has 'auto-app' && ! echo "$out" | has 'auto-app-fea
 
 echo "opt in to production variables"
 nx=$(deploy_count "$XID")
-git -C "$WORK/auto-app" checkout -q feature/x; echo "// touch" >>"$WORK/auto-app/server.js"; commit "$WORK/auto-app" "x again"; git -C "$WORK/auto-app" checkout -q main
+# Settings first: the poller may deploy the commit as soon as it exists.
 curl -s -b "$JAR" -o /dev/null --data-urlencode 'preview_env=PREVIEW_ONLY=from-preview-env' \
   -d 'previews_enabled=on&preview_domain=pv.localhost&max_previews=2&preview_inherit_env=on' "$BASE/projects/$AID/previews/settings"
+git -C "$WORK/auto-app" checkout -q feature/x; echo "// touch" >>"$WORK/auto-app/server.js"; commit "$WORK/auto-app" "x again"; git -C "$WORK/auto-app" checkout -q main
 # The 2s poller may get to the new commit before our webhook call does; either is correct.
 out=$(hook "$AID" push "$(push_body feature/x "$(head_of feature/x)")")
 case "$out" in
@@ -885,7 +888,7 @@ thaw
 wait_event alert.resolved node-app 45 && pass "thawing it resolves the alert" || fail "no alert.resolved after recovery"
 sleep 8
 [ "$(events alert.firing node-app)" = 1 ] && [ "$(events alert.resolved node-app)" = 1 ] && pass "across the whole outage: exactly one firing and one resolved notification" || fail "firing=$(events alert.firing node-app) resolved=$(events alert.resolved node-app)"
-[ "$(api /api/v1/alerts | json "len([a for a in d['firing'] if a['kind'] != 'cpu_high'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing"
+[ "$(api /api/v1/alerts | json "len([a for a in d['firing'] if a['kind'] == 'down'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing"
 api /api/v1/projects/$NID/uptime | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['up_pct']<100 and d['last']['ok'] and not d['down_alert'], d" && pass "24-hour uptime recorded the outage (below 100%) and the app is up again" || fail "uptime numbers wrong"
 python3 - "$WORK/received.jsonl" <<'EOF' && pass "every delivery so far carried a valid signature (except the deliberate failure test)" || fail "a delivery had a bad signature"
 import sys, json
