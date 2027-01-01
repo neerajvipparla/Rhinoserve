@@ -479,14 +479,19 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_webhook_address_or_key_stops_only_the_delivery() {
-        for damaged in [alerts::K_URL, alerts::K_SECRET] {
+    fn a_damaged_webhook_address_or_key_or_a_missing_key_stops_only_the_delivery() {
+        let says = |key| format!("the setting {key} cannot be read");
+        for (damaged, stored, want) in [
+            (alerts::K_URL, "rhs:v1:00", says(alerts::K_URL)),
+            (alerts::K_SECRET, "rhs:v1:00", says(alerts::K_SECRET)),
+            (alerts::K_SECRET, "", "there is no secret to sign them with".into()),
+        ] {
             let state = test_state();
             let p = state.db.create_project("api", "/r", "main").unwrap();
             for (key, value) in [(alerts::K_URL, "https://hooks.example/x"), (alerts::K_SECRET, "s"), (alerts::K_DISK, "50"), (alerts::K_DOWN_CHECKS, "1")] {
                 state.db.set_setting(key, value).unwrap();
             }
-            state.db.with(|c| Ok(c.execute("UPDATE settings SET value = 'rhs:v1:00' WHERE key = ?1", [damaged])?)).unwrap();
+            state.db.with(|c| Ok(c.execute("UPDATE settings SET value = ?2 WHERE key = ?1", [damaged, stored])?)).unwrap();
             for ts in 1..=3 {
                 state.db.record_metric("host", &MetricPoint { ts, disk_pct: Some(60.0), ..Default::default() }).unwrap();
             }
@@ -498,7 +503,7 @@ mod tests {
             assert_eq!(firing.len(), 2, "{damaged}: {firing:?}");
             for alert in firing {
                 let why = alert.last_delivery_error.unwrap_or_default();
-                assert!(why.contains(&format!("the setting {damaged} cannot be read")), "{why}");
+                assert!(why.contains(&want), "{why}");
             }
         }
     }

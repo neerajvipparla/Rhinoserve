@@ -458,7 +458,8 @@ Where the code differs from, or narrows, the design above:
     command lines, so it is never in argv: curl reads it and the signature header from a
     0600 config file that is deleted afterwards, the body arrives on stdin, redirects are off,
     protocols are limited to http(s), and each delivery has a timeout and runs in its own task. The
-    last delivery error is shown on the alert, with the URL redacted. Email is not built.
+    last delivery error is shown on the alert, with the URL redacted. Without a key to sign with,
+    nothing is sent, and the Alerts page says so. Email is not built.
   - **Metrics:** every `--monitor-interval` (default 60s) each live app and the host are
     sampled. Under systemd an app's memory and CPU come from its cgroup (`memory.current`, and
     `cpu.stat` deltas); in dev mode from `ps` over the process group. CPU is always a delta of

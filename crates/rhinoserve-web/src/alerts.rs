@@ -40,8 +40,8 @@ pub struct AlertSettings {
     pub url: Option<String>,
     /// HMAC key for the `X-Rhinoserve-Signature-256` header. Encrypted in the database.
     pub secret: String,
-    /// Why the address or the key cannot be decrypted, if so. Nothing can be delivered then, but a
-    /// damaged address must not keep alerts from being raised and shown.
+    /// Why nothing can be delivered although there is an address: it or the key cannot be decrypted,
+    /// or there is no key to sign with. That must not keep alerts from being raised and shown.
     pub unreadable: Option<String>,
     pub cpu_pct: f64,
     pub mem_pct: f64,
@@ -67,6 +67,8 @@ impl AlertSettings {
         let (url, key) = (secret(K_URL)?, secret(K_SECRET)?);
         let unreadable = match (&url, &key) {
             (Err(why), _) | (Ok(Some(_)), Err(why)) => Some(why.clone()),
+            // Signed with an empty key, anyone could forge them.
+            (Ok(Some(_)), Ok(None)) => Some("there is no secret to sign them with. Press \"Regenerate secret\" on the Alerts page, then give the new one to your receiver".into()),
             _ => None,
         };
         Ok(Self {

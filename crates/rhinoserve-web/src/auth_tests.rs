@@ -910,6 +910,31 @@ async fn a_project_with_a_damaged_secret_is_cleaned_up_at_the_start_and_can_be_d
 }
 
 #[tokio::test]
+async fn without_a_signing_key_nothing_is_sent_until_there_is_a_new_one() {
+    let state = with_admin();
+    let owner = Client::new(&state, "203.0.113.5").signed_in().await;
+    let (address, requests) = receiver();
+    state.db.set_setting(crate::alerts::K_URL, &address).unwrap(); // what `key clear-unreadable` leaves of a damaged key
+
+    let alert = state.db.open_alert("disk_high", "host", None, "Disk use is at 97%").unwrap().unwrap();
+    crate::alerts::notify(&state, crate::alerts::Event::Firing(&alert));
+    let page = text(owner.get("/alerts").await).await;
+    assert!(page.contains("Disk use is at 97%") && page.contains("but not sent: there is no secret to sign them with") && page.contains("Regenerate secret</button>"), "{page}");
+    let res = owner.post("/alerts/test", "").await;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    assert!(text(res).await.contains("Delivery failed: there is no secret"));
+
+    owner.post("/alerts/secret", "").await;
+    assert!(!text(owner.get("/alerts").await).await.contains("but not sent"));
+    assert_eq!(owner.post("/alerts/test", "").await.status(), StatusCode::OK);
+    let first = requests.recv().unwrap();
+    assert!(first.contains("alert.test"), "the first thing it ever got: {first}");
+    let (headers, body) = first.split_once("\r\n\r\n").unwrap();
+    let signature = headers.lines().find_map(|l| l.strip_prefix("X-Rhinoserve-Signature-256: ")).unwrap();
+    assert!(auth::verify_webhook(&state.db.get_setting(crate::alerts::K_SECRET).unwrap().unwrap(), body.as_bytes(), signature));
+}
+
+#[tokio::test]
 async fn the_alerts_page_works_with_a_damaged_webhook_address_and_says_so() {
     let state = with_admin();
     let owner = Client::new(&state, "203.0.113.5").signed_in().await;
