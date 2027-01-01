@@ -204,6 +204,9 @@ async fn a_rollback_never_goes_to_the_release_that_was_rolled_back_from() {
     live(second);
     live(deployed().await); // the fix, and it is bad as well
     assert_eq!(back().await, second, "not the bad one from before");
+    live(second);
+    live(deployed().await); // bad again: the clean-up after it must leave the good one
+    assert_eq!(back().await, second, "still there");
 }
 
 #[tokio::test]

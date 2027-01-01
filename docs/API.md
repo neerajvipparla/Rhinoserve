@@ -22,7 +22,7 @@ Every error under `/api/` is `{"error": "what happened and what to do", "code": 
 | 404 | `not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `timeout` |
-| 409 | `busy` (a deploy, rollback or stop is at work: try later), `not_possible` (it was not done; the message says why), `stopped` (a restart failed, and the app is down) |
+| 409 | `busy` (a deploy, rollback or stop is at work: try later), `not_possible` (the message says why), `stopped` (a restart failed, and the app is down) |
 | 413 | `too_large` |
 | 429 | `rate_limited` |
 | 500 | `server_error` |

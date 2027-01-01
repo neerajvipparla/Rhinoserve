@@ -706,8 +706,8 @@ fn describe(plan: &Plan) -> String {
 }
 
 /// Delete what a project no longer needs: release directories beyond what rollback needs, and old
-/// logs. The live release is always kept (after a rollback it may not be the newest id), plus the
-/// newest others; logs are kept for those, the newest [`KEEP_LOGS`] deploys and any still going.
+/// logs. The live release is always kept (after a rollback it may not be the newest id), plus those
+/// that were live last; logs are kept for those, the newest [`KEEP_LOGS`] deploys and any still going.
 ///
 /// Needs the project's lock: a rollback could be starting one of the releases this deletes.
 async fn prune(state: &AppState, project_id: i64, _lock: &tokio::sync::MutexGuard<'_, ()>) {
@@ -725,7 +725,9 @@ fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
     let Some(project) = state.db.find_project(project_id)? else {
         return Ok(());
     };
-    let runnable = state.db.runnable_deploys(project_id)?;
+    let mut runnable = state.db.runnable_deploys(project_id)?;
+    // The ones that were live last, as a rollback picks them: the newest may be the bad ones.
+    runnable.sort_by_key(|d| std::cmp::Reverse((d.finished_at, d.id)));
     // A job goes on in the release it was started in.
     let busy: HashSet<i64> = state.db.running_job_runs()?.iter().filter(|r| r.project_id == project_id).map(|r| r.deploy_id).collect();
     let mut others = runnable.iter().map(|d| d.id).filter(|id| Some(*id) != project.current_deploy_id && !busy.contains(id));
