@@ -25,7 +25,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path as FsPath;
 use std::time::{Duration, Instant};
 
-const COOKIE_NAME: &str = "sv_session";
+use rhinoserve_proxy::SESSION_COOKIE as COOKIE_NAME;
 const SESSION_TTL: i64 = 7 * 24 * 3600;
 const MAX_FAILURES: u32 = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(300);
@@ -148,8 +148,8 @@ pub(crate) fn html_status(code: StatusCode, m: Markup) -> Response {
 /// covers CSRF without per-form tokens.
 async fn guard(req: Request, next: Next) -> Response {
     let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if unsafe_method {
-        if let Some(origin) = req.headers().get(ORIGIN) {
+    if unsafe_method
+        && let Some(origin) = req.headers().get(ORIGIN) {
             let origin_host = origin
                 .to_str()
                 .ok()
@@ -161,7 +161,6 @@ async fn guard(req: Request, next: Next) -> Response {
                 return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
             }
         }
-    }
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
@@ -187,11 +186,10 @@ impl FromRequestParts<AppState> for AuthUser {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
-        if let Some(token) = cookie_value(&parts.headers, COOKIE_NAME) {
-            if let Ok(Some(user)) = state.db.user_for_session(&auth::sha256_hex(&token)) {
+        if let Some(token) = cookie_value(&parts.headers, COOKIE_NAME)
+            && let Ok(Some(user)) = state.db.user_for_session(&auth::sha256_hex(&token)) {
                 return Ok(AuthUser(user));
             }
-        }
         if parts.uri.path().starts_with("/api/") {
             Err(StatusCode::UNAUTHORIZED.into_response())
         } else {
@@ -249,11 +247,10 @@ fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
 }
 
 async fn login_page(State(state): State<AppState>, headers: HeaderMap) -> Res {
-    if let Some(token) = cookie_value(&headers, COOKIE_NAME) {
-        if state.db.user_for_session(&auth::sha256_hex(&token))?.is_some() {
+    if let Some(token) = cookie_value(&headers, COOKIE_NAME)
+        && state.db.user_for_session(&auth::sha256_hex(&token))?.is_some() {
             return Ok(Redirect::to("/").into_response());
         }
-    }
     Ok(html(views::login(None, state.db.user_count()? == 0)))
 }
 
@@ -1532,8 +1529,8 @@ mod tests {
     #[test]
     fn parses_cookies() {
         let mut h = HeaderMap::new();
-        h.insert(COOKIE, HeaderValue::from_static("a=1; sv_session=abc; b=2"));
-        assert_eq!(cookie_value(&h, "sv_session").as_deref(), Some("abc"));
+        h.insert(COOKIE, HeaderValue::from_static("a=1; rhinoserve_session=abc; b=2"));
+        assert_eq!(cookie_value(&h, "rhinoserve_session").as_deref(), Some("abc"));
         assert_eq!(cookie_value(&h, "missing"), None);
     }
 

@@ -485,12 +485,11 @@ impl PgBackend {
     fn ensure(&self, st: &mut State) -> anyhow::Result<()> {
         let idle = *self.idle_check.lock().unwrap_or_else(|e| e.into_inner());
         let stale = st.last_used.elapsed() >= idle;
-        if let Some(client) = st.client.as_mut().filter(|c| !c.is_closed()) {
-            if !stale || client.is_valid(Duration::from_secs(5)).is_ok() {
+        if let Some(client) = st.client.as_mut().filter(|c| !c.is_closed())
+            && (!stale || client.is_valid(Duration::from_secs(5)).is_ok()) {
                 st.last_used = std::time::Instant::now();
                 return Ok(());
             }
-        }
         discard(&mut st.client);
         st.stmts.clear();
         let mut client = self.target.connect()?;

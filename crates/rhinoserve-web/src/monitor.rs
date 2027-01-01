@@ -173,11 +173,10 @@ async fn sample_metrics_at(state: &AppState, sampler: &mut Sampler, ts: i64) {
     // Replaced wholesale: counters of deleted projects drop out instead of accumulating.
     sampler.prev = counters;
     let routes = route_samples(&mut sampler.prev_routes, state.proxy.route_snapshots(), &known, ts, span_s);
-    if !routes.is_empty() {
-        if let Err(e) = state.db.record_route_metrics(&routes) {
+    if !routes.is_empty()
+        && let Err(e) = state.db.record_route_metrics(&routes) {
             tracing::error!("recording route metrics: {e:#}");
         }
-    }
 
     // rhinoserve's own footprint, so the System page can show what the dashboard itself costs.
     if let Some((cpu_secs, rss)) = rhinoserve_run::stats::self_stats() {
@@ -351,14 +350,13 @@ fn evaluate_down(state: &AppState, project: &Project) -> anyhow::Result<()> {
             state.audit("system", "", "alert.firing", &project.name, "down");
             alerts::notify(state, Event::Firing(&alert));
         }
-    } else if recent.first().is_some_and(|c| c.ok) {
-        if let Some(alert) = state.db.resolve_alert("down", &scope)? {
+    } else if recent.first().is_some_and(|c| c.ok)
+        && let Some(alert) = state.db.resolve_alert("down", &scope)? {
             let message = format!("{} is responding again", project.name);
             tracing::info!("{message}");
             state.audit("system", "", "alert.resolved", &project.name, "down");
             alerts::notify(state, Event::Resolved(&Alert { message, ..alert }));
         }
-    }
     Ok(())
 }
 

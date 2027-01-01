@@ -124,11 +124,10 @@ pub fn classify(ips: &[IpAddr], cloudflare: &[Cidr], mine: Option<IpAddr>) -> Dn
     if ips.iter().all(|ip| cloudflare.iter().any(|c| c.contains(*ip))) {
         return Dns::Cloudflare;
     }
-    if let Some(me) = mine {
-        if ips.iter().all(|ip| ip.to_canonical() == me.to_canonical()) {
+    if let Some(me) = mine
+        && ips.iter().all(|ip| ip.to_canonical() == me.to_canonical()) {
             return Dns::ThisServer;
         }
-    }
     Dns::Elsewhere(ips.to_vec())
 }
 

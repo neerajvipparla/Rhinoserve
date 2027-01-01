@@ -89,6 +89,9 @@ impl Hasher for FxHasher {
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Requests for `<CHECK_PATH><token>` are answered by the proxy itself while that token is registered.
+/// The dashboard's sign-in cookie. Defined here because the proxy must never pass it to an app.
+pub const SESSION_COOKIE: &str = "rhinoserve_session";
+
 pub const CHECK_PATH: &str = "/.well-known/rhinoserve-check/";
 
 /// Pseudo project id for the dashboard itself, so it can be reached on its own hostname.
@@ -198,11 +201,10 @@ impl<B: HttpBody> HttpBody for GuardedBody<B> {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.project();
         let polled = this.inner.poll_frame(cx);
-        if let Poll::Ready(Some(Ok(frame))) = &polled {
-            if let Some(data) = frame.data_ref() {
+        if let Poll::Ready(Some(Ok(frame))) = &polled
+            && let Some(data) = frame.data_ref() {
                 this.stats.add_bytes_out(bytes::Buf::remaining(data) as u64);
             }
-        }
         polled
     }
 
@@ -481,11 +483,10 @@ impl Proxy {
     /// `fixed` is the project a public-port listener belongs to; `None` routes by Host header.
     async fn forward(&self, peer: SocketAddr, mut req: Request, fixed: Option<i64>) -> Response {
         // A domain check in progress: answer it before any routing (one prefix compare per request).
-        if req.uri().path().starts_with(CHECK_PATH) {
-            if let Some(res) = self.check_answer(req.uri().path()) {
+        if req.uri().path().starts_with(CHECK_PATH)
+            && let Some(res) = self.check_answer(req.uri().path()) {
                 return res;
             }
-        }
         let started = Instant::now();
         let micros = |since: Instant| since.elapsed().as_micros().min(u64::MAX as u128) as u64;
         // The host is matched out of a stack buffer: no allocation on the request path.
@@ -549,8 +550,8 @@ impl Proxy {
                 _ => {}
             }
         }
-        if let Some(limit) = limit {
-            if let Err(wait) = self.check_rate_at(project, client_ip, limit, started) {
+        if let Some(limit) = limit
+            && let Err(wait) = self.check_rate_at(project, client_ip, limit, started) {
                 stats.record(429, micros(started));
                 stats.record_limited();
                 let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
@@ -558,7 +559,6 @@ impl Proxy {
                 res.headers_mut().insert(RETRY_AFTER, HeaderValue::from(secs));
                 return res;
             }
-        }
 
         let guard = InflightGuard::new(&upstream);
         let upgrade = is_upgrade(req.headers());
@@ -613,8 +613,8 @@ impl Proxy {
         // not grow with the size of a download or the speed of the client.
         stats.record(response.status().as_u16(), micros(started));
 
-        if let Some(client_upgrade) = client_upgrade {
-            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(client_upgrade) = client_upgrade
+            && response.status() == StatusCode::SWITCHING_PROTOCOLS {
                 let mut response = response;
                 let upstream_upgrade = hyper::upgrade::on(&mut response);
                 let (parts, _) = response.into_parts();
@@ -630,7 +630,6 @@ impl Proxy {
                 });
                 return Response::from_parts(parts, Body::empty());
             }
-        }
 
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers, false);

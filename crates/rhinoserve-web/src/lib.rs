@@ -52,8 +52,8 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         state.proxy.trust_local_forwarding(true);
     }
     let https_on = https::Settings::load(&state.db).enabled;
-    if let Some(addr) = https::startup_proxy_addr(&state) {
-        if let Err(e) = state.proxy_ctl.bind(state.proxy.clone(), Some(addr)).await {
+    if let Some(addr) = https::startup_proxy_addr(&state)
+        && let Err(e) = state.proxy_ctl.bind(state.proxy.clone(), Some(addr)).await {
             match state.opts.proxy_bind.filter(|_| https_on) {
                 // HTTPS was on but its loopback port is taken: serve on --proxy-bind rather than not at all.
                 Some(fallback) => {
@@ -63,7 +63,6 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
                 None => return Err(e.context(format!("binding proxy on {addr}"))),
             }
         }
-    }
     https::startup(&state).await;
 
     // Projects with a fixed public port get their listeners now (failures are logged and shown on

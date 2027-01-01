@@ -495,12 +495,11 @@ impl Host {
                 log.line(&format!("Caddy is answering on port {http}"));
                 return Ok(());
             }
-            if let Host::Child(c) = self {
-                if c.child.lock().await.as_mut().is_some_and(|ch| ch.try_wait().ok().flatten().is_some()) {
+            if let Host::Child(c) = self
+                && c.child.lock().await.as_mut().is_some_and(|ch| ch.try_wait().ok().flatten().is_some()) {
                     let text = std::fs::read_to_string(c.dir.join("caddy.log")).unwrap_or_default();
                     bail!("Caddy exited right after starting: {}", text.lines().last().unwrap_or("").trim());
                 }
-            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let extra = if matches!(self, Host::Systemd) { journal_tail().await } else { String::new() };
@@ -540,12 +539,11 @@ async fn journal_tail() -> String {
 
 /// Download, verify and install Caddy under /opt/rhinoserve.
 async fn install_release(log: &Log) -> Result<()> {
-    if let Some(v) = caddy_version(Path::new(SYSTEMD_BIN)).await {
-        if parse_caddy_version(&v).is_some_and(|(maj, min, _)| (maj, min) >= (2, 7)) {
+    if let Some(v) = caddy_version(Path::new(SYSTEMD_BIN)).await
+        && parse_caddy_version(&v).is_some_and(|(maj, min, _)| (maj, min) >= (2, 7)) {
             log.line(&format!("Caddy {v} is already installed"));
             return Ok(());
         }
-    }
     let (_, uname) = run(Command::new("uname").arg("-m")).await?;
     let arch = release_arch(&uname).ok_or_else(|| anyhow!("no Caddy release for this CPU ({})", uname.trim()))?;
     let (tar_url, sums_url, file) = release_urls(CADDY_VERSION, arch);
@@ -628,11 +626,10 @@ impl ProxyControl {
         let listener = match TcpListener::bind(want).await {
             Ok(l) => l,
             Err(e) => {
-                if let Some(old) = previous {
-                    if let Ok(l) = TcpListener::bind(old).await {
+                if let Some(old) = previous
+                    && let Ok(l) = TcpListener::bind(old).await {
                         self.spawn(&mut current, proxy, l, old);
                     }
-                }
                 return Err(anyhow!("cannot listen on {want}: {e}"));
             }
         };
@@ -793,11 +790,10 @@ async fn cloudflare_ranges(state: &AppState, log: &Log) -> Result<Vec<String>> {
 /// if there is none (empty if neither works).
 pub async fn known_cloudflare_ranges(state: &AppState) -> Vec<String> {
     let saved = state.db.get_setting(K_CF_RANGES).ok().flatten().unwrap_or_default();
-    if let Ok(ranges) = crate::domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n")) {
-        if !ranges.is_empty() {
+    if let Ok(ranges) = crate::domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n"))
+        && !ranges.is_empty() {
             return ranges;
         }
-    }
     match crate::domaincheck::fetch_cloudflare_ranges().await {
         Ok(ranges) => {
             let _ = state.db.set_setting(K_CF_RANGES, &ranges.join(" "));

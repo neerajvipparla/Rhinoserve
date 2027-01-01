@@ -399,11 +399,10 @@ fn prune(state: &AppState, project_id: i64) {
     let others = deploys.iter().filter(|d| Some(d.id) != project.current_deploy_id);
     for old in others.skip(KEEP_RELEASES - 1) {
         let dir = state.paths.release_dir(project_id, old.id);
-        if dir.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
+        if dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(&dir) {
                 tracing::warn!("pruning {}: {e}", dir.display());
             }
-        }
         // The release's output goes with it (build logs stay: they are small and are the
         // history shown on the deploy page).
         let app_log = state.paths.app_log(project_id, old.id);
@@ -450,11 +449,10 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     let _guard = lock.lock().await;
     // Stop routing to it before stopping it, so no request lands on a dying process.
     state.proxy.remove_project(project_id);
-    if let Some(project) = state.db.get_project(project_id)? {
-        if let Some(current) = project.current_deploy_id {
+    if let Some(project) = state.db.get_project(project_id)?
+        && let Some(current) = project.current_deploy_id {
             state.runner.stop(current, STOP_GRACE).await;
         }
-    }
     state.db.delete_project(project_id)?;
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));

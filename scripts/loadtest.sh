@@ -183,11 +183,11 @@ check "after a redeploy the project serves normally again (300 x 200)" "$(field 
 
 # =====================================================================================
 echo "the dashboard itself under load"
-COOKIE=$(awk '/sv_session/ {print $7}' "$JAR")
-R=$(bench --addr "127.0.0.1:$PORT" --path / -c 16 -d 4 --header "Cookie: sv_session=$COOKIE")
+COOKIE=$(awk '/rhinoserve_session/ {print $7}' "$JAR")
+R=$(bench --addr "127.0.0.1:$PORT" --path / -c 16 -d 4 --header "Cookie: rhinoserve_session=$COOKIE")
 note "dashboard: $(field "$R" rps) renders/s, p99 $(field "$R" p99_ms) ms"
 check "the dashboard stays correct and fast under concurrent load (0 errors, all 200, p99 < 100 ms)" "$(field "$R" errors) == 0 and $(field "$R" s2xx) == $(field "$R" completed) and $(field "$R" p99_ms) < 100"
-R=$(bench --addr "127.0.0.1:$PORT" --path "/projects/$APP" -c 16 -d 4 --header "Cookie: sv_session=$COOKIE")
+R=$(bench --addr "127.0.0.1:$PORT" --path "/projects/$APP" -c 16 -d 4 --header "Cookie: rhinoserve_session=$COOKIE")
 note "project page: $(field "$R" rps) renders/s, p99 $(field "$R" p99_ms) ms"
 check "so does a project page with charts (0 errors, p99 < 150 ms)" "$(field "$R" errors) == 0 and $(field "$R" s2xx) == $(field "$R" completed) and $(field "$R" p99_ms) < 150"
 R=$(bench --addr "127.0.0.1:$PORT" --path /nope-not-a-page -c 4 -n 400)

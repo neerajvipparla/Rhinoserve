@@ -53,11 +53,10 @@ pub fn detect(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
         None => None,
     };
 
-    if let RunKind::Static { dir: sub, .. } = &plan.run {
-        if !dir.join(sub).is_dir() {
+    if let RunKind::Static { dir: sub, .. } = &plan.run
+        && !dir.join(sub).is_dir() {
             bail!("static directory `{sub}` does not exist in the repository");
         }
-    }
     Ok(plan)
 }
 

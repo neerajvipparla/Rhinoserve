@@ -1,0 +1,35 @@
+# One quick Linux run for a feature branch: the unit tests, then the end-to-end tests against real
+# systemd. The full matrix (ci.yml) runs once the branch is merged or opened as a pull request.
+name: Linux
+on:
+  push:
+    branches: ["feat/**"]
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+      - run: cargo test --workspace --locked
+      - run: cargo build --locked -p rhinoserve
+      - name: End to end on systemd
+        run: |
+          sudo install -m 0755 target/debug/rhinoserve /usr/local/bin/rhinoserve
+          sudo ln -sf "$(command -v node)" /usr/local/bin/node
+          sudo ln -sf "$(command -v npm)" /usr/local/bin/npm
+          sudo mkdir -p /root/rhinoserve-smoke
+          export RHINOSERVE_MODE=system RHINOSERVE_BIN=/usr/local/bin/rhinoserve
+          sudo -E scripts/smoke.sh /root/rhinoserve-smoke
+          for t in scripts/e2e/*.sh; do [ -f "$t" ] || continue; echo "== $t"; sudo -E "$t"; done

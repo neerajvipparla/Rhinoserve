@@ -127,9 +127,9 @@ echo "running load ($CONNS connections, ${RUN_SECS}s each) ..."
 run proxy_app --addr "127.0.0.1:$PPORT" --host app.localhost -c "$CONNS" -d "$RUN_SECS"
 run proxy_static --addr "127.0.0.1:$PPORT" --host site.localhost -c "$CONNS" -d "$RUN_SECS"
 # The dashboard: an authenticated page render per request.
-COOKIE=$(awk '/sv_session/ {print $7}' "$JAR")
-run dashboard --addr "127.0.0.1:$PORT" --path / -c 16 -d "$RUN_SECS" --header "Cookie: sv_session=$COOKIE"
-run project_page --addr "127.0.0.1:$PORT" --path "/projects/$APP" -c 16 -d "$RUN_SECS" --header "Cookie: sv_session=$COOKIE"
+COOKIE=$(awk '/rhinoserve_session/ {print $7}' "$JAR")
+run dashboard --addr "127.0.0.1:$PORT" --path / -c 16 -d "$RUN_SECS" --header "Cookie: rhinoserve_session=$COOKIE"
+run project_page --addr "127.0.0.1:$PORT" --path "/projects/$APP" -c 16 -d "$RUN_SECS" --header "Cookie: rhinoserve_session=$COOKIE"
 
 python3 - "$WORK/direct.json" "$WORK/results.txt" "$OUT" "$LABEL" "$IDLE" <<'EOF'
 import sys, json

@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [rhinoserve, main, milestones-1-3]
   pull_request:
 permissions:
   contents: read
@@ -71,7 +72,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p rhinoserve
       - if: matrix.mode == 'dev'
-        run: RHINOSERVE_BIN="$PWD/target/debug/rhinoserve" scripts/smoke.sh
+        run: |
+          export RHINOSERVE_BIN="$PWD/target/debug/rhinoserve"
+          scripts/smoke.sh
+          for t in scripts/e2e/*.sh; do [ -f "$t" ] || continue; echo "== $t"; "$t"; done
       - if: matrix.mode == 'system'
         run: |
           sudo install -m 0755 target/debug/rhinoserve /usr/local/bin/rhinoserve
@@ -79,4 +83,6 @@ jobs:
           sudo ln -sf "$(command -v node)" /usr/local/bin/node
           sudo ln -sf "$(command -v npm)" /usr/local/bin/npm
           sudo mkdir -p /root/rhinoserve-smoke
-          sudo env RHINOSERVE_MODE=system RHINOSERVE_BIN=/usr/local/bin/rhinoserve scripts/smoke.sh /root/rhinoserve-smoke
+          export RHINOSERVE_MODE=system RHINOSERVE_BIN=/usr/local/bin/rhinoserve
+          sudo -E scripts/smoke.sh /root/rhinoserve-smoke
+          for t in scripts/e2e/*.sh; do [ -f "$t" ] || continue; echo "== $t"; sudo -E "$t"; done

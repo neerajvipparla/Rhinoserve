@@ -99,11 +99,10 @@ fn respond(req: &Request, entry: &Entry) -> Response {
 
 async fn cached(State(cache): State<Arc<StaticCache>>, req: Request, next: Next) -> Response {
     let plain_get = req.method() == Method::GET && !req.headers().contains_key(header::RANGE);
-    if plain_get {
-        if let Some(entry) = cache.get(req.uri().path()) {
+    if plain_get
+        && let Some(entry) = cache.get(req.uri().path()) {
             return respond(&req, &entry);
         }
-    }
     let path = plain_get.then(|| req.uri().path().to_string());
     let res = next.run(req).await;
     let Some(path) = path.filter(|_| res.status() == StatusCode::OK) else {

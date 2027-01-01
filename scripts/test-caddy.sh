@@ -104,8 +104,8 @@ code=$(tls dash.localhost /login -o /dev/null -w '%{http_code}')
 [ "$code" = 200 ] && pass "the dashboard is served on its own host name over HTTPS" || fail "dashboard login page gave $code"
 rm -f "$WORK/jar2"
 curl -sk --max-time 10 --resolve "dash.localhost:$S:127.0.0.1" -c "$WORK/jar2" -o /dev/null -d 'username=admin&password=password123' "https://dash.localhost:$S/login"
-tail -1 "$WORK/jar2" | has 'sv_session' && pass "logging in over HTTPS sets a Secure session cookie" || fail "no session cookie"
-awk '/sv_session/ {print $4}' "$WORK/jar2" | has 'TRUE' && pass "(the cookie is marked Secure)" || fail "cookie not marked Secure"
+tail -1 "$WORK/jar2" | has 'rhinoserve_session' && pass "logging in over HTTPS sets a Secure session cookie" || fail "no session cookie"
+awk '/rhinoserve_session/ {print $4}' "$WORK/jar2" | has 'TRUE' && pass "(the cookie is marked Secure)" || fail "cookie not marked Secure"
 [ "$(curl -sk --max-time 10 --resolve "dash.localhost:$S:127.0.0.1" -b "$WORK/jar2" -o /dev/null -w '%{http_code}' "https://dash.localhost:$S/")" = 200 ] && pass "and that session works on the dashboard" || fail "session did not work over HTTPS"
 
 echo "direct access"
