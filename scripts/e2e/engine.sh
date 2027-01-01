@@ -25,17 +25,22 @@ SERVER_PID="" DOP_PID="" ATTACK_PID="" LOOP_PID=""
 BUILD_TIMEOUT=600
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
-fail() {
-  printf '  \033[31mFAIL\033[0m %s\n' "$1"
+FAILED=0
+say_failed() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAILED=$((FAILED + 1)); }
+fail() { # the rest cannot run without this
+  say_failed "$1"
+  show_state
+  exit 1
+}
+show_state() {
   echo "--- server log ---"; tail -40 "$WORK/server.log" 2>/dev/null || true
   for l in $(ls -t "$DATA"/projects/*/logs/*.log 2>/dev/null | head -3); do echo "--- $l ---"; tail -c 3000 "$l"; done
   echo "--- units ---"; systemctl list-units --all --no-pager 'rhinoserve-*' || true
   journalctl -n 40 --no-pager -u 'rhinoserve-*' 2>/dev/null || true
-  exit 1
 }
-check() { # description command...
+check() { # description command... A failure is counted, and the rest still runs.
   local what="$1"; shift
-  if "$@"; then pass "$what"; else fail "$what"; fi
+  if "$@"; then pass "$what"; else say_failed "$what"; fi
 }
 clean_machine() {
   systemctl stop 'rhinoserve-*.service' 2>/dev/null || true
@@ -109,6 +114,10 @@ wait_status() { # deploy status...
     sleep 0.25
   done
   fail "deploy $d is $s, expected $*: $(error_of "$d")"
+}
+says() { # description deploy text: the deploy's error contains it
+  local error; error=$(error_of "$2")
+  if has "$3" <<<"$error"; then pass "$1"; else say_failed "$1. It says: $error"; fi
 }
 goes_live() { wait_status "$1" live failed; [ "$(status_of "$1")" = live ] || fail "deploy $1: $(error_of "$1")"; }
 soon() { # command: true within 20 seconds
@@ -188,7 +197,7 @@ build_with app-a <<<"$LEAVE_BEHIND
 exit 3"
 D2=$(deploy "$A"); wait_status "$D2" failed
 check "a failing build leaves none either" no_sleepers "$A"
-check "it says how it ended" has 'exited with code 3' <<<"$(error_of "$D2")"
+says "it says how it ended" "$D2" 'exited with code 3'
 check "its files are deleted" soon no_release "$A" "$D2"
 check "and the live release still answers" has ok <<<"$(via app-a /)"
 
@@ -232,17 +241,15 @@ build_with app-b <<<"python3 -c 'hog = [b\"x\" * (8 << 20) for _ in range(400)]'
 LOOP_PID=$!
 D=$(deploy "$B"); wait_status "$D" failed
 kill "$LOOP_PID"; LOOP_PID=""
-E=$(error_of "$D")
-check "a build over its limit fails and says so" has 'ran out of memory: a build on this server may use 256 MB' <<<"$E"
-check "and what to do about it" has '--build-memory-mb' <<<"$E"
+says "a build over its limit fails and says so" "$D" 'ran out of memory: a build on this server may use 256 MB'
+says "and what to do about it" "$D" '--build-memory-mb'
 check "meanwhile another app kept answering ($(wc -l <"$WORK/codes") requests)" [ "$(sort -u "$WORK/codes")" = 200 ]
 build_with app-b </dev/null
 touch "$WORK/app-b/eat-at-start"; commit app-b
 set_memory "$B" 64
 D=$(deploy "$B"); wait_status "$D" failed
-E=$(error_of "$D")
-check "an app that runs out while starting says so, with its limit" has 'the app ran out of memory. Its limit is 64 MB' <<<"$E"
-check "a first deploy does not claim an older release is live" has 'no live release yet' <<<"$E"
+says "an app that runs out while starting says so, with its limit" "$D" 'the app ran out of memory. Its limit is 64 MB'
+says "a first deploy does not claim an older release is live" "$D" 'no live release yet'
 rm "$WORK/app-b/eat-at-start"; commit app-b
 D=$(deploy "$B"); goes_live "$D"
 check "the limit from the settings is in force" [ "$(systemctl show -p MemoryMax --value "rhinoserve-$D")" = $((64 * 1024 * 1024)) ]
@@ -258,7 +265,7 @@ if command -v node >/dev/null; then
   echo 'const hog = []; for (;;) hog.push(new Array(1e5).fill(hog.length + 0.5));' >"$WORK/node-app/hog.js"
   sed -i 's/^commands.*/install = "true"\ncommands = ["node hog.js"]/' "$WORK/node-app/rhinoserve.toml"; commit node-app
   D=$(deploy "$N"); wait_status "$D" failed
-  check "a Node.js build is given a heap that fits its limit, and told when that is full" has 'Node.js may use 192 MB of the 256 MB' <<<"$(error_of "$D")"
+  says "a Node.js build is given a heap that fits its limit, and told when that is full" "$D" 'Node.js may use 192 MB of the 256 MB'
 else
   echo "  skipped the Node.js check: node is not installed"
 fi
@@ -288,7 +295,7 @@ for signal in KILL TERM; do
   else check "stopping rhinoserve ends the build" no_sleepers "$B"; fi
   start_server "$DATA"
   check "SIG$signal: the interrupted build is over" no_sleepers "$B"
-  check "SIG$signal: its deploy failed and says why" has 'Rhino Serve was restarted while this deploy was building' <<<"$(status_of "$SLOW") $(error_of "$SLOW")"
+  says "SIG$signal: its deploy failed and says why" "$SLOW" 'Rhino Serve was restarted while this deploy was building'
   check "SIG$signal: its files are deleted" soon no_release "$B" "$SLOW"
   goes_live "$QUEUED"; pass "SIG$signal: the waiting deploy ran after the restart"
 done
@@ -297,7 +304,7 @@ check "apps kept running through it" answers
 echo "time and log limits"
 stop_server TERM; BUILD_TIMEOUT=5; start_server "$DATA"
 D=$(deploy "$B"); wait_status "$D" failed
-check "a build that takes too long is stopped and says so" has 'took longer than 5 seconds' <<<"$(error_of "$D")"
+says "a build that takes too long is stopped and says so" "$D" 'took longer than 5 seconds'
 check "with everything it started" no_sleepers "$B"
 stop_server TERM; BUILD_TIMEOUT=600; start_server "$DATA"
 build_with app-b <<<'echo THE-START; yes "a line of output" | head -c 40000000; echo THE-END'
@@ -366,8 +373,10 @@ sign_up "$FULL"
 mv "$WORK/app-a" "$WORK/old-app-a"
 C=$(create app-a)
 D=$(deploy "$C"); wait_status "$D" failed
-check "a deploy is refused before it starts, and says why" has 'the disk is almost full' <<<"$(error_of "$D")"
+says "a deploy is refused before it starts, and says why" "$D" 'the disk is almost full'
 check "nothing was fetched for it" [ ! -e "$FULL/projects/$C/repo.git" ]
 stop_server TERM
 
-echo; echo "all engine checks passed"
+echo
+[ "$FAILED" = 0 ] || { echo "$FAILED engine checks failed"; show_state; exit 1; }
+echo "all engine checks passed"

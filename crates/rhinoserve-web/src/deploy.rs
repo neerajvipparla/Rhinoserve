@@ -252,10 +252,12 @@ fn check_disk(state: &AppState) -> Result<()> {
 }
 
 /// Node.js sets its own memory limit from the machine's memory, not from the build's, and is then
-/// killed instead of collecting garbage. Leaves room for everything else in the build.
-fn node_heap_mb(plan: &Plan, env: &[(String, String)], build_memory_mb: Option<u32>) -> Option<u32> {
+/// killed instead of collecting garbage. Leaves room for everything else in the build. Given to
+/// every build, because many that are not detected as Node.js apps run it: a static site made by
+/// Vite, a front end in a Go repo. Nothing else reads the variable.
+fn node_heap_mb(env: &[(String, String)], build_memory_mb: Option<u32>) -> Option<u32> {
     let theirs = env.iter().any(|(k, _)| k == "NODE_OPTIONS");
-    build_memory_mb.filter(|_| plan.stack == "node" && !theirs).map(|mb| (u64::from(mb) * 3 / 4) as u32)
+    build_memory_mb.filter(|_| !theirs).map(|mb| (u64::from(mb) * 3 / 4) as u32)
 }
 
 /// Why a build step failed, in words. `None` if it did not.
@@ -271,7 +273,7 @@ fn build_problem(step: &str, end: StepEnd, memory_mb: Option<u32>, node_heap_mb:
         ),
         // How Node.js ends when its heap is full, directly or through a shell (128 + the signal).
         (StepEnd::Killed(SIGABRT) | StepEnd::Exited(134), Some(mb)) if node_heap_mb.is_some() => format!(
-            "`{step}` crashed, most likely out of memory: Node.js may use {} MB of the {mb} MB a build has on this server. {more_memory}",
+            "`{step}` crashed (exit code 134). If it runs Node.js, it most likely ran out of memory: Node.js may use {} MB of the {mb} MB a build has on this server. {more_memory}",
             node_heap_mb.unwrap_or_default()
         ),
         (StepEnd::TimedOut, _) => format!("the build was stopped while running `{step}`: it took longer than {} seconds", build_timeout().as_secs()),
@@ -358,7 +360,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     let mut build_env = env.clone();
     build_env.push(("CI".into(), "1".into()));
     let memory_mb = state.runner.build_memory_mb();
-    let node_heap_mb = node_heap_mb(&plan, &env, memory_mb);
+    let node_heap_mb = node_heap_mb(&env, memory_mb);
     if let Some(mb) = node_heap_mb {
         build_env.push(("NODE_OPTIONS".into(), format!("--max-old-space-size={mb}")));
     }
@@ -1078,8 +1080,9 @@ mod tests {
         let runner = std::sync::Arc::new(TroubledRunner::default());
         let state = crate::state::test_state_with_runner(runner.clone());
         let files = repo(&[
-            ("package.json", r#"{"scripts":{"start":"node x.js"}}"#),
-            ("rhinoserve.toml", "[app]\nmemory = \"300M\"\n[build]\ninstall = \"true\"\ncommands = [\"true\"]\n"),
+            // No start script, so this is not detected as a Node.js app. Its build still is one.
+            ("package.json", r#"{"scripts":{"build":"vite build"}}"#),
+            ("rhinoserve.toml", "[app]\nstart = \"node x.js\"\nmemory = \"300M\"\n[build]\ninstall = \"true\"\ncommands = [\"true\"]\n"),
         ]);
         let p = project(&state, "api", &files);
         let d = trigger(&state, p, "test").await.unwrap();
@@ -1134,7 +1137,7 @@ mod tests {
         for crash in [StepEnd::Exited(134), StepEnd::Killed(6)] {
             let heap = why(crash, Some(1000), Some(750));
             assert!(heap.contains("750 MB of the 1000 MB"), "{heap}");
-            assert!(!why(crash, Some(1000), None).contains("memory"), "only Node.js ends like that");
+            assert!(!why(crash, Some(1000), None).contains("memory"), "the project chose its own heap size");
         }
         assert_eq!(why(StepEnd::Exited(3), Some(1000), Some(750)), "`npm run build` exited with code 3");
         assert_eq!(why(StepEnd::Killed(11), None, None), "`npm run build` was ended by signal 11");

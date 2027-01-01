@@ -324,7 +324,7 @@ Where the code differs from, or narrows, the design above:
     use netlink and read `/proc/meminfo` and `/proc/cpuinfo` (no `ProcSubset=pid`).
   - Memory: `MemoryMax` and an equal `MemorySwapMax`, so a leak ends instead of filling the swap.
     Builds get half of the machine's memory (`--build-memory-mb`), `OOMPolicy=kill` and
-    `OOMScoreAdjust=500`; Node builds also get a heap of 75% of that through `NODE_OPTIONS`, unless the
+    `OOMScoreAdjust=500`; Node.js in a build gets a heap of 75% of that through `NODE_OPTIONS`, unless the
     project sets its own. Apps get the project's setting, or else `app.memory`; it is read at every
     start. When systemd reports `oom-kill`, the deploy says which limit was hit, and for a live app an
     `ExecStopPost` line in the app's own log does.
