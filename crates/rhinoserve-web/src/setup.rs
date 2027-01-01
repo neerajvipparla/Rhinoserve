@@ -480,6 +480,8 @@ fn project_step(existing: Option<&Project>, f: &ProjectForm) -> Markup {
             div.field { button.btn type="submit" { "Create project" } }
         }
         div.card-actions { (next_button(Step::Project, false)) }
+        // "I will upload builds" belongs here once a project can do without a repository.
+        p.help { "Do you build your app somewhere else? Uploading a finished build is not possible in this version. Skip this step for now." }
     })
 }
 
