@@ -197,7 +197,8 @@ NODE_BIN=$(ls "$TOOLS"/node-22*/tool/bin/node || true)
 as_app() { setpriv --reuid "sv-$NODE22" --regid "sv-$NODE22" --clear-groups sh -c "$1" 2>/dev/null; }
 check "nor can its user outside the sandbox" eval '! as_app "echo x >>$NODE_BIN" && ! as_app "touch $TOOLS/x" && ! as_app "rm -rf ${NODE_BIN%/*}/npm" && [ -e "${NODE_BIN%/*}/npm" ]'
 check "that user can read and run them" as_app "$NODE_BIN --version >/dev/null"
-check "no file in there is writable for everyone" eval '[ -z "$(find "$TOOLS" -perm -0002 ! -type l)" ]'
+OPEN=$(find "$TOOLS" -perm /022 ! -type l | head -5)
+check "nothing in there is writable for others $OPEN" [ -z "$OPEN" ]
 check "the folders are root's" eval '[ "$(stat -c "%U %a" "$TOOLS" "$TOOLS"/node-22* | sort -u)" = "root 755" ]'
 check "nobody can log in as the installer's user" eval 'getent shadow rhinoserve-tools | grep -q ":1:$"'
 
@@ -443,11 +444,16 @@ else
 fi
 
 echo "== a Node.js that needs a system library"
+# Taking away only the library breaks the compiler's packages, which apt repairs by installing it again, as
+# long as everything else it needs is there in the newest version.
+apt-get -q update >/dev/null 2>&1 || true
+apt-get -q -y install libatomic1 >/dev/null 2>&1 || true
 dpkg --remove --force-depends libatomic1 >/dev/null 2>&1 || true
 ldconfig
-! ldconfig -p | has libatomic.so.1 || echo "  (libatomic is still there, so this only checks the version)"
+check "(precondition) the library is gone" eval '! ldconfig -p | has libatomic.so.1'
 echo 26 >"$WORK/plain/.nvmrc"; commit plain; live "$PLAIN"
 answers "gets it" plain "node v26."
+check "and the log says so" logged "$PLAIN" "needs the system library libatomic1; installing it"
 
 [ "$FAILED" = 0 ] || { echo "$FAILED check(s) failed"; for l in "$WORK/server.log"; do tail -20 "$l"; done; exit 1; }
 echo "runtimes: all checks passed"
