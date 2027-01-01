@@ -58,6 +58,7 @@ pub fn router(state: AppState) -> Router {
         .route("/setup/key", get(setup::back).post(setup::show_key))
         .route("/setup/key/saved", get(setup::back).post(setup::key_saved))
         .route("/setup/project", get(setup::back).post(setup::project))
+        .route("/setup/address", get(setup::back).post(setup::address))
         .route("/setup/database", get(setup::back).post(setup::database))
         .route("/setup/deploy", get(setup::back).post(setup::deploy))
         .route("/login", get(login_page).post(login).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))

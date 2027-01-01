@@ -131,8 +131,11 @@ pass "the recovery key needs the password, and the owner's word that it is saved
 mkdir "$WORK/hello" && git -C "$WORK/hello" init -q -b main && echo '<h1>Hello from the setup</h1>' >"$WORK/hello/index.html"
 git -C "$WORK/hello" add -A && git -C "$WORK/hello" -c user.name=t -c user.email=t@t commit -q -m "first"
 [ "$(post /setup/project -d 'repo_url=nonsense&name=hello&branch=main')" = 400 ] && text | has "The repository address must start with" || fail "a bad repository address is not explained"
-[ "$(post /setup/project --data-urlencode "repo_url=$WORK/hello" -d 'name=hello&branch=main')" = 303 ] || fail "the project was not created"
+[ "$(post /setup/project --data-urlencode "repo_url=$WORK/helo" -d 'name=hello&branch=main')" = 303 ] || fail "the project was not created"
 PROJECT="$(sql "SELECT id FROM projects")"
+[ "$(post /setup/address --data-urlencode "project=$(about project)" --data-urlencode "repo_url=$WORK/hello")" = 303 ] || fail "the address was not saved"
+[ "$(sql "SELECT id, repo_url FROM projects")" = "$PROJECT|$WORK/hello" ] || fail "the address was not corrected"
+pass "a mistyped address is corrected without a new project"
 
 stop_server; start_server
 [ "$(step)" = Database ] || fail "after a restart the setup is at $(step)"

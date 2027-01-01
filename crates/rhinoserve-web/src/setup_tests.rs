@@ -34,8 +34,12 @@ fn free_port() -> u16 {
 
 /// What the form on this step sends along unseen, as the page that is open right now has it.
 async fn unseen(owner: &Client, step: &str) -> String {
+    unseen_in(owner, step, step).await
+}
+
+async fn unseen_in(owner: &Client, step: &str, form: &str) -> String {
     let page = text(owner.get(&format!("/setup?step={step}")).await).await;
-    let form = page.split(&format!("action=\"/setup/{step}\"")).nth(1).unwrap_or_else(|| panic!("no form: {page}"));
+    let form = page.split(&format!("action=\"/setup/{form}\"")).nth(1).unwrap_or_else(|| panic!("no form: {page}"));
     let hidden = form.split("</form>").next().unwrap().split("type=\"hidden\" name=\"").skip(1);
     hidden
         .map(|field| {
@@ -412,6 +416,65 @@ async fn a_project_with_its_domain_and_database() {
         assert!(!text(owner.get(page).await).await.contains("s3cret"), "{page}");
     }
     assert!(text(owner.get("/setup").await).await.contains("Deploy api"));
+}
+
+#[tokio::test]
+async fn a_project_for_uploads_needs_only_a_name_and_shows_how_to_upload() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    assert!(text(owner.get("/setup?step=project").await).await.contains("Create project for uploads"));
+    // Nobody gets one by leaving the address out.
+    let res = owner.post("/setup/project", "name=api&branch=main&repo_url=").await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(text(res).await.contains("or choose to upload builds") && state.db.list_projects().unwrap().is_empty());
+    assert_eq!(location(&owner.post("/setup/project", "name=api&uploads=yes").await), "/setup");
+    let p = state.db.list_projects().unwrap().remove(0);
+    assert!(!p.has_repo() && p.branch == "main");
+
+    let page = text(owner.get("/setup?step=deploy").await).await;
+    assert!(page.contains(&format!("http://box.example/api/v1/projects/{}/upload", p.id)) && page.contains("is not encrypted") && !page.contains("action=\"/setup/deploy\""), "{page}");
+    let about = unseen_in(&owner, "project", "address").await;
+    let res = owner.post("/setup/deploy", &about).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(text(res).await.contains("Nothing was deployed: this project has no repository"));
+    for failed in [true, false] {
+        let deploy = state.db.create_upload_deploy(p.id, "main", None, None).unwrap();
+        match failed {
+            true => state.db.fail_deploy(deploy, "it holds no program").unwrap(),
+            false => drop(state.db.promote_deploy(p.id, deploy).unwrap()),
+        }
+        let page = text(owner.get("/setup?step=deploy").await).await;
+        assert!(page.contains(if failed { "Upload api again" } else { "upload it again" }) && !page.contains("action=\"/setup/deploy\"") && !page.contains("address wrong"), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn a_mistyped_address_is_corrected_without_a_new_project() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    owner.post("/setup/project", "name=api&branch=main&repo_url=git%40github.com%3Ayuo%2Fapp.git&domain=api.example.com").await;
+    let p = state.db.list_projects().unwrap().remove(0);
+    assert!(text(owner.get("/setup?step=deploy").await).await.contains("create a key for it"));
+    let deploy = state.db.create_deploy(p.id, "main", "manual").unwrap();
+    state.db.fail_deploy(deploy, "github.com found no such repository").unwrap();
+    assert!(text(owner.get("/setup?step=deploy").await).await.contains("href=\"/setup?step=project\">Correct it"));
+
+    let about = unseen_in(&owner, "project", "address").await;
+    let res = owner.post("/setup/address", &format!("{about}repo_url=https%3A%2F%2Fu%3As3cret%40host%2Fr")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let page = text(res).await;
+    assert!(page.contains("must not contain a password") && !page.contains("s3cret"), "{page}");
+    assert_eq!(location(&owner.post("/setup/address", &format!("{about}repo_url=git%40github.com%3Ayou%2Fapp.git")).await), "/setup");
+    let now = state.db.get_project(p.id).unwrap().unwrap();
+    assert_eq!((now.repo_url.as_str(), state.db.project_domains(p.id).unwrap()), ("git@github.com:you/app.git", vec!["api.example.com".to_string()]));
+    assert!(text(owner.get("/setup").await).await.contains("Deploy api again"), "back to what failed");
+    assert!(state.db.recent_audit(1, None).unwrap()[0].action == "project.repo");
+
+    // Not on another project that has its number by now.
+    state.db.delete_project(p.id).unwrap();
+    let next = state.db.create_project("next", "/r", "main").unwrap();
+    assert_eq!(owner.post("/setup/address", &format!("{about}repo_url=%2Fother")).await.status(), StatusCode::CONFLICT);
+    assert_eq!(state.db.get_project(next).unwrap().unwrap().repo_url, "/r");
 }
 
 #[tokio::test]

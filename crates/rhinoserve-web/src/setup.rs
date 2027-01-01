@@ -15,7 +15,7 @@ use crate::https::{self, Mode};
 use crate::routes::{self, AppError, AuthUser, ClientIp, Res, SecureCookie, check_password, html_status, session_of};
 use crate::state::AppState;
 use crate::ui::{Nav, alert, badge, card, icon, page, page_head, status_badge};
-use crate::{deploy as deploys, domaincheck, views};
+use crate::{deploy as deploys, domaincheck, source_ui, sources, views};
 use axum::Form;
 use axum::extract::{Query, State};
 use axum::http::header::LOCATION;
@@ -23,7 +23,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect};
 use maud::{Markup, PreEscaped, html as markup};
 use rhinoserve_core::auth::{self, Limit};
-use rhinoserve_core::config;
+use rhinoserve_core::{config, ssh};
 use rhinoserve_core::models::{Project, User, status};
 use rhinoserve_core::pg::PgCheck;
 use rhinoserve_core::store::SETUP_STEP;
@@ -494,22 +494,33 @@ pub struct ProjectForm {
     repo_url: String,
     branch: String,
     domain: String,
+    /// Sent by the form for a project that has no repository.
+    uploads: String,
 }
 
 fn project_step(existing: Option<&Project>, f: &ProjectForm) -> Markup {
     if let Some(p) = existing.filter(|_| f.name.is_empty()) {
         return card(Some("Your project"), None, markup! {
-            p { strong { (p.name) } " " span.muted { (redact_url(&p.repo_url)) " · branch " (p.branch) } }
+            p { strong { (p.name) } " " span.muted { @if p.has_repo() { (redact_url(&p.repo_url)) " · branch " (p.branch) } @else { "takes uploads only" } } }
+            form method="post" action="/setup/address" style="margin-top:16px" {
+                (about(p))
+                div.field { label for="pr" { "Repository address" }
+                    input.input #pr type="text" name="repo_url" value=(routes::safe_to_repeat(if f.repo_url.is_empty() { &p.repo_url } else { &f.repo_url })) placeholder="https://github.com/you/app.git" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="prh";
+                    p.help #prh { "You can correct it here, and the rest of the project stays as it is. Empty: this project only takes uploads." } }
+                div.field { button.btn.outline type="submit" { "Save address" } }
+            }
             div.card-actions { (next_button(Step::Project, true)) a.btn.ghost href=(format!("/projects/{}", p.id)) { "Its settings" } }
         });
     }
-    card(Some("Your first project"), Some("A project is one app, built from a Git repository. Rhino Serve finds out by itself how to build most Node, Go and Rust apps and static sites."), markup! {
+    let uploads = !f.uploads.is_empty();
+    markup! {
+    (card(Some("Your first project"), Some("A project is one app, built from a Git repository. Rhino Serve finds out by itself how to build most Node, Go and Rust apps and static sites."), markup! {
         form method="post" action="/setup/project" {
             div.field { label for="pr" { "Repository address" }
                 input.input #pr type="text" name="repo_url" value=(routes::safe_to_repeat(&f.repo_url)) placeholder="https://github.com/you/app.git" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="prh" required;
-                p.help #prh { "For a private repository, use its SSH address (git@github.com:you/app.git) and give this server's SSH key read access to it." } }
+                p.help #prh { "For a private repository, use its SSH address (git@github.com:you/app.git). You can create a key for it before the first deploy." } }
             div.field { label for="pn" { "Name" }
-                input.input #pn type="text" name="name" value=(f.name) placeholder="my-app" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pnh" required;
+                input.input #pn type="text" name="name" value=(if uploads { "" } else { &f.name }) placeholder="my-app" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pnh" required;
                 p.help #pnh { "Lowercase letters, digits and dashes." } }
             div.field { label for="pb" { "Branch" }
                 input.input #pb type="text" name="branch" value=(if f.branch.is_empty() { "main" } else { &f.branch }) autocomplete="off" autocapitalize="off" spellcheck="false" required; }
@@ -518,10 +529,43 @@ fn project_step(existing: Option<&Project>, f: &ProjectForm) -> Markup {
                 p.help #pdh { "Point its DNS at this server, as you did for the dashboard. Without one, a port is opened for it, and the app is reached by this server's address and that port." } }
             div.field { button.btn type="submit" { "Create project" } }
         }
-        div.card-actions { (next_button(Step::Project, false)) }
-        // "I will upload builds" belongs here once a project can do without a repository.
-        p.help { "Do you build your app somewhere else? Uploading a finished build is not possible in this version. Skip this step for now." }
-    })
+    }))
+    (card(Some("I will upload builds"), Some("Build somewhere else, such as on your own computer or in GitHub Actions, and send only the files to run. Recommended for Rust, and for servers with 1 GB of memory."), markup! {
+        form method="post" action="/setup/project" {
+            div.field { label for="un" { "Name" }
+                input.input #un type="text" name="name" value=(if uploads { &f.name } else { "" }) placeholder="my-app" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="unh" required;
+                p.help #unh { "Lowercase letters, digits and dashes. You can add a domain or a repository later." } }
+            div.field { input type="hidden" name="uploads" value="yes"; button.btn type="submit" { "Create project for uploads" } }
+        }
+    }))
+    div.card-actions { (next_button(Step::Project, false)) }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AddressForm {
+    #[serde(default)]
+    project: String,
+    repo_url: String,
+}
+
+/// Correct the address of the project that this setup made.
+pub async fn address(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, headers: HeaderMap, Form(f): Form<AddressForm>) -> Res {
+    only_while_open!(state);
+    let p = match project_sent(&state, &f.project)? {
+        Ok(p) => p,
+        Err(why) => return render(&state, &user, &headers, Step::Project, StatusCode::CONFLICT, Some(("destructive", &format!("Nothing was saved. {why}"))), None),
+    };
+    if let Err(why) = source_ui::set_address(&state, &user, &ip, &p, f.repo_url.trim())? {
+        let (done, typed) = (done(&state, Some(&p))?, ProjectForm { repo_url: f.repo_url, ..Default::default() });
+        return Ok(private(html_status(StatusCode::BAD_REQUEST, shell(&user, Step::Project, &done, false, Some(("destructive", why)), project_step(Some(&p), &typed)))));
+    }
+    if state.db.list_deploys(p.id, 1)?.is_empty() {
+        return go_on(&state, Step::Project);
+    }
+    // Back to the deploy that did not work because of it.
+    state.db.set_setting(SETUP_STEP, Step::Deploy.as_str())?;
+    Ok(Redirect::to("/setup").into_response())
 }
 
 pub async fn project(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<ProjectForm>) -> Res {
@@ -535,7 +579,11 @@ pub async fn project(State(state): State<AppState>, AuthUser(user): AuthUser, Cl
     if has_domain && let Err(why) = normalize_domain(&f.domain) {
         return refuse(&why, None);
     }
-    let id = match routes::add_project(&state, &user, &ip, f.name.trim(), f.repo_url.trim(), f.branch.trim()) {
+    let (repo, branch) = if f.uploads.is_empty() { (f.repo_url.trim(), f.branch.trim()) } else { ("", "main") };
+    if repo.is_empty() && f.uploads.is_empty() {
+        return refuse("Enter the address of the repository, or choose to upload builds.", None);
+    }
+    let id = match routes::add_project(&state, &user, &ip, f.name.trim(), repo, branch) {
         Ok(id) => id,
         Err(why) => return refuse(&why, None),
     };
@@ -661,13 +709,35 @@ pub async fn database(State(state): State<AppState>, AuthUser(user): AuthUser, C
 
 // ---------- deploy ----------
 
+/// What stands in for the Deploy button if there is no repository to deploy from.
+fn how_to_upload(state: &AppState, headers: &HeaderMap, p: &Project) -> Markup {
+    let url = routes::dashboard_url(state, headers);
+    markup! {
+        ol.howto {
+            li { a href="/account" { "Create an API token" } " that is limited to " strong { (p.name) } "." }
+            li { "On the computer with the finished build, put the token into the variable " code { "TOKEN" } " and run:" pre.log style="margin-top:8px" { (source_ui::from_terminal(&url, p.id)) } }
+            li { "Come back to this page and press \"Show the upload\"." }
+        }
+        @if url.starts_with("http://") && !routes::is_local(&routes::host_of(headers)) { div style="margin-bottom:16px" { (alert("", "This address is not encrypted, so others on the way can read the token. Give the dashboard a domain with HTTPS first.")) } }
+        p.help { "GitHub Actions can do this at every push. The examples are on " a href=(format!("/projects/{}#upload", p.id)) { "the page of " (p.name) } "." }
+    }
+}
+
 fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>, latest: Option<&rhinoserve_core::models::Deploy>, key_saved: bool) -> Result<Markup, AppError> {
     let Some(p) = project else { return Ok(project_first(Step::Deploy)) };
     let button = |class: &str, text: &str| markup! { form method="post" action="/setup/deploy" { (about(p)) button class=(class) type="submit" { (icon("play")) (text) } } };
+    let show_upload = || markup! { a.btn.outline href="/setup?step=deploy" { "Show the upload" } };
     let Some(d) = latest else {
+        if !p.has_repo() {
+            return Ok(card(Some(&format!("Upload {}", p.name)), Some("Rhino Serve unpacks what you send, starts it, and checks that it answers. Nothing is built on this server."), markup! {
+                (how_to_upload(state, headers, p))
+                div.card-actions { (show_upload()) (finish_button("btn ghost")) }
+            }));
+        }
         return Ok(card(Some(&format!("Deploy {}", p.name)), Some("Rhino Serve fetches the code, builds it, starts it, and checks that it answers. You can watch."), markup! {
             div.card-actions { (button("btn", "Deploy")) (finish_button("btn ghost")) }
             @if has_database(p) { p.help { "It gets " code { (DATABASE_URL) } " from the step before." } }
+            @if ssh::address(&p.repo_url).is_some() && p.deploy_key.is_none() { p.help { "If the repository is private, first " a href=(format!("/projects/{}#source", p.id)) { "create a key for it" } " and add that where it is hosted." } }
         }));
     };
     let log = markup! {
@@ -681,13 +751,14 @@ fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>,
                 (app_link(state, headers, p)?)
                 @if !key_saved { div style="margin-top:16px" { (alert("", "You have not saved your recovery key yet. You need it if you ever lose this server.")) } }
                 div.card-actions { (finish_button("btn")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Open the project" } @if !key_saved { a.btn.ghost href="/setup?step=key" { "Save the recovery key" } } }
-                p.help style="margin-top:16px" { "It runs with the variables it had when it was deployed. If you changed one since, such as " code { (DATABASE_URL) } ", deploy it again." }
-                div style="margin-top:12px" { (button("btn outline sm", &format!("Deploy {} again", p.name))) }
+                p.help style="margin-top:16px" { "It runs with the variables it had when it was deployed. If you changed one since, such as " code { (DATABASE_URL) } ", " @if p.has_repo() { "deploy it again." } @else { "upload it again." } }
+                @if p.has_repo() { div style="margin-top:12px" { (button("btn outline sm", &format!("Deploy {} again", p.name))) } }
             }))
         } @else if !status::is_active(&d.status) {
             (views::not_running(d))
-            div.row { (button("btn", &format!("Deploy {} again", p.name))) a.btn.outline href=(format!("/projects/{}", p.id)) { "Change its settings" } (finish_button("btn ghost")) }
-            @if d.status == status::FAILED { p.help { "Is the repository address wrong? Delete the project on its page, then create it again in the Project step." } }
+            div.row { @if p.has_repo() { (button("btn", &format!("Deploy {} again", p.name))) } @else { (show_upload()) } a.btn.outline href=(format!("/projects/{}", p.id)) { "Change its settings" } (finish_button("btn ghost")) }
+            @if !p.has_repo() { (card(Some(&format!("Upload {} again", p.name)), None, how_to_upload(state, headers, p))) }
+            @else if d.status == status::FAILED { p.help { "Is the repository address wrong? " a href="/setup?step=project" { "Correct it in the Project step" } "." } }
         }
         section.card { div.card-header { (head(&format!("Build log of {}", p.name))) } div.card-content { (log) } }
     })
@@ -728,6 +799,9 @@ pub async fn deploy(State(state): State<AppState>, AuthUser(user): AuthUser, Cli
         Ok(p) => p,
         Err(why) => return render(&state, &user, &headers, Step::Deploy, StatusCode::CONFLICT, Some(("destructive", &format!("Nothing was deployed. {why}"))), None),
     };
+    if !p.has_repo() {
+        return render(&state, &user, &headers, Step::Deploy, StatusCode::BAD_REQUEST, Some(("destructive", &format!("Nothing was deployed: {}", sources::NO_REPO))), None);
+    }
     // A second click shows the deploy that is running instead of queueing another.
     if !state.db.list_deploys(p.id, 1)?.first().is_some_and(|d| status::is_active(&d.status)) {
         let id = deploys::trigger(&state, p.id, "manual").await?;

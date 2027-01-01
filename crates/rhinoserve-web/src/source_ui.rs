@@ -10,6 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use maud::{Markup, html};
+use rhinoserve_core::models::{Project, User};
 use rhinoserve_core::{ssh, util};
 use serde::Deserialize;
 
@@ -19,6 +20,24 @@ pub struct SourceForm {
     action: String,
     #[serde(default)]
     repo_url: String,
+}
+
+/// Change where a project's code comes from, or say what is wrong with the address. Empty: it only
+/// takes uploads.
+pub(crate) fn set_address(state: &AppState, user: &User, ip: &str, p: &Project, url: &str) -> anyhow::Result<Result<(), &'static str>> {
+    if !url.is_empty()
+        && let Err(why) = util::validate_repo_url(url) {
+            return Ok(Err(why));
+        }
+    state.db.set_repo_url(p.id, url)?;
+    source_changed(state, p.id);
+    state.audit(&user.username, ip, "project.repo", &p.name, if url.is_empty() { "removed: uploads only" } else { url });
+    Ok(Ok(()))
+}
+
+/// What the poller said was about the way things were before.
+fn source_changed(state: &AppState, id: i64) {
+    state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
 pub async fn save(
@@ -36,21 +55,16 @@ pub async fn save(
     };
     let done = |note: &str| page(StatusCode::OK, None, Some(note));
     let fail = |why: &str| page(StatusCode::BAD_REQUEST, Some(why), None);
-    // What the poller said was about the way things were before.
-    let changed = || state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).retain(|project, _| *project != id);
+    let changed = || source_changed(&state, id);
     match f.action.as_str() {
         "address" => {
             let url = f.repo_url.trim();
             if url == p.repo_url {
                 return done("The repository address is the same as before.");
             }
-            if !url.is_empty()
-                && let Err(e) = util::validate_repo_url(url) {
-                    return fail(e);
-                }
-            state.db.set_repo_url(id, url)?;
-            changed();
-            state.audit(&user.username, &ip, "project.repo", &p.name, if url.is_empty() { "removed: uploads only" } else { url });
+            if let Err(why) = set_address(&state, &user, &ip, &p, url)? {
+                return fail(why);
+            }
             done(if url.is_empty() {
                 "Saved. This project now only takes uploads. The running app stays as it is."
             } else if state.db.previews_of(id)?.is_empty() {
@@ -134,13 +148,12 @@ pub fn source_card(v: &ProjectPage) -> Markup {
         div #source {}
         @if let Some(problem) = &v.source_problem { div style="margin-bottom:12px" { (alert("destructive", &format!("New commits are not noticed: {problem}."))) } }
         form method="post" action=(format!("/projects/{}/source", p.id)) {
-            input type="hidden" name="action" value="address";
             div.field { label for="ru" { "Repository address" }
                 input.input #ru type="text" name="repo_url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="git@github.com:you/app.git"
                     value=(safe_to_repeat(&p.repo_url)) aria-describedby="ruh";
                 p.help #ruh { "Empty: this project only takes uploads." }
             }
-            div.field { button.btn type="submit" { "Save address" } }
+            div.field { input type="hidden" name="action" value="address"; button.btn type="submit" { "Save address" } }
         }
         @if p.has_repo() {
             @if let Some(key) = key {
@@ -261,13 +274,20 @@ pub fn node_example(url: &str, project: i64, branch: &str, arm: bool) -> String 
     workflow(branch, arm, steps, &upload_step(url, project))
 }
 
+/// The commands that pack a folder and send it.
+pub fn from_terminal(url: &str, project: i64) -> String {
+    format!(
+        "tar -czf app.tar.gz -C folder-with-the-files .\ncurl --fail-with-body -H \"Authorization: Bearer $TOKEN\" -X POST -T app.tar.gz \\\n  {url}/api/v1/projects/{project}/upload"
+    )
+}
+
 pub fn upload_card(v: &ProjectPage) -> Markup {
     let (p, arm) = (v.project, cfg!(target_arch = "aarch64"));
     let plain = v.base_url.starts_with("http://");
     card(Some("Upload a build"), Some("Build somewhere else, such as in GitHub Actions, and send only the files to run. Recommended for Rust, and for servers with 1 GB of memory."), html! {
         div #upload {}
         p.small { "Send a " code { ".tar.gz" } " of the files to run. It is started and checked like every deploy, and you can roll back to it. There is no build on this server." }
-        ol.small {
+        ol.howto.small style="margin-top:8px" {
             li { a href="/account" { "Create an API token" } " that is limited to this project." }
             li { "In the repository on GitHub, open Settings, Secrets and variables, Actions, and save it as " code { "RHINOSERVE_TOKEN" } "." }
             li { "Save one of the examples below as " code { ".github/workflows/deploy.yml" } " and push." }
@@ -277,10 +297,7 @@ pub fn upload_card(v: &ProjectPage) -> Markup {
         @if p.auto_deploy && p.has_repo() { div style="margin:12px 0" { (alert("", "Auto-deploy is on, so a push is also built on this server. Turn it off if you upload builds.")) } }
         details { summary { "GitHub Actions for Rust" } pre.log #example-rust { (rust_example(v.base_url, p.id, &p.branch, arm)) } }
         details { summary { "GitHub Actions for Node.js" } pre.log #example-node { (node_example(v.base_url, p.id, &p.branch, arm)) } }
-        details { summary { "From a terminal" } pre.log #example-curl {
-            "tar -czf app.tar.gz -C folder-with-the-files .\n"
-            "curl --fail-with-body -H \"Authorization: Bearer $TOKEN\" -X POST -T app.tar.gz \\\n  " (v.base_url) "/api/v1/projects/" (p.id) "/upload"
-        } }
+        details { summary { "From a terminal" } pre.log #example-curl { (from_terminal(v.base_url, p.id)) } }
         p.help style="margin-top:8px" {
             "At most " (crate::uploads::MAX_MB) " MB packed and 2 GB unpacked. A single program is started by itself, and a folder with "
             code { "package.json" } " with its start script. For anything else, set the start command under Commands, or put a " code { "rhinoserve.toml" } " in the archive. "
