@@ -113,7 +113,7 @@ mkdir -p "$(dirname "$KEY")" && cp "$WORK/other/secret.key" "$KEY"
 refuses_to_start "is not the key"
 cmp -s "$KEY" "$WORK/other/secret.key" && [ "$(stored)" = "$BEFORE" ] && pass "with the wrong key it refuses to start and changes nothing" || fail "a wrong key was not handled safely"
 printf '%s\n' "$RECOVERY" | tr 'A-Z-' 'a-z ' | rhinoserve key import >"$WORK/out" || fail "the right recovery key was refused"
-has "is kept as" <"$WORK/out" && cmp -s "$KEY" "$WORK/key.kept" && [ "$(mode_of "$KEY")" = 600 ] && pass "the recovery key restores the file, and the key that was there is kept" || fail "import: $(cat "$WORK/out")"
+has "is kept as" <"$WORK/out" && has "checked against SQLite" <"$WORK/out" && cmp -s "$KEY" "$WORK/key.kept" && [ "$(mode_of "$KEY")" = 600 ] && pass "the recovery key restores the file, and the key that was there is kept" || fail "import: $(cat "$WORK/out")"
 start_server
 settings_page | has from-before-encryption && pass "and every secret can be read again" || fail "secrets are lost after restoring the key"
 if [ "$MODE" = system ]; then

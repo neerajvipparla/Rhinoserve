@@ -106,7 +106,8 @@ pub fn import_key(db: &Db, path: &Path) -> Result<()> {
     let mut text = String::new();
     std::io::stdin().read_line(&mut text)?;
     let replaced = db.import_key(path, &text)?;
-    println!("the secret key is in place at {}", path.display());
+    // Names the database, so that forgetting --database-url is noticed.
+    println!("the secret key is in place at {}, checked against {}", path.display(), db.describe());
     if let Some(old) = replaced {
         println!("the key that was there is kept as {}", old.display());
     }
