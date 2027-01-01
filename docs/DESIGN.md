@@ -575,8 +575,10 @@ Where the code differs from, or narrows, the design above:
   certificate the first time a visitor reaches a domain (on-demand TLS), renews it, and forwards
   decrypted requests to Rhino Serve's proxy on loopback.
   - **One static Caddyfile.** `Rhino Serve caddy-config [--email you@x.com] [--dashboard 127.0.0.1:8080]
-    [--upstream 127.0.0.1:8081]` prints it (`--internal` uses Caddy's private CA, for tests and private
-    networks; `--http-port/--https-port` for non-standard ports). Because certificates are on demand
+    [--upstream 127.0.0.1:480]` prints it (`--internal` uses Caddy's private CA, for tests and private
+    networks; `--http-port/--https-port` for non-standard ports). It turns Caddy's control port off,
+    because any program on the machine could use it to change the routing; restart Caddy after
+    editing the file. Because certificates are on demand
     there is nothing to regenerate or reload when a project's domains change.
   - **Permission check.** Before requesting any certificate Caddy calls
     `GET /api/v1/caddy/ask?domain=...` on the dashboard listener. rhinoserve answers 200 only for a
@@ -590,10 +592,12 @@ Where the code differs from, or narrows, the design above:
     ignored exactly as before. Without it every visitor looks like 127.0.0.1, which collapses
     per-client rate limits into one shared bucket and tells apps the request was plain HTTP. Caddy
     overwrites both headers from what it observed, so a visitor cannot forge them (tested).
-  - **Deployment shape.** `Rhino Serve serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:8081
+  - **Deployment shape.** `Rhino Serve serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:480
     --trust-local-proxy --dashboard-host dash.example.com [--secure-cookies]`, Caddy on 80 and 443
     with the printed Caddyfile (`caddy run --config Caddyfile`, or the packaged systemd service).
     Only 80 and 443 need to be open in the cloud firewall; rhinoserve's own ports stay on loopback.
+    The proxy's port is below 1024 on purpose: a deployed app could take a higher one while Rhino Serve
+    restarts, and Caddy would send it every site's requests.
     DNS for each domain must point at the machine (Let's Encrypt's HTTP/TLS challenge), and rhinoserve
     must be reachable by Caddy at the addresses in the Caddyfile.
   - **Public ports** (`Public port` card) are plain HTTP on the proxy's IP and are not covered by
@@ -613,19 +617,21 @@ Where the code differs from, or narrows, the design above:
 - **HTTPS from the dashboard:** the *HTTPS* page (`/https`) turns the Caddy integration above into
   one click, so a customer never has to SSH in. "Turn on HTTPS" runs these steps in a background job
   whose log the page shows: (1) get Caddy: on a server, download `caddy_<version>_linux_<arch>.tar.gz`
-  from Caddy's GitHub release, verify its SHA-512 against the release's published checksum file (a
-  mismatch is refused), unpack to `/opt/rhinoserve/caddy`; version pinned in `CADDY_VERSION` (the one the
-  tests run against); (2) build the Caddyfile (`caddy.rs`, same generator as `rhinoserve caddy-config`) and
+  from Caddy's GitHub release into a root-only folder, verify it against the SHA-512 built into
+  Rhino Serve (`CADDY_SHA512`; a mismatch is refused and the Caddy already there stays), and put it at
+  `/opt/rhinoserve/caddy`; version pinned in `CADDY_VERSION` (the one the tests run against); (2) build the Caddyfile (`caddy.rs`, same generator as `rhinoserve caddy-config`) and
   have Caddy validate it; (3) **move Rhino Serve's own proxy** from `--proxy-bind` to
-  `127.0.0.1:8081` *while running* (`ProxyControl`: the listener is closed and the socket confirmed
-  released before the new one binds), and believe `X-Forwarded-For`/`-Proto` from loopback; (4) check
+  `127.0.0.1:480` (8081 in `--dev`) *while running* (`ProxyControl`: the new address is opened before the old one
+  closes, unless both are the same port on overlapping addresses), believing `X-Forwarded-For`/`-Proto` from loopback from before the first connection; (4) check
   ports 80 and 443 are free (a program holding one is named), then start Caddy as `rhinoserve-caddy.service`
   and wait until it answers; (5) save `https.enabled/mode/email` in the settings table. Any failure
   stops Caddy and puts the proxy back where it was; nothing is remembered. "Turn off" stops Caddy and
-  restores the proxy and the previous header trust. On startup, if HTTPS is on, the proxy binds to
+  restores the proxy and the previous header trust; if the public port cannot be taken back it says so,
+  starts Caddy again and stays on. On startup, if HTTPS is on, the proxy binds to
   loopback straight away (never briefly on a public port) and Caddy is re-applied from the database,
-  so a restart needs no human; if loopback is taken it falls back to `--proxy-bind` rather than
-  serving nothing.
+  so a restart needs no human; if that port is taken it stops Caddy and falls back to `--proxy-bind`
+  rather than serving nothing. If HTTPS is off but its Caddy service is there (Rhino Serve was killed
+  while turning it on), that Caddy is stopped first, because it holds port 80.
   - **Modes.** *Let's Encrypt* (visitors connect directly), *Cloudflare* (proxied DNS: Cloudflare's
     published ranges are downloaded, the last good copy is kept in settings for when Cloudflare cannot
     be reached, the visitor address comes from `CF-Connecting-IP` believed only from those ranges,
@@ -634,10 +640,16 @@ Where the code differs from, or narrows, the design above:
   - **The service.** `DynamicUser=yes` (no account to manage), `AmbientCapabilities` and bounding set
     limited to `CAP_NET_BIND_SERVICE`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
     `PrivateTmp`, its own `StateDirectory` for certificates, config in `/etc/rhinoserve/caddy/Caddyfile`
-    (outside the root-only data directory, which a dynamic user could not read). It reloads rather than
-    restarts when only the configuration changed. The unit was accepted by `systemd-analyze verify`
-    (systemd 255).
-  - **Not hijacking a hand-made setup.** If a `caddy.service` that Rhino Serve did not create is running,
+    (outside the root-only data directory, which a dynamic user could not read). Rhino Serve runs with
+    umask 077, so it sets the permissions Caddy needs itself, on every start: folders can be passed
+    through but not listed, and a readable file that only a closed `/etc/rhinoserve` protected is made
+    private before the folder opens. Caddy's control API is a unix socket in `/run/rhinoserve-caddy`
+    (0700), never `localhost:2019`. It reloads over that socket when only the configuration changed.
+  - **The dashboard's own domain.** `https::start_dashboard(state, domain, mode, email)` (and the
+    optional field on the form) turns HTTPS on, serves the dashboard on a name of its own, asks for the
+    certificate and reports through `state.https.progress()`; on failure everything goes back.
+    The *Dashboard address* card changes or removes the name later.
+  - **Not hijacking a hand-made setup.** If a `caddy.service` that Rhino Serve did not create is running or enabled,
     the page says so and refuses to continue (and `rhinoserve caddy-config` is the way to feed that Caddy).
     The page also explains why it cannot manage Caddy on a machine that is not Linux, not systemd, or
     where rhinoserve is not root. In `--dev` mode Caddy is a child process on high ports
@@ -651,19 +663,17 @@ Where the code differs from, or narrows, the design above:
     pointing elsewhere or missing, ports closed, certificate not ready, Cloudflare 52x errors with
     the matching fix, another web server on 443, and Cloudflare's own "Page not found" page caused by
     a Workers custom domain with Preview enabled (which we hit for real).
-  - **Tests.** Unit tests for settings, email validation, release URLs/checksums (including real lines
-    from Caddy's published checksum file), the unit file, CIDR matching, DNS classification, probe parsing,
+  - **Tests.** Unit tests for settings, email validation, the pinned release URLs and checksums, the unit file, CIDR matching, DNS classification, probe parsing,
     every diagnosis, the proxy token endpoint, the Cloudflare Caddyfile, and the enable/disable/failure/
     restart flows against a recording fake Caddy and a real listener move (including a regression test for
     the old port staying open under a multi-threaded runtime). `scripts/test-https-ui.sh` drives the real
-    forms with a **real Caddy**: 33 checks including turning it on, a certificate issued on demand, the app
+    forms with a **real Caddy**: 38 checks including turning it on, a certificate issued on demand, the app
     seeing https and the visitor's address, no certificate for an unserved name, the dashboard over HTTPS
     with a Secure cookie, surviving a rhinoserve restart, turning it off, and a port conflict rolling
     everything back with the proxy still serving.
-  - **Not tested here.** The systemd installer (download to `/opt/rhinoserve`, writing the unit, `systemctl`)
-    has not run on a real Linux server from this change: it is covered by unit tests of its pieces, the
-    real checksum format, and `systemd-analyze verify`, but its first real run is the first real test.
-    Let's Encrypt itself was exercised earlier by hand on a live domain; Cloudflare mode's address handling
+  - **On a real server.** `scripts/e2e/https.sh` runs the whole thing on systemd in CI: the real
+    download, permissions, the control socket, turning it off with port 80 taken, and the repair of an
+    older setup. Let's Encrypt itself was exercised earlier by hand on a live domain; Cloudflare mode's address handling
     is covered by unit tests and a hand-built equivalent running in production.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
