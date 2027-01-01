@@ -612,7 +612,7 @@ mv "$WORK/app-a" "$WORK/old-app-a"
 C=$(create app-a)
 D=$(deploy "$C"); wait_status "$D" failed
 says "a deploy is refused before it starts, and says why" "$D" 'the disk is almost full'
-check "nothing was fetched for it" [ ! -e "$FULL/projects/$C/repo.git" ]
+check "nothing was fetched for it" [ -z "$(ls -A "$FULL/fetch" 2>/dev/null)" ]
 stop_server TERM
 
 echo

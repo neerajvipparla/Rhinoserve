@@ -471,7 +471,8 @@ impl Worker<'_> {
         let mut tree = Tree { root: self.dir.join(TREE), folders: HashSet::from([PathBuf::new()]), entries: 0, limit: self.limits.entries };
         let mut bytes = 0u64;
         let mut archive = tar::Archive::new(input);
-        let damaged = |e: std::io::Error| anyhow!("the archive is damaged: {}", one_line(&e.to_string()));
+        // Without the parser's own words: those quote the bytes it could not read.
+        let damaged = |_: std::io::Error| anyhow!("the archive is damaged, or what is packed in it is not a tar file");
         for entry in archive.entries().map_err(damaged)? {
             let mut entry = entry.map_err(damaged)?;
             self.check()?;
