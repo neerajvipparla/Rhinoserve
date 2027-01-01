@@ -15,14 +15,14 @@ const PASSWORD: &str = "correct horse";
 
 /// A request to the dashboard. Comes straight from `ip`, unless that is an X-Forwarded-For.
 #[derive(Clone)]
-struct Client {
+pub(crate) struct Client {
     state: AppState,
     peer: String,
     headers: Vec<(String, String)>,
 }
 
 impl Client {
-    fn new(state: &AppState, peer: &str) -> Self {
+    pub(crate) fn new(state: &AppState, peer: &str) -> Self {
         Self { state: state.clone(), peer: peer.into(), headers: vec![("host".into(), "box.example".into())] }
     }
 
@@ -42,11 +42,11 @@ impl Client {
         router(self.state.clone()).oneshot(req).await.unwrap()
     }
 
-    async fn get(&self, path: &str) -> Response {
+    pub(crate) async fn get(&self, path: &str) -> Response {
         self.send("GET", path, "").await
     }
 
-    async fn post(&self, path: &str, form: &str) -> Response {
+    pub(crate) async fn post(&self, path: &str, form: &str) -> Response {
         self.send("POST", path, form).await
     }
 
@@ -55,7 +55,7 @@ impl Client {
     }
 
     /// This client with the session it gets from signing in.
-    async fn signed_in(&self) -> Self {
+    pub(crate) async fn signed_in(&self) -> Self {
         let res = self.sign_in("admin", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         self.clone().with("cookie", &session(&res).expect("a session"))
@@ -68,7 +68,7 @@ fn session(res: &Response) -> Option<String> {
     Some(cookie.split(';').next().unwrap().to_string())
 }
 
-async fn text(res: Response) -> String {
+pub(crate) async fn text(res: Response) -> String {
     String::from_utf8(to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
 }
 
@@ -76,7 +76,7 @@ fn location(res: &Response) -> &str {
     res.headers().get("location").map_or("", |l| l.to_str().unwrap())
 }
 
-fn with_admin() -> AppState {
+pub(crate) fn with_admin() -> AppState {
     let state = test_state();
     state.db.create_user("admin", &auth::hash_password(PASSWORD).unwrap()).unwrap();
     state

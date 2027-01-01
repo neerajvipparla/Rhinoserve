@@ -333,7 +333,7 @@ fn settings(v: &View) -> Markup {
         })))
         (card(Some("Workers"), Some("Processes that run as long as the app does, without a port, such as one that takes work from a queue."), form("workers", html! {
             @for (i, (name, command)) in set.workers.iter().map(|(n, c)| (n.as_str(), c.as_str())).chain([("", "")]).enumerate() {
-                div.grid-form {
+                div.grid-form style="margin-bottom:14px" {
                     div { label for=(format!("wn{i}")) { "Name" } input.input id=(format!("wn{i}")) type="text" name="name" value=(name) placeholder="queue" spellcheck="false" autocomplete="off"; }
                     div { label for=(format!("wr{i}")) { "Command" } input.input id=(format!("wr{i}")) type="text" name="run" value=(command) placeholder="node worker.js" spellcheck="false" autocomplete="off"; }
                 }
@@ -344,7 +344,7 @@ fn settings(v: &View) -> Markup {
         (card(Some("Scheduled jobs"), Some("Commands that run at set times while the project is live."), form("jobs", html! {
             @let blank = (String::new(), Job { schedule: String::new(), timezone: "UTC".into(), run: String::new(), timeout_minutes: 60 });
             @for (i, (name, job)) in set.jobs.iter().chain([(&blank.0, &blank.1)]).enumerate() {
-                div.grid-form {
+                div.grid-form style="margin-bottom:14px" {
                     div { label for=(format!("jn{i}")) { "Name" } input.input id=(format!("jn{i}")) type="text" name="name" value=(name) placeholder="nightly" spellcheck="false" autocomplete="off"; }
                     div { label for=(format!("jr{i}")) { "Command" } input.input id=(format!("jr{i}")) type="text" name="run" value=(job.run) placeholder="node report.js" spellcheck="false" autocomplete="off"; }
                     div { label for=(format!("js{i}")) { "Schedule" } input.input id=(format!("js{i}")) type="text" name="schedule" value=(job.schedule) placeholder="0 3 * * *" spellcheck="false" autocomplete="off"; }
@@ -398,6 +398,58 @@ mod tests {
         ] {
             let why = read(&pairs).unwrap_err();
             assert!(why.starts_with(want), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_saves_runs_and_deletes_only_what_belongs_to_its_project() {
+        use crate::auth_tests::{Client, text, with_admin};
+        let state = with_admin();
+        let (p, other) = (state.db.create_project("api", "/r", "main").unwrap(), state.db.create_project("other", "/r", "main").unwrap());
+        let preview = state.db.create_preview(p, "api-x", "/r", "x").unwrap();
+        let owner = Client::new(&state, "203.0.113.5").signed_in().await;
+        let path = format!("/projects/{p}/background");
+        let page = text(owner.get(&path).await).await;
+        assert!(page.contains("Nothing is live") && page.contains("No folder is kept"), "{page}");
+
+        let res = owner.post(&path, "what=workers&name=queue&run=node+w.js+--token%3Ds3cret&name=&run=").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(text(res).await.contains("Saved. This applies from the next deploy."));
+        assert_eq!(state.db.get_project(p).unwrap().unwrap().background.set.workers["queue"], "node w.js --token=s3cret");
+        let entry = state.db.recent_audit(1, None).unwrap().remove(0);
+        assert_eq!((entry.action.as_str(), entry.detail.as_str()), ("project.background", "workers: queue"), "no command in the audit log");
+
+        // What was typed stays on the page when it is refused, and nothing is stored.
+        let res = owner.post(&path, "what=jobs&name=nightly&run=x&schedule=61+*+*+*+*&timezone=UTC&minutes=5").await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let page = text(res).await;
+        assert!(page.contains("The schedule of the job `nightly` has `61` for the minute") && page.contains("61 * * * *"), "{page}");
+        assert!(state.db.get_project(p).unwrap().unwrap().background.set.jobs.is_empty());
+
+        // A preview has no settings of its own.
+        assert_eq!(owner.post(&format!("/projects/{preview}/background"), "what=keep&keep=x").await.status(), StatusCode::NOT_FOUND);
+        let page = text(owner.get(&format!("/projects/{preview}/background")).await).await;
+        assert!(page.contains("branch preview") && !page.contains("name=\"what\""));
+
+        // Logs: only of this project, and only by names that are in the database.
+        let d = state.db.create_deploy(p, "main", "test").unwrap();
+        state.db.set_deploy_plan(d, r#"{"stack":"x","install":null,"build":[],"run":{"kind":"static","dir":".","spa":false},"health":null,"background":{"workers":{"queue":"w"},"jobs":{"nightly":{"schedule":"0 3 * * *","run":"n"}}}}"#).unwrap();
+        state.db.promote_deploy(p, d).unwrap();
+        let run = state.db.start_job_run(p, d, "nightly", Some(5)).unwrap().unwrap();
+        let logs = async |project: i64, query: &str| text(owner.get(&format!("/projects/{project}/logs?{query}")).await).await;
+        assert!(logs(p, "worker=queue").await.contains(&format!("/projects/{p}/logs/stream?deploy={d}&amp;worker=queue")));
+        assert!(logs(p, &format!("run={run}")).await.contains(&format!("Job nightly, run {run}")));
+        for (project, query) in [(p, "worker=nope".to_string()), (p, "worker=..%2F..%2Fx".to_string()), (other, format!("run={run}")), (p, "run=999".to_string())] {
+            assert!(logs(project, &query).await.contains("There is no such log."), "{query}");
+            assert_eq!(owner.get(&format!("/projects/{project}/logs/stream?{query}")).await.status(), StatusCode::NOT_FOUND, "{query}");
+        }
+        let page = text(owner.get(&path).await).await;
+        assert!(page.contains("not running") && page.contains("nightly") && page.contains("running"), "{page}");
+
+        for (action, name, why) in [("jobs/run", "nightly", "is not running"), ("folders/delete", "..", "no such kept folder")] {
+            let res = owner.post(&format!("/projects/{p}/{action}"), &format!("name={name}")).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            assert!(text(res).await.contains(why), "{action}");
         }
     }
 }

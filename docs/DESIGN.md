@@ -88,9 +88,14 @@ commands = ["npm run build"]
 [workers]
 queue = "node worker.js"
 
+[deploy]
+before = "npm run migrate"        # once, in the new release, before the swap
+
 [cron.nightly]
-schedule = "0 3 * * *"            # UTC
+schedule = "0 3 * * *"
+timezone = "Europe/Berlin"        # default: UTC
 run      = "node jobs/nightly.js"
+timeout_minutes = 30              # default: 60
 
 [storage]
 keep = ["uploads"]                # persisted across releases
@@ -406,6 +411,40 @@ Where the code differs from, or narrows, the design above:
   - Git runs with `GIT_TERMINAL_PROMPT=0`, a restricted protocol list and
     `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"` so a host-key or
     passphrase prompt cannot hang a deploy. Only public or SSH-key-in-agent repos work for now.
+- **Besides the app** (`background.rs`, `jobs.rs`, `kept.rs` in `rhinoserve-web`; settings in
+  `rhinoserve-core/src/background.rs`). What a release runs is worked out at the deploy (page, else file)
+  and stored in the deploy's `plan`, so nothing has to guess later what a release had.
+  - **Kept folders:** `projects/<id>/keep/<path with / as +>`, each owned by the project's user inside a
+    `keep` that belongs to root. systemd resolves `ReadWritePaths` as root, so the user must not be able
+    to replace one with a link. The release gets an absolute link, placed while it is still root's alone;
+    a link or file in the repository on the way there is refused. After the build root compares what the
+    link says, without following it. A `+unused+<name>` mark stays until something of the app first runs,
+    so a failed first deploy does not settle the contents. What is inside is hostile: whoever copies
+    or measures it must not follow links.
+  - **The command before a deploy** uses the unit name of a build step, so cancelling, shutting down, the
+    clean-up at startup and deletion cover it without more code. It is asked to stop with SIGTERM, not
+    killed, and is never repeated by itself.
+  - **Units:**
+
+    | | `rhinoserve-worker-<project>-<deploy>-<name>` | `rhinoserve-job-<project>-<run>-<name>` |
+    |---|---|---|
+    | Started by | going live, a rollback, a relaunch | the clock in `jobs.rs`, "Run now" |
+    | Rhino Serve is killed | keeps running, is adopted | keeps running; the result waits in systemd |
+    | The machine restarts | started again with the app | recorded as failed, runs again when due |
+    | Deploy, rollback | all old ones end before the first new one starts | goes on in its own release, which is not pruned |
+    | A deploy is cancelled | not started yet at that point | not affected |
+    | Stop, delete | stopped; the slice is the safety net on deletion | the same |
+    | Left behind | ended at startup unless a live release has it | the same |
+
+  - **Why not systemd timers:** the clock has to be there anyway for the history, alerts and "Run now", and
+    there is one check that a job does not run twice (a unique index on unfinished runs). Time
+    zones work on every systemd version, dev mode is the same, and no timer can be left behind.
+    Each minute it looks for the latest due time in the last hour that has no run. So a restart, a slow
+    minute or a clock that is set back need no case of their own.
+  - **Memory:** everything but builds runs in `rhinoserve-<project>.slice`. Its limit is the sum of the limits
+    of the app units that are running in it, plus that of a release about to start; it is worked out
+    again when one of them is gone. Each unit keeps its own limit as well. An app that was started by
+    an older Rhino Serve joins the slice with its next deploy.
 - **Branch previews:** a preview is a child project (`parent_id`), so deploys, the proxy, rollback,
   deletion and the sandbox user are reused unchanged; the dashboard lists only top-level projects
   and shows "+N previews".

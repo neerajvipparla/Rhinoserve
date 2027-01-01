@@ -412,13 +412,13 @@ build_with app-b </dev/null
 touch "$WORK/app-b/eat-at-start"; commit app-b
 set_memory "$B" 64
 D=$(deploy "$B"); wait_status "$D" failed
-says "an app that runs out while starting says so, with its limit" "$D" 'the app ran out of memory. Either it reached its limit of 64 MB, or the server itself had none left'
+says "an app that runs out while starting says so, with its limit" "$D" 'the app ran out of memory. Either it reached its limit of 64 MB, which it shares with its workers and jobs, or the server itself had none left'
 says "a first deploy does not claim an older release is live" "$D" 'no live release yet'
 rm "$WORK/app-b/eat-at-start"; commit app-b
 D=$(deploy "$B"); goes_live "$D"
 check "the limit from the settings is in force" [ "$(systemctl show -p MemoryMax --value "rhinoserve-$D")" = $((64 * 1024 * 1024)) ]
 via app-b /eat >/dev/null || true
-explained() { has '[rhinoserve] the app ran out of memory and was stopped. Either it reached its limit of 64 MB, or the server itself had none left' <"$DATA/projects/$B/logs/app-$D.log"; }
+explained() { has '[rhinoserve] the app ran out of memory and was stopped. Either it reached its limit of 64 MB, which an app shares with its workers and jobs, or the server itself had none left' <"$DATA/projects/$B/logs/app-$D.log"; }
 answers() { via app-b / | has ok; }
 check "a live app that runs out has it explained in its log" soon explained
 check "and comes back by itself" soon answers

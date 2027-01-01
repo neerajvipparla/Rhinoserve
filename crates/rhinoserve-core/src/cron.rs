@@ -96,7 +96,7 @@ impl Schedule {
         let found = self.zone.to_ambiguous_timestamp(wall);
         let moments = match found.offset() {
             AmbiguousOffset::Gap { .. } if self.hours == EVERY_HOUR => vec![],
-            AmbiguousOffset::Fold { .. } if self.hours == EVERY_HOUR => vec![found.clone().earlier(), found.later()],
+            AmbiguousOffset::Fold { .. } if self.hours == EVERY_HOUR => vec![found.earlier(), found.later()],
             _ => vec![found.compatible()],
         };
         moments.into_iter().filter_map(|t| Some(t.ok()?.as_second())).collect()
