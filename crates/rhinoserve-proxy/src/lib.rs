@@ -21,7 +21,7 @@ use axum::http::header::{
 use axum::http::uri::{Authority, Parts as UriParts, PathAndQuery, Scheme};
 use axum::http::{StatusCode, Uri, Version};
 use routes::RouteStats;
-use server::{Connections, Limits, Port};
+use server::{Connections, Limits, Port, now};
 use axum::response::{IntoResponse, Response};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::client::legacy::Client;
@@ -36,11 +36,12 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// Header names built once at compile time. Removing or inserting by `&str` would validate and
@@ -102,8 +103,6 @@ pub const CHECK_PATH: &str = "/.well-known/rhinoserve-check/";
 /// Pseudo project id for the dashboard itself, so it can be reached on its own hostname.
 pub const DASHBOARD: i64 = 0;
 
-/// How long an upstream may take to send response headers.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Requests one release may have in flight, half of them from one visitor. An app that stops
 /// answering fills this up and then gets 503s, instead of taking every connection and socket the
 /// other apps need.
@@ -628,7 +627,7 @@ impl Proxy {
         let upgrade = is_upgrade(req.headers());
         let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
 
-        let (parts, body) = req.into_parts();
+        let (parts, mut body) = req.into_parts();
         let Some(uri) = upstream_uri(&upstream, parts.uri.path_and_query()) else {
             return text(StatusCode::BAD_REQUEST, "invalid request target");
         };
@@ -655,26 +654,40 @@ impl Proxy {
             }
         }
 
+        // While a visitor is uploading, the app is not the one being waited for.
+        let upload = (!body.is_end_stream()).then(|| Arc::new(AtomicU64::new(now())));
+        if let Some(asked) = &upload {
+            body = Body::new(Upload { inner: body, asked: asked.clone() });
+        }
         let mut out = Request::new(body);
         *out.method_mut() = parts.method;
         *out.uri_mut() = uri;
         *out.version_mut() = Version::HTTP_11;
         *out.headers_mut() = headers;
 
-        let mut response = match tokio::time::timeout(RESPONSE_TIMEOUT, self.client.request(out)).await
-        {
-            Err(_) => {
+        let limit = self.connections.limits.answer;
+        let answer = self.client.request(out);
+        let answer = match &upload {
+            None => tokio::time::timeout(limit, answer).await.ok(),
+            Some(asked) => tokio::select! {
+                biased;
+                answer = answer => Some(answer),
+                _ = silent(asked, limit) => None,
+            },
+        };
+        let mut response = match answer {
+            None => {
                 stats.record(504, micros(started));
                 stats.record_upstream_error();
                 return text(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
             }
-            Ok(Err(e)) => {
+            Some(Err(e)) => {
                 tracing::debug!(port = upstream.port, "upstream error: {e}");
                 stats.record(502, micros(started));
                 stats.record_upstream_error();
                 return text(StatusCode::BAD_GATEWAY, "upstream unavailable");
             }
-            Ok(Ok(r)) => r,
+            Some(Ok(r)) => r,
         };
         if project != DASHBOARD {
             strip_session_set_cookie(response.headers_mut());
@@ -688,14 +701,14 @@ impl Proxy {
                 guard.mark_stream();
                 let upstream_upgrade = hyper::upgrade::on(&mut response);
                 let (parts, _) = response.into_parts();
+                let Limits { head: goodbye, stall, .. } = self.connections.limits;
                 tokio::spawn(async move {
                     // Held until the tunnel closes, so a drain waits for open WebSockets.
                     let _guard = guard;
                     if let (Ok(client_io), Ok(upstream_io)) =
                         (client_upgrade.await, upstream_upgrade.await)
                     {
-                        let (mut c, mut u) = (TokioIo::new(client_io), TokioIo::new(upstream_io));
-                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                        tunnel(TokioIo::new(client_io), TokioIo::new(upstream_io), goodbye, stall).await;
                     }
                 });
                 return Response::from_parts(parts, Body::empty());
@@ -734,6 +747,73 @@ fn too_many() -> Response {
 pub fn forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
     let last = headers.get_all(&X_FORWARDED_FOR).iter().next_back()?.to_str().ok()?.rsplit(',').next()?;
     Some(last.trim().parse::<IpAddr>().ok()?.to_canonical())
+}
+
+/// A request body on its way to an app. `asked` is since when the app has had all there is of it,
+/// or 0 while the visitor still has to send more.
+struct Upload {
+    inner: Body,
+    asked: Arc<AtomicU64>,
+}
+
+impl HttpBody for Upload {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        self.asked.store(if polled.is_pending() { 0 } else { now() }, Ordering::Relaxed);
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Done once an app has had everything an [`Upload`] could give it for `limit`, without answering.
+async fn silent(asked: &AtomicU64, limit: Duration) {
+    loop {
+        let left = match asked.load(Ordering::Relaxed) {
+            0 => limit,
+            since => Duration::from_millis(since).saturating_add(limit).saturating_sub(Duration::from_millis(now())),
+        };
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(left).await;
+    }
+}
+
+/// Pass bytes both ways between a visitor and an app until both have finished. Once one of them
+/// has, the other gets `goodbye` to finish too: a broken app might never do it, and would keep the
+/// connection of every visitor who has left. Nor may either leave what it is sent lying for `stall`.
+async fn tunnel<A: AsyncRead + AsyncWrite, B: AsyncRead + AsyncWrite>(visitor: A, app: B, goodbye: Duration, stall: Duration) {
+    async fn pass(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin, stall: Duration) -> std::io::Result<()> {
+        let mut buf = vec![0u8; 8 * 1024];
+        loop {
+            let n = from.read(&mut buf).await?;
+            if n == 0 {
+                return to.shutdown().await;
+            }
+            tokio::time::timeout(stall, async {
+                to.write_all(&buf[..n]).await?;
+                to.flush().await
+            })
+            .await??;
+        }
+    }
+    let ((from_visitor, to_visitor), (from_app, to_app)) = (tokio::io::split(visitor), tokio::io::split(app));
+    let mut up = pin!(pass(from_visitor, to_app, stall));
+    let mut down = pin!(pass(from_app, to_visitor, stall));
+    tokio::select! {
+        ended = &mut up => if ended.is_ok() { let _ = tokio::time::timeout(goodbye, down).await; },
+        ended = &mut down => if ended.is_ok() { let _ = tokio::time::timeout(goodbye, up).await; },
+    }
 }
 
 fn header_value(s: &str) -> HeaderValue {

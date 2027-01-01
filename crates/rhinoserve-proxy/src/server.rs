@@ -40,6 +40,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io::{self, ErrorKind, IoSlice};
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsRawFd, RawFd};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -70,6 +71,8 @@ pub(crate) struct Limits {
     pub dashboard: (usize, usize),
     pub head: Duration,
     pub stall: Duration,
+    /// How long an app may take to send response headers, once it has the whole request.
+    pub answer: Duration,
 }
 
 impl Default for Limits {
@@ -79,6 +82,7 @@ impl Default for Limits {
             dashboard: (200, 100),
             head: Duration::from_secs(30),
             stall: Duration::from_secs(60),
+            answer: Duration::from_secs(120),
         }
     }
 }
@@ -92,7 +96,7 @@ pub(crate) enum Port {
 }
 
 /// Milliseconds since the first call, never 0.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     START.elapsed().as_millis() as u64 + 1
 }
@@ -106,6 +110,8 @@ struct Waiting {
     body: AtomicU64,
     /// To take more of a response.
     write: AtomicU64,
+    /// Whether some of the request body may still be unread.
+    uploading: AtomicBool,
     /// The visitor, unless this is a proxy on this machine that carries many.
     address: Option<IpAddr>,
     port: Port,
@@ -187,7 +193,7 @@ impl Pool {
 }
 
 pub(crate) struct Connections {
-    limits: Limits,
+    pub(crate) limits: Limits,
     apps: Pool,
     dashboard: Pool,
     /// Connections still speaking HTTP (not upgraded), to pick an idle one from.
@@ -417,6 +423,7 @@ struct RequestBody {
 
 impl RequestBody {
     fn new(inner: Incoming, waiting: &Arc<Waiting>, as_a_whole: bool) -> Self {
+        waiting.uploading.store(true, Relaxed);
         Self { inner, waiting: waiting.clone(), as_a_whole }
     }
 }
@@ -448,6 +455,7 @@ impl HttpBody for RequestBody {
 impl Drop for RequestBody {
     fn drop(&mut self) {
         mark(&self.waiting.body, false);
+        self.waiting.uploading.store(false, Relaxed);
     }
 }
 
@@ -529,8 +537,8 @@ impl Proxy {
         peer.to_canonical().is_loopback() && (port == Port::Dashboard || self.is_trusting_local_forwarding())
     }
 
-    /// Accept connections until `shutdown` resolves, then let the open ones finish their request.
-    /// If this future is dropped instead, the listener closes and open connections carry on.
+    /// Accept connections until `shutdown` resolves, then wait for the open ones to finish their
+    /// request and close. If this future is dropped instead, they do so without anyone waiting.
     pub(crate) async fn serve_with<H, F>(self: Arc<Self>, port: Port, listener: Arc<TcpListener>, shutdown: impl Future<Output = ()>, handler: H)
     where
         H: Fn(SocketAddr, Request) -> F + Clone + Send + Sync + 'static,
@@ -544,6 +552,7 @@ impl Proxy {
         }
         let id = self.connections.next.fetch_add(1, Relaxed);
         let (finished, unfinished) = watch::channel(());
+        let closing = Closing(self.clone(), id);
         let mut shutdown = pin!(shutdown);
         loop {
             let Accepted { stream, peer, address, reserved, _place } = tokio::select! {
@@ -563,8 +572,7 @@ impl Proxy {
             });
         }
         drop(listener);
-        self.connections.stop(id);
-        drop(unfinished);
+        drop((closing, unfinished));
         finished.closed().await;
     }
 
@@ -581,6 +589,7 @@ impl Proxy {
         let body = if dashboard { head } else { stall };
         let head = if self.is_trusting_local_forwarding() && peer.ip().to_canonical().is_loopback() { LOCAL_PROXY_HEAD } else { head };
 
+        let socket = io.stream.as_raw_fd();
         let service = service_fn(|req: hyper::Request<Incoming>| {
             let response = Serving::new(&waiting).map(|serving| {
                 let body = |inner: Incoming| {
@@ -619,6 +628,11 @@ impl Proxy {
                     }
                 }
                 _ = &mut timer => {
+                    // hyper notices this by itself, unless the client sent something after its
+                    // request. An app with nothing to say could then hold the connection for ever.
+                    if !waiting.uploading.load(Relaxed) && hung_up(socket) {
+                        break;
+                    }
                     let now = now();
                     let left = match waiting.deadline(head, body, stall) {
                         Some(deadline) if deadline <= now => break,
@@ -631,6 +645,27 @@ impl Proxy {
         }
         drop(listed); // before its slot is free, so that nobody picks it for closing again
     }
+}
+
+/// Asks the connections of a listener to finish when that listener closes, however it does.
+struct Closing(Arc<Proxy>, u64);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.connections.stop(self.1);
+    }
+}
+
+/// Whether the other side has closed this socket, even if it sent something first that nobody has
+/// read. `socket` has to be open.
+fn hung_up(socket: RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    const CLOSED: libc::c_short = libc::POLLRDHUP;
+    #[cfg(not(target_os = "linux"))]
+    const CLOSED: libc::c_short = libc::POLLHUP;
+    let mut poll = libc::pollfd { fd: socket, events: CLOSED, revents: 0 };
+    // SAFETY: one valid pollfd, and no waiting.
+    unsafe { libc::poll(&mut poll, 1, 0) == 1 && poll.revents & (CLOSED | libc::POLLHUP | libc::POLLERR) != 0 }
 }
 
 /// Allow this process to open as many sockets as the connection limit needs. systemd starts

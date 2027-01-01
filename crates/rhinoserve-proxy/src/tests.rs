@@ -1007,6 +1007,116 @@ async fn the_dashboards_own_port_has_connections_that_visitors_of_apps_cannot_ta
     }
 }
 
+/// An app that agrees to an upgrade, then does not close its side, and reads only if told to.
+async fn spawn_clingy_app(reads: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _ = s.read(&mut [0u8; 1024]).await;
+                s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n").await.unwrap();
+                while reads && s.read(&mut [0u8; 1024]).await.is_ok_and(|n| n > 0) {}
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn a_websocket_ends_soon_after_the_visitor_leaves_even_if_the_app_does_not_close_it() {
+    for reads in [true, false] {
+        let proxy = Proxy::with_limits("http", limits(10, 300, 300));
+        let addr = spawn_proxy(&proxy).await;
+        proxy.set_hosts(hosts(&[("ws.test", 1)]));
+        let up = Upstream::new(1, spawn_clingy_app(reads).await);
+        proxy.set_upstream(1, Some(up.clone()), None);
+        let mut visitor = open_tunnel(addr, "ws.test").await;
+        if !reads {
+            // More than fits on the way to the app, so the proxy is stuck with some of it.
+            let fill = vec![0u8; 64 * 1024];
+            while tokio::time::timeout(Duration::from_millis(100), visitor.write_all(&fill)).await.is_ok() {}
+        }
+        drop(visitor);
+        assert!(up.wait_drained(Duration::from_secs(3)).await, "app that reads: {reads}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(proxy.connections.free(), (10, 0));
+    }
+}
+
+#[tokio::test]
+async fn an_event_stream_ends_after_the_visitor_leaves_even_if_they_sent_something_first() {
+    let (proxy, addr, _) = limited_proxy(limits(10, 300, 300)).await;
+    let events = Router::new().route("/", get(|| async { ([(CONTENT_TYPE, "text/event-stream")], Body::new(Endless)) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = Upstream::new(3, listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, events).await.unwrap() });
+    proxy.set_hosts(hosts(&[("sse.test", 3)]));
+    proxy.set_upstream(3, Some(up.clone()), None);
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: sse.test\r\n\r\n").await.unwrap();
+    let _ = s.read(&mut [0u8; 1024]).await.unwrap();
+    for _ in 0..3 {
+        s.write_all(b"x").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(up.inflight(), 1, "they are still listening");
+    drop(s);
+    assert!(up.wait_drained(Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn the_time_an_app_has_to_answer_does_not_include_the_upload() {
+    let (proxy, addr, _) = limited_proxy(Limits { answer: Duration::from_millis(300), ..limits(10, 5_000, 5_000) }).await;
+    let post = |host: &str| format!("POST /len HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 8\r\n\r\n");
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(post("app.test").as_bytes()).await.unwrap();
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s.write_all(b"x").await.unwrap();
+    }
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200") && answer.ends_with('8'), "{answer}");
+
+    // The limit still holds for the app: with the body, without one, and if it never takes it all.
+    proxy.set_hosts(hosts(&[("stuck.test", 2)]));
+    proxy.set_upstream(2, Some(Upstream::new(2, spawn_stuck_app().await)), None);
+    for body in [0, 8, 32 << 20] {
+        let (mut read, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+        let started = Instant::now();
+        let upload = tokio::spawn(async move {
+            let _ = write.write_all(format!("POST / HTTP/1.1\r\nHost: stuck.test\r\nContent-Length: {body}\r\n\r\n").as_bytes()).await;
+            let _ = write.write_all(&vec![0u8; body]).await;
+            write
+        });
+        let mut answer = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), read.read_exact(&mut answer)).await.expect("the app may take for ever").unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 504", "a body of {body}");
+        assert!((250..2_000).contains(&started.elapsed().as_millis()), "{:?}", started.elapsed());
+        upload.abort();
+    }
+}
+
+#[tokio::test]
+async fn closing_a_listener_also_ends_its_keep_alive_connections() {
+    let (proxy, _, _) = limited_proxy(limits(10, 60_000, 60_000)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(proxy.clone().serve_project(1, listener, std::future::pending()));
+    let mut visitor = TcpStream::connect(addr).await.unwrap();
+    visitor.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    let _ = visitor.read(&mut [0u8; 1024]).await.unwrap();
+    let slow = tokio::spawn(async move { fetch(addr, "x", "GET", "/slow", "", b"").await.2 });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.abort();
+    assert!(closed_after(&mut visitor).await < Duration::from_millis(300), "it would go on reaching this project");
+    assert_eq!(slow.await.unwrap(), "slow one", "a request that is being served is finished first");
+}
+
 #[tokio::test]
 async fn websockets_and_event_streams_outlive_the_timeouts_and_are_not_requests_in_flight() {
     let (proxy, addr, _) = limited_proxy(limits(1_000, 200, 200)).await;
