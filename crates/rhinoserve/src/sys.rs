@@ -166,10 +166,17 @@ pub fn make_dir(path: &Path, mode: u32) -> Result<()> {
 /// Rename over `to`, and make the rename itself survive a power cut where the file system can.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     std::fs::rename(from, to).with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
-    if let Some(dir) = to.parent().and_then(|p| std::fs::File::open(p).ok()) {
-        let _ = dir.sync_all();
+    if let Some(dir) = to.parent() {
+        sync_dir(dir);
     }
     Ok(())
+}
+
+/// Have the disk remember which files are in this folder.
+pub fn sync_dir(dir: &Path) {
+    if let Ok(dir) = std::fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
 }
 
 /// Write a file in full or not at all: a temporary file next to it, then a rename over it.

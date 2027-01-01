@@ -105,8 +105,9 @@ pub fn need_server(sys: &Sys) -> Result<()> {
 fn check_machine(sys: &Sys) -> Result<()> {
     let missing: Vec<&str> = ["git", "curl", "tar", "useradd", "systemd-run", "ss"].into_iter().filter(|t| !sys.has(t)).collect();
     if !missing.is_empty() {
-        bail!("missing on this server: {}. Install with `apt-get update && apt-get install -y git curl tar passwd systemd iproute2`, then run this again", missing.join(", "));
+        bail!("missing on this server: {}. Install with `apt-get update && apt-get install -y git curl tar passwd systemd iproute2 dbus`, then run this again", missing.join(", "));
     }
+    check_dbus(sys)?;
     // Apps are locked down with options that older versions ignore without a word.
     let version = sys.run("systemctl", &["--version"])?;
     let version: u32 = version.split_whitespace().nth(1).and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0);
@@ -117,6 +118,17 @@ fn check_machine(sys: &Sys) -> Result<()> {
     let (id, release) = (os.get("ID").unwrap_or("unknown"), os.get("VERSION_ID").unwrap_or(""));
     if !matches!((id, release), ("ubuntu", "24.04" | "26.04") | ("debian", "12" | "13")) {
         say(format!("Note: {} is not tested. Ubuntu 24.04 and 26.04 and Debian 12 and 13 are. Continuing.", os.get("PRETTY_NAME").unwrap_or(id)));
+    }
+    Ok(())
+}
+
+pub const DBUS: &str = "/run/dbus/system_bus_socket";
+
+/// The server waits for builds with `systemd-run --wait`, which needs D-Bus, and refuses to start
+/// without it. A minimal Debian does not have it.
+pub fn check_dbus(sys: &Sys) -> Result<()> {
+    if !sys.path(DBUS).exists() {
+        bail!("D-Bus is not running on this server ({DBUS} is missing), and Rhino Serve needs it to build and start your apps. Nothing was changed. Install it with `apt-get update && apt-get install -y dbus`, then run this again. If it is installed already, start it with `systemctl start dbus.socket`");
     }
     Ok(())
 }
@@ -746,6 +758,39 @@ mod tests {
             uninstall::run(&s.sys, &how).unwrap();
             assert_eq!((s.exists(KEY), s.exists(DB)), (stays, stays));
         }
+    }
+
+    #[test]
+    fn a_server_without_d_bus_is_told_what_to_install_before_anything_is_changed() {
+        let s = Server::new();
+        std::fs::remove_file(s.path(DBUS)).unwrap();
+        let err = run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap_err().to_string();
+        assert!(err.contains("install -y dbus") && err.contains("Nothing was changed"), "{err}");
+        assert!(!s.exists(BIN) && !s.exists(UNIT) && !s.exists(ENV_FILE) && !s.exists("/srv/rhinoserve"));
+    }
+
+    /// The settings that name the PostgreSQL database go with the first uninstall. The next one, of a
+    /// server that has nothing to do with it, must still not take the key.
+    #[test]
+    fn a_key_that_was_kept_for_postgresql_is_kept_by_every_later_uninstall() {
+        const KEY: &str = "/etc/rhinoserve/secret.key";
+        let s = in_use();
+        s.write(KEY, "the key");
+        s.write(ENV_FILE, "RHINOSERVE_DATABASE_URL=postgres://u:p@h/db\n");
+        let program = s.path("/program");
+        std::fs::copy(s.path(BIN), &program).unwrap();
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert!(s.read(KEY) == "the key" && !s.exists(ENV_FILE));
+        // Cut short just before the program was deleted, and run again.
+        std::fs::copy(&program, s.path(BIN)).unwrap();
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert_eq!(s.read(KEY), "the key");
+        // A fresh server on SQLite, removed as well.
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert!(s.read(KEY) == "the key" && !s.exists(DB) && !s.exists(ENV_FILE));
+        let note: String = std::fs::read_dir(s.path("/etc/rhinoserve")).unwrap().map(|e| e.unwrap().path()).filter(|p| !p.ends_with("secret.key")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        assert!(note.contains("PostgreSQL") && !note.contains("u:p"), "whoever finds the key later learns what it is for: {note}");
     }
 
     #[test]

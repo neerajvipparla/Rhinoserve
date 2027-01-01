@@ -128,9 +128,16 @@ fn open_as_is(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// How many migrations a SQLite file has had, without changing it.
+/// How many migrations a SQLite file has had, without changing it. This reads the whole file, and
+/// fails if any of it is damaged: the number is on the first page, which can be fine when others are not.
 pub fn sqlite_schema_version(path: &Path) -> Result<i64> {
-    Ok(open_as_is(path)?.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    let conn = open_as_is(path)?;
+    let version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let verdict: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if verdict != "ok" {
+        bail!("it is damaged: {}", verdict.trim());
+    }
+    Ok(version)
 }
 
 /// Write a complete copy of a SQLite database to `to`, readable only by this user. SQLite makes
@@ -196,6 +203,17 @@ mod tests {
         let err = Db::open(&path).err().expect("must not open").to_string();
         assert!(err.contains("newer rhinoserve"), "{err}");
         assert_eq!(sqlite_schema_version(&path).unwrap(), 9999);
+
+        // One bad page in the middle, as after a bad sector. The first page still looks fine.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t (x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO t SELECT hex(randomblob(50)) FROM n;").unwrap();
+        drop(conn);
+        assert!(sqlite_schema_version(&path).is_ok());
+        let mut bytes = std::fs::read(&path).unwrap();
+        let middle = bytes.len() / 4096 - 3;
+        bytes[middle * 4096..(middle + 1) * 4096].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(sqlite_schema_version(&path).unwrap_err().to_string().contains("damaged"));
     }
 
     #[test]

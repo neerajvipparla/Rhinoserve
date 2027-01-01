@@ -7,7 +7,7 @@
 //! begun and is neither finished nor taken back.
 
 use crate::install::{self, check_ports, prepare, write_settings};
-use crate::service::{self, restore_database};
+use crate::service::{self, replace_database};
 use crate::sys::{BIN, CONFIG_DIR, DEFAULT_DATA_DIR, ENV_FILE, OPT_DIR, SERVICE, Settings, Sys, UNIT, Undo, ask, copy_file, db_files, free_bytes, human, make_dir, remove_if_there, rename, same_contents, say, write_file};
 use anyhow::{Context, Result, bail};
 use rhinoserve_core::db;
@@ -19,6 +19,8 @@ pub const DATA_DIR: &str = "/srv/serveit";
 /// In the data folder: the copy of serveit's database, for the way back. Becomes `previous` when the
 /// move is finished.
 pub const MOVING: &str = "moving";
+/// In that folder: the name of serveit's systemd service. Once it has been stopped, nothing else says.
+const OLD_UNIT: &str = "unit";
 const OLD_CONFIG_DIR: &str = "/etc/serveit";
 const OLD_CADDY: &str = "serveit-caddy.service";
 const CADDY_STATE: (&str, &str) = ("/var/lib/private/serveit-caddy", "/var/lib/private/rhinoserve-caddy");
@@ -131,8 +133,8 @@ fn running_apps(sys: &Sys, prefix: &str) -> Result<Vec<i64>> {
     Ok(app_units(&text, prefix))
 }
 
-fn apps_and_server_are_ours(sys: &Sys) -> bool {
-    service::is_active(sys, SERVICE) && running_apps(sys, "serveit-").is_ok_and(|apps| apps.is_empty())
+fn apps_and_server_are_ours(sys: &Sys, url: &str) -> bool {
+    service::works(sys, url) && running_apps(sys, "serveit-").is_ok_and(|apps| apps.is_empty())
 }
 
 fn stop_apps(sys: &Sys, prefix: &str) -> Result<()> {
@@ -161,7 +163,6 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
         }
         (None, None) => install::new_settings(args, &install::Data::default())?,
     };
-    let old_unit = running.as_ref().and_then(|r| r.unit.clone()).or_else(|| sys.ok("systemctl", &["cat", "serveit.service"]).then(|| "serveit.service".to_string()));
 
     // The default folder moves. One the owner chose, a link to one, or a disk mounted there, stays
     // where it is.
@@ -186,6 +187,11 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
     let here = if is_real_dir(&old) { &old } else { &new };
     let copy_here = here.join(MOVING).join("serveit.db");
     let resumed = here.join(MOVING).is_dir();
+    let known = |unit: &String| unit.ends_with(".service") && !unit.starts_with('-') && sys.ok("systemctl", &["cat", unit]);
+    let old_unit = running.as_ref().and_then(|r| r.unit.clone())
+        .or_else(|| std::fs::read_to_string(here.join(MOVING).join(OLD_UNIT)).ok().filter(known))
+        .or_else(|| Some("serveit.service".to_string()).filter(known));
+    let url = service::local_url(&settings)?;
     let had_database = [here.join("serveit.db"), here.join("rhinoserve.db"), copy_here.clone()].iter().any(|f| f.exists());
     if !had_database && !here.join("projects").is_dir() {
         let hint = if old.is_symlink() { " It is a link; is the disk it leads to there?" } else { "" };
@@ -193,13 +199,13 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
     }
     // Is there anything left to move?
     if !here.join("serveit.db").exists() && !(moves && is_real_dir(&old)) {
-        let works = running.is_none() && apps_and_server_are_ours(sys);
+        let works = running.is_none() && apps_and_server_are_ours(sys, &url);
         if resumed && works && (settings.uses_postgres() || here.join("rhinoserve.db").exists()) {
             finish(sys, &new)?; // the last step of a move that was cut short
         }
         if existing.is_some() && !here.join(MOVING).exists() && running.is_none() {
             if !works {
-                bail!("this server has already been moved, but Rhino Serve is not running. Run `rhinoserve install`: it starts it, or says why it does not start");
+                bail!("this server has already been moved, but Rhino Serve does not run or does not answer. Run `rhinoserve install`, which starts it if it is not running; `journalctl -u rhinoserve` says what is wrong");
             }
             say("This server has already been moved; Rhino Serve is running.");
             return Ok(());
@@ -226,12 +232,14 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
     crate::swap::offer(sys, args.swap, args.no_swap, args.yes)?;
 
     sys.hold_signals();
-    let url = service::local_url(&settings)?;
     let old_binary_needs_database = had_database && !settings.uses_postgres();
     let (old, new) = (&old, &new);
     let mut undo = Undo::default();
     let result = (|| {
         make_dir(&here.join(MOVING), 0o700)?;
+        if let Some(unit) = &old_unit {
+            write_file(&here.join(MOVING).join(OLD_UNIT), unit, 0o600)?;
+        }
 
         // ---- copies, while serveit is still running ----
         copy_config(sys, &settings, resumed, &mut undo)?;
@@ -284,7 +292,7 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
         // ---- the data ----
         let database = here.join("serveit.db");
         if copy_here.exists() && !database.exists() && !here.join("rhinoserve.db").exists() {
-            restore_database(&copy_here, &database)?; // going back was cut short just before this
+            replace_database(&copy_here, &database, false)?; // going back was cut short just before this
         }
         // If not, the database has its new name already, and the copy from before that is there.
         let has_old_name = database.exists();
@@ -316,17 +324,18 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
         }
         if had_database {
             undo.push("put the database back as it was", move || {
-                let (copy, database) = (new.join(MOVING).join("serveit.db"), new.join("rhinoserve.db"));
+                let (copy, database, old_name) = (new.join(MOVING).join("serveit.db"), new.join("rhinoserve.db"), new.join("serveit.db"));
+                if old_name.exists() && !database.exists() {
+                    return Ok(()); // it had not been renamed yet
+                }
                 if service::is_active(sys, SERVICE) || !copy.exists() {
                     bail!("{}", if copy.exists() { "Rhino Serve is still running" } else { "the copy of it is not there" });
                 }
                 // Renamed by an earlier attempt: Rhino Serve may have been used since.
-                if !has_old_name && database.exists() {
-                    service::set_aside(new, &database)?;
-                    say(format!("  kept the database as Rhino Serve left it, in the folder `{}` next to it", service::SET_ASIDE));
+                if let Some(kept) = replace_database(&copy, &database, !has_old_name)? {
+                    say(format!("  kept the database as Rhino Serve left it in {}", kept.display()));
                 }
-                db_files(&database).iter().try_for_each(|f| remove_if_there(f))?;
-                restore_database(&copy, &new.join("serveit.db"))
+                rename(&database, &old_name)
             });
         }
         if has_old_name {
@@ -375,6 +384,9 @@ pub fn move_over(sys: &Sys, args: &install::Args, program: &Path) -> Result<()> 
             }
             for dir in [old, new] {
                 let _ = remove_if_there(&dir.join(MOVING));
+            }
+            if old_unit.is_none() {
+                bail!("the move did not work, so everything of serveit is back where it was. Nothing was lost. serveit is not running: it was not a service when this began, so start it the way you did before.\nWhy: {e:#}");
             }
             bail!("the move did not work, so serveit is back as it was. Nothing was lost.\nWhy: {e:#}");
         }
@@ -548,10 +560,10 @@ mod tests {
         assert!(!s.exists("/srv/rhinoserve/moving") && users(&s, "/srv/rhinoserve/previous/serveit.db") == 1, "finished, and the old database is kept until the next update");
 
         // Again: nothing to do, and nothing is stopped.
-        let before = s.calls("systemctl").iter().filter(|c| c.contains("stop") || c.contains("start")).count();
+        let before = s.calls("systemctl").iter().filter(|c| !c.starts_with("show") && (c.contains("stop") || c.contains("start"))).count();
         std::fs::remove_dir_all(s.path("/proc/42")).unwrap();
         move_over(&s.sys, &yes(), &s.program("0.1.0", SCHEMA, STARTS_THE_APP)).unwrap();
-        assert_eq!(s.calls("systemctl").iter().filter(|c| c.contains("stop") || c.contains("start")).count(), before);
+        assert_eq!(s.calls("systemctl").iter().filter(|c| !c.starts_with("show") && (c.contains("stop") || c.contains("start"))).count(), before);
     }
 
     #[test]
@@ -857,6 +869,61 @@ mod tests {
                 assert!(!was_used || all_users(&s).iter().any(|u| u.contains("used")), "{at}");
             }
         }
+    }
+
+    #[test]
+    fn without_d_bus_serveit_is_not_even_stopped() {
+        let s = serveit_server();
+        std::fs::remove_file(s.path(install::DBUS)).unwrap();
+        let args = install::Args { from_serveit: true, ..yes() };
+        let err = install::run(&s.sys, &args, &install::Data::default(), &s.program("0.1.0", SCHEMA, STARTS_THE_APP)).unwrap_err().to_string();
+        assert!(err.contains("install -y dbus") && err.contains("Nothing was changed"), "{err}");
+        assert!(s.active("serveit.service") && s.active("serveit-7.service") && s.exists("/srv/serveit/serveit.db") && !s.exists(BIN));
+    }
+
+    #[test]
+    fn serveit_under_another_name_is_started_again_too() {
+        const UNIT_NAME: &str = "deploys.service";
+        let mut s = serveit_server();
+        for dir in ["active", "enabled", "etc/systemd/system"] {
+            std::fs::rename(s.path(&format!("/{dir}/serveit.service")), s.path(&format!("/{dir}/{UNIT_NAME}"))).unwrap();
+        }
+        std::fs::write(s.path("/proc/42/cgroup"), format!("0::/system.slice/{UNIT_NAME}\n")).unwrap();
+        let broken = s.program("0.1.1", SCHEMA, "exit 1");
+        s.film();
+        move_over(&s.sys, &yes(), &broken).unwrap_err();
+        let mut stopped = 0;
+        for moment in s.moments() {
+            s.power_cut_at(&moment);
+            if !s.active(UNIT_NAME) {
+                stopped += 1;
+                let _ = std::fs::remove_dir_all(s.path("/proc/42"));
+            }
+            let err = move_over(&s.sys, &yes(), &broken).unwrap_err().to_string();
+            assert!(err.contains("serveit is back as it was"), "{}: {err}", moment.display());
+            assert!(s.active(UNIT_NAME) && s.exists(&format!("/enabled/{UNIT_NAME}")), "{}", moment.display());
+        }
+        assert!(stopped > 3, "{stopped}");
+    }
+
+    #[test]
+    fn a_move_is_not_finished_while_the_new_service_does_not_answer() {
+        let s = serveit_server();
+        // Everything was moved and the last step was not done. The service runs, and does not answer.
+        move_over(&s.sys, &yes(), &s.program("0.1.0", SCHEMA, STARTS_THE_APP)).unwrap();
+        let _ = std::fs::remove_dir_all(s.path("/proc/42"));
+        std::fs::rename(s.path("/srv/rhinoserve/previous"), s.path("/srv/rhinoserve/moving")).unwrap();
+        s.write("/crashed/rhinoserve.service", "");
+        let restarts = || s.calls("systemctl").iter().filter(|c| c.starts_with("restart")).count();
+        let before = restarts();
+        move_over(&s.sys, &yes(), &s.program("0.1.1", SCHEMA, STARTS_THE_APP)).unwrap();
+        assert!(restarts() > before && !s.exists("/crashed/rhinoserve.service"), "it was started again, not called finished");
+        assert!(s.exists("/srv/rhinoserve/previous/serveit.db") && !s.exists("/srv/rhinoserve/moving"));
+
+        // And when nothing is left to finish, it says so instead of saying that it runs.
+        s.write("/crashed/rhinoserve.service", "");
+        let err = move_over(&s.sys, &yes(), &s.program("0.1.1", SCHEMA, "exit 1")).unwrap_err().to_string();
+        assert!(err.contains("already been moved, but"), "{err}");
     }
 
     #[test]

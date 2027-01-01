@@ -74,7 +74,7 @@ curl)
   out=; prev=
   for a; do [ "$prev" = --output ] && out=$a; prev=$a; done
   case "$last" in
-  */healthz) for u in rhinoserve serveit; do [ -e "$R/active/$u.service" ] && [ ! -e "$R/crashed/$u.service" ] && exit 0; done; exit 7;;
+  */healthz) for u in rhinoserve serveit deploys; do [ -e "$R/active/$u.service" ] && [ ! -e "$R/crashed/$u.service" ] && exit 0; done; exit 7;;
   */latest) cat "$R/releases/latest";;
   *) cp "$R/releases/${last##*/releases/}" "$out";;
   esac;;
@@ -110,6 +110,7 @@ impl Server {
             std::os::unix::fs::symlink("tool", tools.join(name)).unwrap();
         }
         let server = Self { sys: Sys::fake(&root, &tools), tools, dir, _turn: turn };
+        server.write(crate::install::DBUS, "");
         server.write("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n");
         server.write("/etc/group", "root:x:0:\n");
         server.write("/etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n");

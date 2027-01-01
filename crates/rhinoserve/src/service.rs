@@ -1,7 +1,7 @@
 //! The systemd service: its unit, whether it is healthy, and replacing the program it runs with a
 //! way back. `install`, `update` and `update --rollback` all go through [`put_in_place`].
 
-use crate::sys::{ask, BIN, SERVICE, Settings, Sys, UNIT, copy_file, db_files, free_bytes, human, make_dir, remove_if_there, rename, same_contents, say, write_file};
+use crate::sys::{ask, BIN, SERVICE, Settings, Sys, UNIT, copy_file, db_files, free_bytes, human, make_dir, remove_if_there, rename, same_contents, say, sync_dir, write_file};
 use anyhow::{Context, Result, bail};
 use rhinoserve_core::db;
 use std::path::{Path, PathBuf};
@@ -128,6 +128,11 @@ pub fn wait_healthy(sys: &Sys, service: &str, url: &str) -> Result<()> {
     }
 }
 
+/// Does the service run and answer?
+pub fn works(sys: &Sys, url: &str) -> bool {
+    is_active(sys, SERVICE) && wait_healthy(sys, SERVICE, url).is_ok()
+}
+
 /// The last lines the service logged, for an error message.
 pub fn recent_log(sys: &Sys) -> String {
     let log = sys.run("journalctl", &["-u", SERVICE, "-n", "8", "--no-pager", "-o", "cat"]).unwrap_or_default();
@@ -155,6 +160,9 @@ pub const SET_ASIDE: &str = "set-aside";
 /// In a kept folder: its database was replaced by another one, so nothing else has what is in it.
 /// Without this mark it is a copy from just before an update, and the one in use grew out of it.
 const ONLY_COPY: &str = "only-copy";
+/// In the folder of a way back to another database: that one, until it is put in place. A single
+/// rename does that, so whether it is still here says whether it was.
+const NEXT: &str = "next.db";
 
 /// Is the database in `previous` one that exists nowhere else?
 pub fn previous_is_only_copy(data: &Path) -> bool {
@@ -170,26 +178,44 @@ fn version_in(sys: &Sys, dir: &Path) -> String {
     version_of(sys, &dir.join("rhinoserve"), "the version before")
 }
 
-/// Move a database out of the way for good. Returns where it is now.
+/// The database in one of the kept folders. The one from before the move still has serveit's name.
+pub fn database_in(dir: &Path) -> PathBuf {
+    let moved = dir.join("serveit.db");
+    if moved.exists() { moved } else { dir.join("rhinoserve.db") }
+}
+
+/// Is this a database somebody can carry on with? Returns its layout number. One that is empty counts
+/// as damaged: a version that has started has made its tables.
+pub fn intact(db: &Path) -> Result<i64> {
+    match db::sqlite_schema_version(db)? {
+        0 => bail!("it is empty"),
+        layout => Ok(layout),
+    }
+}
+
+/// Keep a database for good, whatever happens to the original. Returns where. This gives the file a
+/// second name, which needs no space and works even if the disk can no longer read all of it.
 pub fn set_aside(data: &Path, db: &Path) -> Result<PathBuf> {
     let dir = data.join(SET_ASIDE);
     make_dir(&dir, 0o700)?;
+    // The last program to close a database moves its write-ahead log into it, and that is this one.
+    let _ = db::sqlite_schema_version(db);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let to = (now..).map(|n| dir.join(format!("rhinoserve-{n}.db"))).find(|p| !db_files(p).iter().any(|f| f.exists())).expect("some number is free");
-    for (from, to) in db_files(db).iter().zip(db_files(&to)) {
-        if from.exists() {
-            rename(from, &to)?;
-        }
+    for (from, to) in db_files(db).iter().zip(db_files(&to)).filter(|(from, _)| from.exists()) {
+        // Some file systems cannot give a file two names.
+        std::fs::hard_link(from, &to).or_else(|_| copy_file(from, &to, 0o600))?;
     }
+    sync_dir(&dir);
     Ok(to)
 }
 
 /// Delete one of the kept folders. A database in it that is still needed is set aside first.
 pub fn retire(sys: &Sys, data: &Path, name: &str) -> Result<()> {
     let dir = data.join(name);
-    let db = dir.join("rhinoserve.db");
+    let db = database_in(&dir);
     // A copy from before an update is not needed once the database that grew out of it works.
-    let spare = name == PREVIOUS && !previous_is_only_copy(data) && db::sqlite_schema_version(&data.join("rhinoserve.db")).is_ok();
+    let spare = name == PREVIOUS && !previous_is_only_copy(data) && intact(&data.join("rhinoserve.db")).is_ok();
     if db.exists() && !spare {
         let version = version_in(sys, &dir);
         let to = set_aside(data, &db)?;
@@ -209,41 +235,60 @@ fn discard(data: &Path, dir: &Path) -> Result<()> {
     remove_if_there(&scrap)
 }
 
-/// Save the database for a way back. One that is damaged can only be copied as it is, which is enough
-/// if it is about to be replaced.
-fn save_database(db: &Path, to: &Path, replaced: bool) -> Result<()> {
-    match db::copy_sqlite(db, to) {
-        Err(_) if replaced => db_files(db).iter().zip(db_files(to)).filter(|(from, _)| from.exists()).try_for_each(|(from, to)| copy_file(from, &to, 0o600)),
-        result => result,
-    }
+/// Copy a database that nobody has open, as it is, even if it is damaged.
+fn copy_as_it_is(db: &Path, to: &Path) -> Result<()> {
+    db_files(db).iter().zip(db_files(to)).filter(|(from, _)| from.exists()).try_for_each(|(from, to)| copy_file(from, &to, 0o600))
 }
 
-/// Put back a saved database. The service must be stopped. The write-ahead log of the one in use goes
-/// first: left next to another database file, SQLite could replay it into that one.
-pub fn restore_database(copy: &Path, db: &Path) -> Result<()> {
-    for file in &db_files(db)[..2] {
-        remove_if_there(file)?;
-    }
-    db_files(copy).iter().zip(db_files(db)).filter(|(from, _)| from.exists()).try_for_each(|(from, to)| copy_file(from, &to, 0o600))
+/// Put a database where another one is. There is one at every moment: after a power cut, a server that
+/// finds none starts with an empty one.
+fn move_in(from: &Path, db: &Path) -> Result<()> {
+    // The write-ahead log of the one in use goes first: left next to another database file, SQLite
+    // could replay it into that one. For the same reason the new one's comes last.
+    db_files(db)[..2].iter().try_for_each(|f| remove_if_there(f))?;
+    db_files(from).iter().zip(db_files(db)).rev().filter(|(from, _)| from.exists()).try_for_each(|(from, to)| rename(from, &to))
+}
+
+/// Put a saved database in the place of the one in use. The service must be stopped. Returns where the
+/// one in use is now, if it was to be kept.
+///
+/// What needs space on the disk comes first, so if that runs out, nothing has changed.
+pub fn replace_database(copy: &Path, db: &Path, keep: bool) -> Result<Option<PathBuf>> {
+    let data = db.parent().context("the database is in a folder")?;
+    let stage = data.join(PREPARING);
+    let staged = stage.join("rhinoserve.db");
+    let result = (|| {
+        remove_if_there(&stage)?;
+        make_dir(&stage, 0o700)?;
+        copy_as_it_is(copy, &staged)?;
+        let log = std::fs::metadata(&db_files(db)[0]).map_or(0, |m| m.len());
+        let differs = db.exists() && (log > 0 || !same_contents(copy, db));
+        let kept = if keep && differs { Some(set_aside(data, db)?) } else { None };
+        move_in(&staged, db)?;
+        Ok(kept)
+    })();
+    let _ = remove_if_there(&stage);
+    result
 }
 
 /// Put back everything in `restoring`, which is then gone. The database and its program belong
 /// together: if the database cannot be put back, the program is not either, and nothing is started.
 fn restore(sys: &Sys, data: &Path, keep_current: bool) -> Result<()> {
     let from = data.join(RESTORING);
-    let (copy, db) = (from.join("rhinoserve.db"), data.join("rhinoserve.db"));
+    let copy = from.join("rhinoserve.db");
     if copy.exists() {
-        if keep_current && db.exists() && !same_contents(&copy, &db) {
-            let to = set_aside(data, &db)?;
-            say(format!("  kept the database as it was until now in {}", to.display()));
+        if let Some(kept) = replace_database(&copy, &data.join("rhinoserve.db"), keep_current).context("putting the database back")? {
+            say(format!("  kept the database as it was until now in {}", kept.display()));
         }
-        restore_database(&copy, &db).context("putting the database back")?;
         say("  put the database back");
+        // What is in it is in use again, so nothing is lost with this copy any more.
+        remove_if_there(&from.join(ONLY_COPY))?;
     }
     if from.join("rhinoserve").is_file() {
         let version = version_in(sys, &from);
-        copy_file(&from.join("rhinoserve"), &sys.path(BIN), 0o755)?;
         write_file(&sys.path(UNIT), std::fs::read(from.join("rhinoserve.service"))?, 0o644)?;
+        // The program goes last. `recover` takes it as the sign that everything is back.
+        copy_file(&from.join("rhinoserve"), &sys.path(BIN), 0o755)?;
         sys.run("systemctl", &["daemon-reload"])?;
         say(format!("  put {version} back"));
     }
@@ -251,56 +296,68 @@ fn restore(sys: &Sys, data: &Path, keep_current: bool) -> Result<()> {
 }
 
 /// Finish, or take back, what an earlier command left half done. Every command that changes the
-/// installation calls this first. True if that brought the version before back.
+/// installation calls this first. True if that already is what somebody who asks to go back wants.
+///
+/// A server that works is never taken back: it can have been in use like that for weeks. What was
+/// there before is kept as the previous version, where `--rollback` finds it.
 pub fn recover(sys: &Sys, settings: &Settings, yes: bool) -> Result<bool> {
     let data = sys.path(settings.data_dir());
-    let (updating, restoring, bin) = (data.join(UPDATING), data.join(RESTORING), sys.path(BIN));
+    let Some(name) = [RESTORING, UPDATING].into_iter().find(|name| data.join(name).exists()) else { return Ok(false) };
+    let (dir, db, bin) = (data.join(name), data.join("rhinoserve.db"), sys.path(BIN));
+    let (saved, copy) = (dir.join("rhinoserve"), dir.join("rhinoserve.db"));
+    // Was that change itself a way back, to another database? And is that one in place?
+    let only_copy = dir.join(ONLY_COPY).exists();
+    let arrived = only_copy && !dir.join(NEXT).exists();
     let url = local_url(settings)?;
-    if updating.exists() && !restoring.exists() {
-        let saved = updating.join("rhinoserve");
-        if !saved.is_file() {
-            // There was no version before, only a database.
-            retire(sys, &data, UPDATING)?;
-            return Ok(false);
-        }
-        let only_copy = updating.join(ONLY_COPY).exists();
-        if same_contents(&saved, &bin) {
-            // The program is always the first thing to be replaced, so nothing was.
-            if only_copy { retire(sys, &data, UPDATING)? } else { discard(&data, &updating)? }
-            if !is_active(sys, SERVICE) {
-                say("An earlier change was cut short before it replaced anything. Starting Rhino Serve again");
-                if let Err(e) = start(sys, &url) {
-                    say(format!("It did not start: {e:#}"));
-                }
+    let damage = if settings.uses_postgres() || !(db.exists() || copy.exists()) { None } else { intact(&db).err() };
+    let old = version_in(sys, &dir);
+
+    let same = same_contents(&saved, &bin);
+    if same && !(arrived && name == UPDATING) {
+        // The program is the first thing to be replaced and the last to be put back. So nothing was
+        // replaced yet, or everything is back.
+        say(format!("An earlier change was cut short, and {old} is in place."));
+        if only_copy || damage.is_some() { retire(sys, &data, name)? } else { discard(&data, &dir)? }
+        sys.run("systemctl", &["daemon-reload"])?;
+        if !is_active(sys, SERVICE) {
+            say("Starting it again");
+            if let Err(e) = start(sys, &url) {
+                say(format!("It did not start: {e:#}"));
             }
-            return Ok(false);
         }
-        let (old, new) = (version_in(sys, &updating), version_of(sys, &bin, "another version"));
-        let works = is_active(sys, SERVICE) && wait_healthy(sys, SERVICE, &url).is_ok();
-        // If the database was being replaced too, a working service does not prove that it was.
-        let go_back = if works && !only_copy {
-            false
-        } else {
-            say(format!("An earlier change from {old} to {new} was cut short, and {}.", if works { "it is not certain that it finished" } else { "the service does not work now" }));
-            let question = format!("Go back to {old} and its database? The database in use now is kept, in {}.", settings.data_dir().join(SET_ASIDE).display());
-            match if yes { Some(true) } else { ask(&question, true) } {
-                Some(false) if !works => bail!("nothing was changed"),
-                Some(answer) => answer,
-                None => bail!("nothing was changed. To go back to {old} without being asked, add --yes"),
-            }
-        };
-        if !go_back {
-            say(format!("An earlier change to {new} was cut short, but it works. {} is kept as the previous one.", capital(&old)));
-            finish(sys, &data, false)?;
-            return Ok(false);
-        }
-        rename(&updating, &restoring)?;
-    }
-    if !restoring.exists() {
         return Ok(false);
     }
-    let (old, had_program) = (version_in(sys, &restoring), restoring.join("rhinoserve").is_file());
-    say(format!("Going back to {old}, which an earlier command did not finish:"));
+    let works = damage.is_none() && works(sys, &url);
+    let had_program = saved.is_file();
+    // Without a program there was no version before, only a database. And a way back that changed the
+    // program and not the database has not arrived: where it leads is still in `previous`.
+    if (!had_program && (works || name == UPDATING)) || (works && only_copy && !arrived) {
+        retire(sys, &data, name)?;
+        return Ok(false);
+    }
+    let new = version_of(sys, &bin, "another version");
+    let change = if had_program && !same { format!("An earlier change from {old} to {new}") } else { "An earlier change".to_string() };
+    if works {
+        say(format!("{change} was cut short, but {new} works, so it stays. What was there before is kept as the previous version."));
+        finish(sys, &data, name, arrived)?;
+        return Ok(arrived);
+    }
+
+    let problem = damage.map_or_else(|| "the service does not work now".to_string(), |e| format!("the database in use now cannot be read ({e:#})"));
+    say(format!("{change} was cut short, and {problem}."));
+    let (back, kept) = match (had_program, copy.exists()) {
+        (true, false) => (old.clone(), String::new()),
+        (program, _) => (if program { format!("{old} and its database") } else { "the database from before".into() }, format!(" The database in use now is kept, in {}.", settings.data_dir().join(SET_ASIDE).display())),
+    };
+    match if yes { Some(true) } else { ask(&format!("Go back to {back}?{kept}"), true) } {
+        Some(true) => {}
+        Some(false) => bail!("nothing was changed"),
+        None => bail!("nothing was changed. To go back to {back} without being asked, add --yes"),
+    }
+    if name == UPDATING {
+        rename(&dir, &data.join(RESTORING))?;
+    }
+    say(format!("Going back to {back}:"));
     sys.hold_signals();
     if sys.path(UNIT).exists() {
         sys.run("systemctl", &["stop", SERVICE])?;
@@ -309,9 +366,10 @@ pub fn recover(sys: &Sys, settings: &Settings, yes: bool) -> Result<bool> {
     if !had_program {
         return Ok(false);
     }
-    start(sys, &url).with_context(|| format!("{old} and its database are in place again, but it did not start"))?;
+    start(sys, &url).with_context(|| format!("everything from before is in place again, but {old} did not start"))?;
     say(format!("{} is running again.", capital(&old)));
-    Ok(true)
+    // If that change was itself a way back, it still has to be made.
+    Ok(!only_copy)
 }
 
 fn capital(text: &str) -> String {
@@ -319,13 +377,13 @@ fn capital(text: &str) -> String {
 }
 
 /// The change worked: what was there before becomes `previous`.
-fn finish(sys: &Sys, data: &Path, previous_is_in_use: bool) -> Result<()> {
+fn finish(sys: &Sys, data: &Path, name: &str, previous_is_in_use: bool) -> Result<()> {
     if previous_is_in_use {
         discard(data, &data.join(PREVIOUS))?;
     } else {
         retire(sys, data, PREVIOUS)?;
     }
-    rename(&data.join(UPDATING), &data.join(PREVIOUS))
+    rename(&data.join(name), &data.join(PREVIOUS))
 }
 
 /// What the owner has to know when the way back is blocked.
@@ -357,7 +415,9 @@ pub fn check_schema(sys: &Sys, settings: &Settings, release: &Release, yes: bool
     }
     let db = sys.path(settings.data_dir()).join("rhinoserve.db");
     if db.exists() {
-        let current = db::sqlite_schema_version(&db).context("the database cannot be read, so nothing was changed. `rhinoserve update --rollback` can bring back the copy from before the last update")?;
+        // An empty one is fine on a new server, but not where there was another one before.
+        let had_one = database_in(&sys.path(settings.data_dir()).join(PREVIOUS)).exists();
+        let current = if had_one { intact(&db) } else { db::sqlite_schema_version(&db) }.context("the database cannot be read, so nothing was changed. `rhinoserve update --rollback` can bring back the copy from before the last update")?;
         if release.schema.0 < current {
             bail!("version {} is from before the last change to the database layout and cannot read the database as it is now. Nothing was changed.
 `rhinoserve update --rollback` goes back to the previous version together with the database copy from that time.", release.version);
@@ -394,6 +454,9 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
         copy_file(&bin, &preparing.join("rhinoserve"), 0o755)?;
         write_file(&preparing.join("rhinoserve.service"), unit, 0o644)?;
     }
+    if let Some(copy) = database {
+        copy_as_it_is(copy, &preparing.join(NEXT))?;
+    }
     let old = version_in(sys, &preparing);
 
     sys.hold_signals();
@@ -404,7 +467,11 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
             sys.run("systemctl", &["stop", SERVICE])?;
         }
         if has_db {
-            save_database(&db, &preparing.join("rhinoserve.db"), database.is_some()).context("copying the database")?;
+            let copy = preparing.join("rhinoserve.db");
+            db::copy_sqlite(&db, &copy).or_else(|e| match database {
+                Some(_) => copy_as_it_is(&db, &copy), // the other one replaces it because it is damaged
+                None => Err(e),
+            }).context("copying the database")?;
             if database.is_some() {
                 write_file(&preparing.join(ONLY_COPY), "", 0o600)?;
             }
@@ -417,8 +484,8 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
         rename(&staged, &bin)?;
         write_file(&unit, &release.unit, 0o644)?;
         sys.run("systemctl", &["daemon-reload"])?;
-        if let Some(copy) = database {
-            restore_database(copy, &db)?;
+        if database.is_some() {
+            move_in(&updating.join(NEXT), &db)?;
             say("Put the other database in place");
         }
         say(format!("Starting version {}", release.version));
@@ -430,7 +497,7 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
             return discard(&data, &updating);
         }
         // `database` is the one from `previous`, which is in use now and no longer the only copy.
-        return finish(sys, &data, database.is_some()).with_context(|| format!("version {} is running, but tidying up after it failed", release.version));
+        return finish(sys, &data, UPDATING, database.is_some()).with_context(|| format!("version {} is running, but tidying up after it failed", release.version));
     };
 
     let what = if starting { "did not start" } else { "could not be put in place" };
@@ -608,9 +675,9 @@ pub mod tests {
     #[test]
     fn a_database_that_cannot_be_put_back_keeps_its_program_company_until_it_can() {
         let s = installed();
-        // The new version ruins the database, and something is in the way of the copy. On a real
-        // server that would be a full disk.
-        let bad = s.program("1.1.0", db::schema_versions(), "rm -f $R/srv/rhinoserve/rhinoserve.db*; mkdir -p $R/srv/rhinoserve/rhinoserve.db/x; exit 1");
+        // The new version ruins the database, and the copy cannot be made. On a real server that would
+        // be a full disk; here, a part of the saved database is a folder.
+        let bad = s.program("1.1.0", db::schema_versions(), "echo junk >$R/srv/rhinoserve/rhinoserve.db; mkdir $R/srv/rhinoserve/updating/rhinoserve.db-wal; exit 1");
         let err = put(&s, &bad, None).unwrap_err().to_string();
         assert!(err.contains("Both are safe in /srv/rhinoserve/restoring; do not delete it"), "{err}");
         assert_eq!(s.installed(), "1.1.0", "the old program does not come back without its database");
@@ -620,11 +687,73 @@ pub mod tests {
         s.write("/fail/systemctl", "");
         assert!(recover(&s.sys, &Settings::default(), true).is_err());
         std::fs::remove_file(s.path("/fail/systemctl")).unwrap();
+        std::fs::remove_dir(s.path("/srv/rhinoserve/restoring/rhinoserve.db-wal")).unwrap();
         assert_eq!(users(&s, "/srv/rhinoserve/restoring/rhinoserve.db"), 1);
 
-        assert!(recover(&s.sys, &Settings::default(), false).unwrap(), "what has begun is finished without asking");
+        // Nobody knows how long ago that was, so somebody has to agree.
+        let err = recover(&s.sys, &Settings::default(), false).unwrap_err().to_string();
+        assert!(err.contains("nothing was changed") && err.contains("--yes"), "{err}");
+        assert!(recover(&s.sys, &Settings::default(), true).unwrap());
         assert_eq!((s.installed().as_str(), users(&s, DB), s.active(SERVICE)), ("1.0.0", 1, true));
         assert!(!s.exists("/srv/rhinoserve/restoring"));
+    }
+
+    /// A server that finds no database makes an empty one, and its owner finds no users or projects.
+    #[test]
+    fn there_is_a_database_even_while_it_is_being_replaced() {
+        let s = installed();
+        let (db, copy) = (s.path(DB), s.path("/saved.db"));
+        db::copy_sqlite(&db, &copy).unwrap();
+        sql(&db, "INSERT INTO users (username, password_hash, created_at) VALUES ('later', 'h', 1)");
+        let before = databases(&s);
+
+        // No room for the copy: nothing has changed.
+        std::fs::create_dir(s.path("/saved.db-wal")).unwrap();
+        replace_database(&copy, &db, true).unwrap_err();
+        assert_eq!(databases(&s), before);
+        assert_eq!(std::fs::read_dir(s.path("/srv/rhinoserve")).unwrap().filter(|e| e.as_ref().unwrap().file_name() == PREPARING).count(), 0);
+        std::fs::remove_dir(s.path("/saved.db-wal")).unwrap();
+
+        // Somebody who looks all the time never finds it missing.
+        let looking = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let missing = scope.spawn(|| {
+                let mut missing = 0;
+                while looking.load(std::sync::atomic::Ordering::Relaxed) {
+                    missing += usize::from(!db.exists());
+                }
+                missing
+            });
+            let replaced: Vec<Result<()>> = (0..50).map(|_| {
+                Db::open(&db)?.create_user("later", "hash").ok();
+                replace_database(&copy, &db, true).map(drop)
+            }).collect();
+            looking.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert!(replaced.iter().all(Result::is_ok), "{replaced:?}");
+            assert_eq!(missing.join().unwrap(), 0);
+        });
+        let all = databases(&s);
+        assert_eq!((users(&s, DB), all.len(), all.iter().filter(|d| d.len() == 2).count()), (1, before.len() + 50, 50), "and every one that was replaced is kept");
+    }
+
+    /// What was written last can still be in the write-ahead log, if the service was killed.
+    #[test]
+    fn what_is_only_in_the_log_of_a_database_is_kept_with_it() {
+        let s = installed();
+        let (db, copy) = (s.path(DB), s.path("/saved.db"));
+        db::copy_sqlite(&db, &copy).unwrap();
+        let wal = s.path(&format!("{DB}-wal"));
+        // Copied while it is open: closing it would empty the log into the database.
+        let add = "PRAGMA journal_mode = WAL; INSERT INTO users (username, password_hash, created_at) VALUES ('later', 'h', 1)";
+        let copy_both = format!(".shell cp {0} {0}.keep; cp {0}-wal {0}-wal.keep", db.display());
+        assert!(std::process::Command::new("sqlite3").arg(&db).args([add, &copy_both]).status().unwrap().success());
+        std::fs::rename(s.path(&format!("{DB}.keep")), &db).unwrap();
+        std::fs::rename(s.path(&format!("{DB}-wal.keep")), &wal).unwrap();
+        std::fs::copy(&db, &copy).unwrap(); // without the log, the two are the same
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        replace_database(&copy, &db, true).unwrap();
+        assert!(databases(&s).contains(&vec!["later".to_string(), "owner".to_string()]), "{:?}", databases(&s));
+        assert_eq!(users(&s, DB), 1);
     }
 
     #[test]

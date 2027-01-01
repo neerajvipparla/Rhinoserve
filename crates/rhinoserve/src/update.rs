@@ -1,9 +1,8 @@
 //! `rhinoserve update`: fetch a release, check it, and put it in place with a way back.
 
 use crate::service::{self, Release};
-use crate::sys::{self, BIN, Settings, Sys, ask, make_dir, remove_if_there, say};
+use crate::sys::{self, BIN, Settings, Sys, ask, make_dir, remove_if_there, same_contents, say};
 use anyhow::{Context, Result, anyhow, bail};
-use rhinoserve_core::db;
 use rhinoserve_core::util::fmt_ts;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -49,6 +48,7 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
     crate::install::need_server(sys)?;
     let settings = Settings::load(sys)?.filter(|_| sys.path(BIN).is_file()).context("Rhino Serve is not installed as a service here. Run `rhinoserve install` first")?;
     let _lock = sys::lock(sys)?;
+    crate::install::check_dbus(sys)?;
     if args.rollback {
         return rollback(sys, &settings, args.yes);
     }
@@ -91,26 +91,30 @@ fn rollback(sys: &Sys, settings: &Settings, yes: bool) -> Result<()> {
     }
     let data = sys.path(settings.data_dir());
     let previous = data.join(service::PREVIOUS);
-    let (binary, copy, db) = (previous.join("rhinoserve"), previous.join("rhinoserve.db"), data.join("rhinoserve.db"));
-    if !binary.is_file() {
-        bail!("there is no previous version to go back to; one is kept after each update");
-    }
+    let (copy, db, installed) = (service::database_in(&previous), data.join("rhinoserve.db"), sys.path(BIN));
+    // After the move from serveit there is a database from before and no program. This version can
+    // read it, which matters if the one in use is damaged.
+    let binary = Some(previous.join("rhinoserve")).filter(|b| b.is_file()).unwrap_or_else(|| installed.clone());
+    let same = same_contents(&binary, &installed);
     let release = Release::of(sys, &binary)?;
     let version = &release.version;
-    let usable = db::sqlite_schema_version(&copy).is_ok_and(|v| v <= release.schema.0);
+    let usable = service::intact(&copy).is_ok_and(|v| v <= release.schema.0);
     let taken = std::fs::metadata(&copy).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| fmt_ts(d.as_secs() as i64)).unwrap_or_default();
 
     // A version and its database belong together. Is the one in use now not the one it needs?
     let why = if settings.uses_postgres() || !(db.exists() || copy.exists()) {
         None
     } else {
-        match db::sqlite_schema_version(&db) {
+        match service::intact(&db) {
             Err(e) => Some(format!("The database in use now cannot be read ({e:#}).")),
             Ok(now) if now > release.schema.0 => Some(format!("Version {version} cannot read the database as it is now.")),
             Ok(_) if service::previous_is_only_copy(&data) && usable => Some(format!("Version {version} has a database of its own, which was set aside when you went back from it.\nTo take the one in use now along instead, run `rhinoserve update --version {version}`.")),
             Ok(_) => None,
         }
     };
+    if same && why.is_none() {
+        bail!("there is no previous version to go back to; one is kept after each update");
+    }
     if let Some(why) = &why {
         say(why);
         if !usable {
@@ -124,9 +128,10 @@ fn rollback(sys: &Sys, settings: &Settings, yes: bool) -> Result<()> {
     } else {
         service::check_schema(sys, settings, &release, yes)?;
     }
-    say(format!("Going back to version {version}"));
+    say(if same { format!("Going back to that database, with version {version}") } else { format!("Going back to version {version}") });
     service::put_in_place(sys, settings, &binary, &release, why.is_some().then_some(copy.as_path()))?;
-    say(format!("Rhino Serve {version} is running. The version you left is kept: `rhinoserve update --rollback` returns to it."));
+    let left = if same { format!("The database you left is kept in {}.", settings.data_dir().join(service::PREVIOUS).display()) } else { "The version you left is kept: `rhinoserve update --rollback` returns to it.".to_string() };
+    say(format!("Rhino Serve {version} is running. {left}"));
     Ok(())
 }
 
@@ -207,7 +212,7 @@ mod tests {
     use super::*;
     use crate::service::tests::{installed, realistic, sql};
     use crate::testing::Server;
-    use rhinoserve_core::db::Db;
+    use rhinoserve_core::db::{self, Db};
 
     fn args(version: Option<&str>, rollback: bool, yes: bool) -> Args {
         Args { version: version.map(str::to_string), check: false, rollback, yes }
@@ -372,37 +377,197 @@ mod tests {
         assert!(!s.exists("/srv/rhinoserve/previous"), "the program is not needed any more");
     }
 
-    #[test]
-    fn a_damaged_database_is_when_going_back_has_to_work() {
+    /// Three ways a database goes bad: nothing in it makes sense, one page in the middle is gone as
+    /// after a bad sector, or the file is empty. The last two look fine from the outside.
+    const DAMAGE: [fn(&Server); 3] = [
+        |s| std::fs::write(s.path(DB), "junk".repeat(4000)).unwrap(),
+        |s| {
+            sql(&s.path(DB), "CREATE TABLE filler (x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO filler SELECT hex(randomblob(50)) FROM n");
+            let mut bytes = std::fs::read(s.path(DB)).unwrap();
+            let middle = bytes.len() / 4096 - 3;
+            bytes[middle * 4096..(middle + 1) * 4096].fill(0);
+            std::fs::write(s.path(DB), bytes).unwrap();
+        },
+        |s| std::fs::write(s.path(DB), "").unwrap(),
+    ];
+
+    fn damage(s: &Server, how: fn(&Server)) -> Vec<u8> {
+        sql(&s.path(DB), "PRAGMA wal_checkpoint(TRUNCATE)");
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(s.path(&format!("{DB}{suffix}")));
+        }
+        how(s);
+        std::fs::read(s.path(DB)).unwrap()
+    }
+
+    /// Version 1.1.0, with the database from before it in `previous`.
+    fn updated() -> Server {
         let s = installed();
         s.write(sys::ENV_FILE, "");
         let v2 = s.program("1.1.0", db::schema_versions(), "");
         service::put_in_place(&s.sys, &Settings::default(), &v2, &Release::of(&s.sys, &v2).unwrap(), None).unwrap();
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(s.path(&format!("{DB}{suffix}")));
+        s
+    }
+
+    const UNINSTALL: crate::uninstall::Args = crate::uninstall::Args { delete_data: false, yes: true };
+
+    #[test]
+    fn a_damaged_database_is_when_going_back_has_to_work() {
+        for how in DAMAGE {
+            let s = updated();
+            let damaged = damage(&s, how);
+            publish(&s, "1.2.0", db::schema_versions(), "", None);
+            let err = format!("{:#}", run(&s.sys, &args(None, false, true)).unwrap_err());
+            assert!(err.contains("nothing was changed") && err.contains("update --rollback"), "an update says what helps: {err}");
+            assert!(run(&s.sys, &args(None, true, false)).unwrap_err().to_string().contains("nothing was changed"), "it asks");
+            run(&s.sys, &args(None, true, true)).unwrap();
+            assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.0.0", "owner"));
+            assert!(damaged.is_empty() || std::fs::read(s.path("/srv/rhinoserve/previous/rhinoserve.db")).unwrap() == damaged, "the damaged one is kept too: somebody may be able to repair it");
+            // Going forward again takes the good one along.
+            run(&s.sys, &args(None, true, true)).unwrap();
+            assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.1.0", "owner"));
         }
-        s.write(DB, &"junk".repeat(4000));
-        assert!(run(&s.sys, &args(None, true, false)).unwrap_err().to_string().contains("nothing was changed"), "it asks");
-        // Uninstalling keeps the copy for the same reason; that it is there is checked below.
-        run(&s.sys, &args(None, true, true)).unwrap();
-        assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.0.0", "owner"));
-        assert!(s.read("/srv/rhinoserve/previous/rhinoserve.db").starts_with("junk"), "the damaged one is kept too: somebody may be able to repair it");
-        // Going forward again takes the good one along.
-        run(&s.sys, &args(None, true, true)).unwrap();
-        assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.1.0", "owner"));
     }
 
     #[test]
     fn uninstalling_keeps_the_only_copy_that_can_be_read() {
+        for how in DAMAGE {
+            let s = updated();
+            damage(&s, how);
+            crate::uninstall::run(&s.sys, &UNINSTALL).unwrap();
+            assert_eq!(set_aside(&s), ["owner"]);
+        }
+        let s = updated();
+        crate::uninstall::run(&s.sys, &UNINSTALL).unwrap();
+        assert!(set_aside(&s).is_empty() && names(&s, DB) == "owner", "a copy of a database that is fine is not kept");
+    }
+
+    /// After the move from serveit, `previous` has a database by its old name and no program.
+    #[test]
+    fn the_copy_from_before_the_move_is_as_good_as_one_from_before_an_update() {
+        fn moved() -> Server {
+            let s = installed();
+            s.write(sys::ENV_FILE, "");
+            std::fs::remove_dir_all(s.path("/srv/rhinoserve/previous")).unwrap(); // from the first install
+            std::fs::create_dir(s.path("/srv/rhinoserve/previous")).unwrap();
+            db::copy_sqlite(&s.path(DB), &s.path("/srv/rhinoserve/previous/serveit.db")).unwrap();
+            s
+        }
+        let s = moved();
+        assert!(run(&s.sys, &args(None, true, true)).unwrap_err().to_string().contains("no previous version"), "nothing is wrong, so nothing is replaced");
+        drop(s);
+        for how in DAMAGE {
+            let s = moved();
+            damage(&s, how);
+            crate::uninstall::run(&s.sys, &UNINSTALL).unwrap();
+            assert_eq!(set_aside(&s), ["owner"]);
+            drop(s);
+
+            let s = moved();
+            let damaged = damage(&s, how);
+            assert!(run(&s.sys, &args(None, true, false)).unwrap_err().to_string().contains("nothing was changed"), "it asks");
+            run(&s.sys, &args(None, true, true)).unwrap();
+            assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.0.0", "owner"), "the same version, with the copy");
+            assert!(damaged.is_empty() || std::fs::read(s.path("/srv/rhinoserve/previous/rhinoserve.db")).unwrap() == damaged);
+            // There is nothing to go back to now: that one is damaged.
+            assert!(run(&s.sys, &args(None, true, true)).unwrap_err().to_string().contains("no previous version"));
+            assert_eq!(names(&s, DB), "owner");
+        }
+    }
+
+    /// The new version would not start without D-Bus. It is better to hear that while the old one runs.
+    #[test]
+    fn without_d_bus_an_update_changes_nothing() {
         let s = installed();
         s.write(sys::ENV_FILE, "");
-        let v2 = s.program("1.1.0", db::schema_versions(), "");
-        service::put_in_place(&s.sys, &Settings::default(), &v2, &Release::of(&s.sys, &v2).unwrap(), None).unwrap();
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(s.path(&format!("{DB}{suffix}")));
+        publish(&s, "1.1.0", db::schema_versions(), "", None);
+        std::fs::remove_file(s.path(crate::install::DBUS)).unwrap();
+        let before = s.calls("systemctl").len();
+        for rollback in [false, true] {
+            let err = run(&s.sys, &args(None, rollback, true)).unwrap_err().to_string();
+            assert!(err.contains("install -y dbus") && err.contains("Nothing was changed"), "{err}");
         }
-        s.write(DB, &"junk".repeat(4000));
-        crate::uninstall::run(&s.sys, &crate::uninstall::Args { delete_data: false, yes: true }).unwrap();
-        assert_eq!(set_aside(&s), ["owner"]);
+        assert_eq!((s.installed().as_str(), s.calls("systemctl").len()), ("1.0.0", before));
+        assert!(s.active(sys::SERVICE));
+    }
+
+    /// Going back failed for want of disk space. The owner made room and started the new version by
+    /// hand, or the server was restarted. It has worked for weeks.
+    #[test]
+    fn a_server_that_works_is_never_taken_back_by_an_update() {
+        for yes in [false, true] {
+            let s = installed();
+            s.write(sys::ENV_FILE, "");
+            let v2 = s.program("1.1.0", db::schema_versions(), "[ -e $R/room ] || { mkdir -p $R/srv/rhinoserve/updating/rhinoserve.db-wal; exit 1; }");
+            service::put_in_place(&s.sys, &Settings::default(), &v2, &Release::of(&s.sys, &v2).unwrap(), None).unwrap_err();
+            assert!(s.exists("/srv/rhinoserve/restoring/rhinoserve"));
+            std::fs::remove_dir(s.path("/srv/rhinoserve/restoring/rhinoserve.db-wal")).unwrap();
+            s.write("/room", "");
+            s.sys.run("systemctl", &["start", sys::SERVICE]).unwrap();
+            sql(&s.path(DB), ADD_WORK);
+
+            publish(&s, "1.1.0", db::schema_versions(), "", None);
+            run(&s.sys, &args(None, false, yes)).unwrap();
+            assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.1.0", "owner,two-weeks-of-work"));
+            assert!(s.active(sys::SERVICE) && !s.exists("/srv/rhinoserve/restoring") && set_aside(&s).is_empty());
+            // The version before is where `--rollback` looks for it, and takes the work along.
+            run(&s.sys, &args(None, true, false)).unwrap();
+            assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), ("1.0.0", "owner,two-weeks-of-work"));
+        }
+    }
+
+    /// The same after a power cut, at every step of an update that failed and of a rollback.
+    #[test]
+    fn weeks_after_a_power_cut_an_update_leaves_a_working_server_alone() {
+        let mut s = Server::new();
+        s.write(sys::ENV_FILE, "");
+        let (v1, v2) = (realistic(&s, "1.0.0", 12), realistic(&s, "2.0.0", 13));
+        let v3 = s.program("3.0.0", (14, 1), "exit 1");
+        Db::open(&s.path(DB)).unwrap();
+        sql(&s.path(DB), "PRAGMA user_version = 12");
+        let put = |s: &Server, program: &Path| service::put_in_place(&s.sys, &Settings::default(), program, &Release::of(&s.sys, program).unwrap(), None);
+        put(&s, &v1).unwrap();
+        put(&s, &v2).unwrap();
+        s.film();
+        put(&s, &v3).unwrap_err();
+        run(&s.sys, &args(None, true, true)).unwrap();
+        let mut left_behind = 0;
+        for moment in s.moments() {
+            s.power_cut_at(&moment);
+            if s.exists("/crashed/rhinoserve.service") {
+                continue; // such a server does not work, and its owner notices
+            }
+            left_behind += ["updating", "restoring"].iter().filter(|d| s.exists(&format!("/srv/rhinoserve/{d}"))).count();
+            let (version, at) = (s.installed(), moment.display());
+            sql(&s.path(DB), ADD_WORK);
+            s.write("/releases/latest", &format!("https://github.com/neerajvipparla/rhinoserve/releases/tag/v{version}"));
+            run(&s.sys, &args(None, false, true)).unwrap_or_else(|e| panic!("{at}: {e:#}"));
+            assert_eq!(s.installed(), version, "{at}");
+            assert!(names(&s, DB).contains("two-weeks-of-work") && s.active(sys::SERVICE), "{at}: {}", names(&s, DB));
+            assert!(!s.exists("/srv/rhinoserve/updating") && !s.exists("/srv/rhinoserve/restoring"), "{at}");
+            let previous = Release::of(&s.sys, &s.path("/srv/rhinoserve/previous/rhinoserve")).unwrap().version;
+            assert!(previous != version && previous != "3.0.0", "{at}: `--rollback` leads to {previous}");
+        }
+        assert!(left_behind > 2, "{left_behind}");
+    }
+
+    /// Whoever repeats a command that was cut short wants what it was for.
+    #[test]
+    fn a_rollback_that_was_cut_short_ends_where_it_was_going_when_it_is_repeated() {
+        // Each version has a database of its own, and version 2 can read both.
+        for (times_before, arrives_at) in [(0, ("2.0.0", "2.0.0,owner,two-weeks-of-work")), (1, ("1.0.0", "owner"))] {
+            let mut s = back_from_version_2();
+            for _ in 0..times_before {
+                run(&s.sys, &args(None, true, true)).unwrap();
+            }
+            s.film();
+            run(&s.sys, &args(None, true, true)).unwrap();
+            for moment in s.moments() {
+                s.power_cut_at(&moment);
+                let at = moment.display();
+                run(&s.sys, &args(None, true, true)).unwrap_or_else(|e| panic!("{at}: {e:#}"));
+                assert_eq!((s.installed().as_str(), names(&s, DB).as_str()), arrives_at, "{at}");
+            }
+        }
     }
 }
