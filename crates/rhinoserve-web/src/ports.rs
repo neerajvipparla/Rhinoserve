@@ -61,6 +61,19 @@ async fn stop(l: Listener) {
     let _ = l.task.await;
 }
 
+/// Listen on `addr`. A port closed a moment ago, such as one that is opened again because its
+/// replacement was refused, can still be held by a child process that is just being started and has
+/// a copy of the old socket. So a port in use gets a moment to become free.
+async fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    for _ in 0..10 {
+        match TcpListener::bind(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            done => return done,
+        }
+    }
+    TcpListener::bind(addr).await
+}
+
 /// Make the open listeners match the database: start the ones that are missing, stop the ones
 /// that are no longer wanted or whose project changed. Returns a message for every project whose
 /// listener could not be started. Does nothing (and says so) if the proxy is off.
@@ -106,7 +119,7 @@ pub async fn sync(state: &AppState) -> Vec<(i64, String)> {
             continue;
         }
         let addr = SocketAddr::new(proxy_bind.ip(), port);
-        match TcpListener::bind(addr).await {
+        match bind(addr).await {
             Ok(listener) => {
                 tracing::info!("project {project} is also served on http://{addr}");
                 let proxy = state.proxy.clone();
@@ -150,6 +163,21 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_free_a_moment_later_is_opened() {
+        let state = crate::state::test_state_with_proxy("127.0.0.1:0".parse().unwrap());
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        let port = test_port();
+        let held = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        state.db.set_public_port(p, Some(port)).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        assert_eq!(sync(&state).await, []);
+        assert_eq!(state.public_ports.open(), [port]);
     }
 
     #[tokio::test]
