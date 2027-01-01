@@ -154,8 +154,10 @@ default (max 20) and the least recently active one is evicted. A preview is dele
 **Proxy.** Routes by `Host`, streams request and response bodies, tunnels WebSockets, sets
 `X-Forwarded-*` from the TCP peer (never from client headers), and answers 404 (unknown host), 503
 (no live release, or over 200 requests in flight), 502/504 (upstream failed) and 429 (rate limited,
-with `Retry-After`). Slow clients are dropped, at most 2,000 connections are open at once, and apps
-never see the dashboard's sign-in cookie.
+or too much at once from one address, with `Retry-After`). Slow clients are dropped, at most 2,000
+connections are open at once, one address gets at most half of each limit, and apps never see the
+dashboard's sign-in cookie. If you run your own reverse proxy on the same machine, start Rhino Serve
+with `--trust-local-proxy`; otherwise all its visitors count as one.
 
 **Public ports.** A project can claim a fixed port on the proxy (project page > *Public port*), so
 a cloud security group can name one stable port and the app is reachable by IP. The port is bound

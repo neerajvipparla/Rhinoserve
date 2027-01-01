@@ -276,22 +276,38 @@ Where the code differs from, or narrows, the design above:
   size limit; hop-by-hop headers are stripped; `X-Forwarded-For/Host/Proto` are set by the proxy
   (the client IP is the TCP peer, never a client-supplied header). Upgrades (WebSocket) are
   tunnelled and keep the upstream "in flight" until they close. 404 unknown host, 503 no live
-  release, 502 upstream failed, 504 no response headers within 120s, 429 rate limited.
+  release, 502 upstream failed, 504 no response headers within 120s of the app having the whole
+  request (or all a slow visitor has sent so far), 429 rate limited or too much at once from one
+  address.
 - **Slow and hostile clients:** the proxy, the public ports and the dashboard share one accept loop
   (`rhinoserve-proxy/src/server.rs`). A client has 30s to send a whole request head, which is also
   how long an idle keep-alive connection lasts, and 60s to make some progress on a request body or
-  on taking a response; how long an *app* takes is not counted. Request heads are read into at most
-  64 KB. Behind Caddy on the same machine the 30s become 150s, because Caddy reuses idle
+  on taking a response; how long an *app* takes is not counted. The dashboard wants a whole request
+  body within 30s: its forms are small, and a byte now and then must not hold a place for ever. A
+  future upload to the dashboard would need an exception. Request heads are read into at most 64 KB.
+  Behind Caddy on the same machine the 30s for a request head become 150s, because Caddy reuses idle
   connections for two minutes.
   - At most 2,000 connections are open in all, WebSockets included. At the limit a new visitor takes
     the place of the connection that has been idle longest; if none is idle, visitors wait in the
     kernel's queue. Rhino Serve raises its own open files limit to 10,240 (systemd starts services
-    with 1,024). If it still runs out, it says so in the log, waits and carries on.
+    with 1,024). If it still runs out, it says so in the log, waits and carries on. The dashboard's
+    own port has 200 more that nobody else can take, so its owner can still get in and stop an app.
   - Each release may have 200 requests in flight, and the dashboard too; beyond that the answer is a
     503 with `Retry-After`, so one app that stops answering cannot take what the others need.
     WebSockets and event streams do not count as requests in flight (up to 1,000 per release).
+    Once a visitor or an app closes its side of a WebSocket, the other has 30s to do the same.
     At most 64 idle connections to an app are kept, for 20s.
-  - There is no limit per client address, so one address can keep all 2,000 connections *busy*.
+  - One address may have about half of each of these: 1,000 connections (100 on the dashboard's own
+    port), 100 requests in flight and 500 WebSockets and event streams per release, 100 requests in
+    flight on the dashboard, and 4 of the 8 webhook bodies that are read at once. Half, because many
+    people can share an address behind a mobile network or a CDN. An IPv6 /64 counts as one address.
+    Over its connections, an address first loses its own idle ones and is then refused; over the
+    others it gets a 429 (webhooks: a 503 after waiting 3s). Two addresses together can still fill a
+    limit: this stops one careless or hostile client, not a distributed attack.
+  - A reverse proxy on this machine is not one visitor. If it is trusted (managed HTTPS, or
+    `--trust-local-proxy`), its connections are not counted per address; each request it passes on
+    counts as one connection of the address it names last in `X-Forwarded-For`. An untrusted one
+    counts as a single visitor.
 - **The sign-in cookie** (`rhinoserve_session`) never reaches an app: browsers send it to every port
   of the dashboard's host, and whoever has it is the admin. The proxy takes it out of `Cookie`
   (everything else stays byte for byte) and drops a `Set-Cookie` of that name coming from an app.
@@ -346,7 +362,10 @@ Where the code differs from, or narrows, the design above:
     `application/json`; `ping` answers 200. The handler only decides and queues work and answers
     fast (GitHub gives up after ~10s); the reason it returns appears in GitHub's delivery log.
     Without a well-formed signature header no body is read. With one it is, even for an unknown
-    project, because answering that sooner would give it away: at most 5 MiB, within 10s, 8 at a time.
+    project, because answering that sooner would give it away: at most 5 MiB, within 10s, 8 at a time
+    of which 4 from one address. A delivery that gets no turn within 3s is refused with a 503, and
+    GitHub does not send it again by itself. Polling then finds the commit for a project or preview
+    that exists, but a new branch gets no preview until its next push.
   - The per-project secret (64 hex chars) is shown on the project page, can be regenerated, and is
     `#[serde(skip)]`: it never appears in the JSON API. Stored in plaintext until milestone 6.
   - Polling is a fallback for repos that cannot send webhooks: `serve --poll-interval 60` (0 = off)
@@ -575,10 +594,12 @@ Where the code differs from, or narrows, the design above:
   - **Safe changes.** New ports are opened before old ones are closed: a port something else
     holds, or one that needs root, is refused with the reason, and the old port stays open all the
     time. A port that goes to another project is handed over without closing. If going back to the
-    old setting fails as well, the message says so. Changes happen one at a time. A port
+    old setting fails as well, the message says so. Changes happen one at a time, each to its end
+    even if the browser is closed meanwhile. A port
     belongs to one project (unique index, friendly error). Moving or removing it closes the old
-    listener and waits for the socket to be released, so the number can be reused at once;
-    connections already in flight finish. Deleting a project closes its port. After a restart,
+    listener and waits for the socket to be released, so the number can be reused at once; its open
+    connections finish the request they are serving and then close, so that nobody goes on reaching
+    the old project (WebSockets stay open). Deleting a project closes its port. After a restart,
     ports are reopened before serving; a failure is logged and shown on the page, and never stops
     rhinoserve from starting.
   - **Pieces.** `Proxy::serve_project` (+ `forward(.., fixed)`), `ports.rs` (`sync` makes open
@@ -700,8 +721,9 @@ Where the code differs from, or narrows, the design above:
   other projects keep serving; dashboard pages stay correct under load; memory does not grow over
   1.3 million further requests; idle CPU under 2%. Throughput is printed, not asserted.
 - **Hostile traffic test:** `scripts/e2e/proxy.sh` (dev mode and real systemd) holds real sockets
-  open against the real limits: slow headers, 2,500 idle connections, an app that never answers, a
-  WebSocket through all of it, the sign-in cookie, unsigned webhooks, and running out of files.
+  open against the real limits: slow headers and sign-ins, 2,500 idle connections, an app that never
+  answers, one visitor taking more than their share, WebSockets that stay quiet or are abandoned,
+  the sign-in cookie, unsigned webhooks, and running out of files.
 - **Verification:** `cargo test --workspace` (122 unit tests); `scripts/smoke.sh` (184 end-to-end
   checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
   script against the real systemd runner inside a throwaway privileged Debian container (needs
