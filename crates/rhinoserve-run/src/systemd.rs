@@ -866,7 +866,7 @@ impl Runner for SystemdRunner {
                 dir
             }
         };
-        let mem_bytes: u64 = std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse().ok()?;
+        let mem_bytes = crate::stats::cgroup_memory(&dir)?;
         let usec = crate::stats::parse_cpu_stat(&std::fs::read_to_string(dir.join("cpu.stat")).ok()?)?;
         let now = std::time::Instant::now();
         let previous = self.last_cpu.lock().unwrap().insert(instance, (now, usec));
@@ -1010,6 +1010,18 @@ impl Runner for SystemdRunner {
 
     fn build_memory_mb(&self) -> Option<u32> {
         self.build_memory_mb
+    }
+
+    fn project_memory(&self, project: i64) -> Option<crate::ProjectMemory> {
+        // Where systemd puts a slice follows from its name, so nobody has to be asked.
+        let dir = Path::new("/sys/fs/cgroup/rhinoserve.slice").join(slice_name(project));
+        let units: Vec<String> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        Some(crate::ProjectMemory { bytes: crate::stats::cgroup_memory(&dir)?, releases: parse_unit_list(&units.join("\n")).len() })
+    }
+
+    fn build_memory(&self, deploy: i64) -> Option<u64> {
+        // Builds name no slice, and systemd then puts them here.
+        crate::stats::cgroup_memory(&Path::new("/sys/fs/cgroup/system.slice").join(format!("{}.service", build_unit_name(deploy))))
     }
 
     async fn ran_out_of_memory(&self, instance: i64) -> bool {

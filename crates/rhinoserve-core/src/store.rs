@@ -1085,7 +1085,22 @@ impl Db {
         Ok(points)
     }
 
-    /// Fold raw samples older than `keep_raw_secs` into 15-minute averages and delete them.
+    /// The most memory each scope used since `since_ts`, and when the first of those samples was taken.
+    pub fn memory_peaks(&self, since_ts: i64) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+        self.with(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT scope, MAX(mem_bytes), MIN(ts)
+                 FROM (SELECT scope, ts, mem_bytes FROM metrics_15m WHERE ts >= ?1
+                       UNION ALL
+                       SELECT scope, ts, mem_bytes FROM metrics_1m WHERE ts >= ?1) AS m
+                 WHERE mem_bytes IS NOT NULL GROUP BY scope",
+            )?;
+            Ok(stmt.query_map([since_ts], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<crate::sql::Result<_>>()?)
+        })
+    }
+
+    /// Fold raw samples older than `keep_raw_secs` into 15-minute averages and delete them. Of memory
+    /// the highest value is kept: what an app needs for a moment is what has to fit.
     /// The cutoff is aligned down to a 15-minute boundary so a bucket is only ever averaged
     /// once it is complete; running it again does nothing. One transaction, so a crash
     /// half-way loses nothing.
@@ -1096,7 +1111,7 @@ impl Db {
             c.transaction(|tx| {
                 tx.execute(
                     &format!("INSERT INTO metrics_15m ({METRIC_COLS})
-                     SELECT scope, (ts / ?1) * ?1, AVG(cpu), CAST(AVG(mem_bytes) AS BIGINT),
+                     SELECT scope, (ts / ?1) * ?1, AVG(cpu), CAST(MAX(mem_bytes) AS BIGINT),
                             AVG(load_pct), AVG(mem_pct), AVG(disk_pct),
                             CAST(SUM(req) AS BIGINT), CAST(SUM(s2xx) AS BIGINT), CAST(SUM(s3xx) AS BIGINT),
                             CAST(SUM(s4xx) AS BIGINT), CAST(SUM(s5xx) AS BIGINT), CAST(SUM(limited) AS BIGINT),
@@ -1932,7 +1947,9 @@ mod tests {
         assert_eq!(all.len(), 2, "one 15-minute row plus the untouched recent sample");
         assert_eq!(all[0].ts, t0, "keyed by the bucket start");
         assert_eq!(all[0].cpu, Some(20.0), "AVG ignores the missing reading: (10+20+30)/3");
-        assert_eq!(all[0].mem_bytes, Some(250), "memory averaged as an integer");
+        assert_eq!(all[0].mem_bytes, Some(400), "the most memory it used, not the average");
+        assert_eq!(db.memory_peaks(0).unwrap(), [("p:1".to_string(), (400, t0))].into(), "folded and raw samples together, and none for the host");
+        assert_eq!(db.memory_peaks(t0 + 1).unwrap()["p:1"], (1, recent), "older samples do not count");
         assert_eq!(all[1], sample(recent, Some(99.0), Some(1)));
         let host = db.metrics_since("host", 0).unwrap();
         assert_eq!((host.len(), host[0].load_pct, host[0].disk_pct, host[0].cpu), (1, Some(40.0), Some(61.0), None));

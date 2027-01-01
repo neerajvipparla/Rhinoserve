@@ -162,7 +162,10 @@ async fn sample_metrics_at(state: &AppState, sampler: &mut Sampler, ts: i64) {
                 let mut point = MetricPoint { ts, ..Default::default() };
                 if let Some(st) = stats {
                     point.cpu = st.cpu_percent;
-                    point.mem_bytes = i64::try_from(st.mem_bytes).ok();
+                    // With workers and jobs, because the limit is for all of them. Not while a deploy
+                    // switches from one release to the other: for two at once there is extra room.
+                    let all = state.runner.project_memory(project.id).filter(|m| m.releases < 2);
+                    point.mem_bytes = i64::try_from(all.map_or(st.mem_bytes, |m| m.bytes)).ok();
                 }
                 request_columns(&mut point, &delta.unwrap_or_default(), span_s);
                 batch.push((format!("p:{}", project.id), point));
@@ -623,5 +626,23 @@ mod tests {
         state.db.set_setting(alerts::K_DOWN_CHECKS, "1").unwrap();
         checks(&state, p, &[false]);
         assert_eq!(state.db.firing_alerts().unwrap().len(), 1, "with a threshold of 1 a single failure fires");
+    }
+
+    #[tokio::test]
+    async fn two_releases_at_once_are_not_an_apps_highest_use() {
+        use crate::deploy;
+        let runner = std::sync::Arc::new(deploy::tests::TroubledRunner::default());
+        *runner.apps_are_fine.lock().unwrap() = true;
+        let state = crate::state::test_state_with_runner(runner.clone());
+        let files = deploy::tests::repo(&[("index.html", "hi")]);
+        let p = deploy::tests::project(&state, "site", &files);
+        let d = deploy::trigger(&state, p, "test").await.unwrap();
+        assert_eq!(deploy::tests::finished(&state, d).await.status, "live");
+        for (ts, releases) in [(1_000, 1), (2_000, 2)] {
+            *runner.project.lock().unwrap() = Some(rhinoserve_run::ProjectMemory { bytes: ts as u64, releases });
+            sample_metrics_at(&state, &mut Sampler::new(), ts).await;
+        }
+        let used: Vec<_> = state.db.metrics_since(&format!("p:{p}"), 0).unwrap().into_iter().map(|m| m.mem_bytes).collect();
+        assert_eq!(used, [Some(1_000), Some(1)], "then only the live one is measured");
     }
 }

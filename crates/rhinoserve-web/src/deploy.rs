@@ -29,7 +29,7 @@ fn build_timeout() -> Duration {
 }
 /// A deploy is not started with less free disk space than this: it would fail half way with errors
 /// that do not say why, and the database and the live apps need to write too.
-const MIN_FREE_MB: u64 = 256;
+pub(crate) const MIN_FREE_MB: u64 = 256;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
 const HEALTH_PASSES: u32 = 3;
 const STOP_GRACE: Duration = Duration::from_secs(15);
@@ -392,6 +392,10 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     // Fetched before anything is cloned or built, so a Doppler problem stops the deploy early.
     let env = runtime_env(state, &project, false, Some(log)).await?;
 
+    if let Some(warning) = crate::fit::log_warning(state, &project) {
+        append_log(log, &warning);
+    }
+
     // ---- clone / fetch ----
     db.set_deploy_status(deploy_id, status::CLONING)?;
     std::fs::create_dir_all(paths.project_dir(project_id))?;
@@ -468,6 +472,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     }
     check_disk(state)?; // the clone may have taken what was left
     let deadline = Instant::now() + build_timeout();
+    let mut build_peak = 0;
     for (i, step) in plan.install.iter().chain(plan.build.iter()).enumerate() {
         append_log(log, &format!("$ {step}"));
         let end = state.runner.run_build_step(BuildStep {
@@ -480,7 +485,10 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
             log: log.to_path_buf(),
             timeout: deadline.saturating_duration_since(Instant::now()),
         });
-        let end = crate::logs::capped(log, end).await.map_err(|e| anyhow!("`{step}`: {e:#}"))?;
+        let end = crate::fit::watch_build(state, deploy_id, &mut build_peak, crate::logs::capped(log, end)).await.map_err(|e| anyhow!("`{step}`: {e:#}"))?;
+        if end == StepEnd::OutOfMemory {
+            crate::fit::record_build(state, project_id, build_peak);
+        }
         if let Some(problem) = build_problem(step, end, memory_mb, node_heap_mb) {
             if let Some(hint) = crate::tools::hint(state, &tools, step) {
                 append_log(log, hint);
@@ -489,6 +497,9 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         }
     }
     drop(turn);
+    if plan.install.is_some() || !plan.build.is_empty() {
+        crate::fit::record_build(state, project_id, build_peak);
+    }
     kept::check(state, project_id, &release, &stored.background.keep)?;
 
     // ---- start next to the old release, gate on health, then swap ----
@@ -821,6 +832,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     state.db.delete_project(project_id)?;
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
+    let _ = state.db.delete_metrics(&crate::fit::build_scope(project_id));
     state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).remove(&project_id);
     crate::tools::prune(state).await;
     // The project is gone either way; someone has to know that not everything of it is.
@@ -1408,6 +1420,10 @@ pub(crate) mod tests {
         pub apps_are_fine: std::sync::Mutex<bool>,
         /// Projects whose memory limit was worked out again.
         pub fitted: std::sync::Mutex<Vec<i64>>,
+        pub machine: std::sync::Mutex<Option<rhinoserve_run::MachineMemory>>,
+        /// What a project, and a build, needs.
+        pub project: std::sync::Mutex<Option<rhinoserve_run::ProjectMemory>>,
+        pub build: std::sync::Mutex<Option<u64>>,
     }
 
     #[async_trait::async_trait]
@@ -1468,6 +1484,18 @@ pub(crate) mod tests {
         }
         fn build_memory_mb(&self) -> Option<u32> {
             Some(1000)
+        }
+        fn machine_memory(&self) -> Option<rhinoserve_run::MachineMemory> {
+            *self.machine.lock().unwrap()
+        }
+        fn project_memory(&self, _: i64) -> Option<rhinoserve_run::ProjectMemory> {
+            *self.project.lock().unwrap()
+        }
+        fn build_memory(&self, _: i64) -> Option<u64> {
+            *self.build.lock().unwrap()
+        }
+        async fn stats(&self, _: i64) -> Option<rhinoserve_run::InstanceStats> {
+            self.project.lock().unwrap().map(|_| rhinoserve_run::InstanceStats { cpu_percent: None, mem_bytes: 1 })
         }
         async fn ran_out_of_memory(&self, _: i64) -> bool {
             true
