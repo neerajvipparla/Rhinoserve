@@ -148,7 +148,7 @@ impl IntoResponse for AppError {
         match self {
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
-                Html(views::error_page(None, 404, "Not found.").into_string()),
+                Html(views::error_page(None, 404, "There is nothing at this address. It may have been deleted.").into_string()),
             )
                 .into_response(),
             Self::TooManyRequests => (
@@ -175,7 +175,7 @@ impl IntoResponse for AppError {
                 }
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Html(views::error_page(None, 500, "Something went wrong. Check the server log.").into_string()),
+                    Html(views::error_page(None, 500, "Something went wrong. Try again. If it happens again, the reason is in the server's log: run journalctl -u rhinoserve on the server.").into_string()),
                 )
                     .into_response()
             }
@@ -847,7 +847,7 @@ async fn save_public_port(
         }
     };
     if wanted.is_some() && state.opts.proxy_bind.is_none() {
-        return refuse("the proxy is off. Start rhinoserve with --proxy-bind (for example 0.0.0.0:80) to use public ports".into());
+        return refuse("the proxy is off, and public ports need it. Start Rhino Serve with --proxy-bind, for example --proxy-bind 0.0.0.0:80".into());
     }
     if let Err(e) = state.db.set_public_port(id, wanted) {
         return refuse(format!("{e}"));
@@ -961,7 +961,7 @@ async fn save_doppler(
         "save" => {
             let (prod, preview) = (f.token.trim(), f.preview_token.trim());
             if prod.is_empty() && preview.is_empty() {
-                return fail("paste a Doppler service token first".into());
+                return fail("nothing was saved: paste a Doppler service token first".into());
             }
             let mut counts = Vec::new();
             for (label, token) in [("production", prod), ("preview", preview)] {
@@ -1018,7 +1018,7 @@ async fn save_doppler(
                 }
             }
             if parts.is_empty() {
-                return fail("this project is not connected to Doppler".into());
+                return fail("this project is not connected to Doppler yet. Save a service token first".into());
             }
             page(StatusCode::OK, None, Some(&format!("Doppler is reachable. {}", parts.join(" · "))))
         }
@@ -1972,7 +1972,7 @@ mod tests {
             let r = save(Some(bad)).await;
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
             let page = body(r).await;
-            assert!(page.contains("the memory limit must be a whole number of MB"), "{page}");
+            assert!(page.contains("The memory limit must be a whole number of MB"), "{page}");
             assert!(page.contains(r#"name="memory" value="512""#), "the page shows the limit in force");
             assert_eq!(limit(), Some(512));
             assert_eq!(state.db.get_project(id).unwrap().unwrap().env, "", "a refused form saves nothing");

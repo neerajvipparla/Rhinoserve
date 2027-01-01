@@ -93,7 +93,7 @@ pub fn validate_url(url: &str) -> Result<String, String> {
         .or_else(|| url.strip_prefix("http://"))
         .ok_or("the URL must start with http:// or https://")?;
     if url.len() > 2000 || rest.is_empty() || rest.starts_with('/') {
-        return Err("that does not look like a webhook URL".into());
+        return Err("that does not look like a webhook URL. It must start with https:// or http://".into());
     }
     if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\') {
         return Err("the URL must not contain spaces, quotes, backslashes or control characters".into());
@@ -289,7 +289,7 @@ pub async fn send_test(state: &AppState) -> Result<()> {
         bail!(why);
     }
     let Some(url) = settings.url else {
-        bail!("no webhook URL is set");
+        bail!("no webhook URL is set. Save one first");
     };
     let (name, body) = payload(&Event::Test, None);
     deliver(state.paths.root(), &url, &settings.secret, name, &serde_json::to_vec(&body)?).await

@@ -451,7 +451,7 @@ impl Db {
                     |r| r.get(0),
                 )?;
                 if taken {
-                    bail!("you already have a token called `{name}`");
+                    bail!("you already have a token called `{name}`. Pick another name, or revoke the old one first");
                 }
                 Ok(tx.insert_id(
                     "INSERT INTO api_tokens (user_id, name, token_hash, project_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -507,7 +507,7 @@ impl Db {
                 |r| r.get(0),
             )?;
             if exists {
-                bail!("a project named `{name}` already exists");
+                bail!("a project named `{name}` already exists. Pick another name");
             }
             Ok(c.insert_id(
                 "INSERT INTO projects (name, repo_url, branch, created_at, memory_limit_mb) VALUES (?1,?2,?3,?4,?5)",
@@ -573,7 +573,7 @@ impl Db {
                 |r| r.get(0),
             )?;
             if taken {
-                bail!("a project named `{name}` already exists");
+                bail!("a project named `{name}` already exists. Pick another name");
             }
             Ok(c.insert_id(
                 "INSERT INTO projects (name, repo_url, branch, auto_deploy, parent_id, created_at)
@@ -613,7 +613,7 @@ impl Db {
                         )
                         .optional()?;
                     if let Some(owner) = owner {
-                        bail!("port {port} is already the public port of project `{owner}`");
+                        bail!("port {port} is already the public port of project `{owner}`. Pick another port");
                     }
                 }
                 tx.execute("UPDATE projects SET public_port = ?2 WHERE id = ?1", params![id, port])?;
@@ -1334,7 +1334,7 @@ impl Db {
                         )
                         .optional()?;
                     if let Some(owner) = owner {
-                        bail!("domain `{d}` is already used by project `{owner}`");
+                        bail!("domain `{d}` is already used by project `{owner}`. Remove it there first");
                     }
                     tx.execute(
                         "INSERT INTO domains (domain, project_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",

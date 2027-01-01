@@ -88,7 +88,7 @@ pub async fn sync(state: &AppState) -> Vec<(i64, String)> {
     ports.failed.lock().unwrap_or_else(|e| e.into_inner()).retain(|project, _| wanted.iter().any(|(p, _)| p == project));
 
     let Some(proxy_bind) = state.opts.proxy_bind else {
-        let msg = "the proxy is off; start rhinoserve with --proxy-bind to use public ports".to_string();
+        let msg = "the proxy is off; start Rhino Serve with --proxy-bind to use public ports".to_string();
         let mut failed = ports.failed.lock().unwrap_or_else(|e| e.into_inner());
         return wanted
             .iter()

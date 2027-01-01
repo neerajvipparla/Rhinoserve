@@ -104,7 +104,7 @@ pub fn icon(name: &str) -> Markup {
 pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: Markup) -> Markup {
     let link = |href: &'static str, label: &'static str, ic: &'static str, nav: Nav| {
         html! {
-            a href=(href) aria-current=[(active == nav).then_some("page")] { (icon(ic)) span { (label) } }
+            a href=(href) aria-current=[(active == nav).then_some("page")] title=(label) { (icon(ic)) span.label { (label) } }
         }
     };
     html! {
@@ -122,9 +122,9 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
             body {
                 header.topbar {
                     div.container {
-                        a.brand href="/" { (icon("logo")) "Rhino Serve" }
+                        a.brand href="/" { (icon("logo")) span.label { "Rhino Serve" } }
                         @if user.is_some() {
-                            nav.nav {
+                            nav.nav aria-label="Main" {
                                 (link("/", "Projects", "box", Nav::Projects))
                                 (link("/alerts", "Alerts", "bell", Nav::Alerts))
                                 (link("/system", "System", "activity", Nav::System))
@@ -135,9 +135,9 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
                         span.grow {}
                         @if let Some(user) = user {
                             div.user {
-                                a.btn.ghost.sm href="/account" title="Your account" { (user) }
+                                a.btn.ghost.sm.name href="/account" title="Your account" { (user) }
                                 form method="post" action="/logout" {
-                                    button.btn.ghost.sm type="submit" { (icon("out")) "Sign out" }
+                                    button.btn.ghost.sm type="submit" { (icon("out")) span.label { "Sign out" } }
                                 }
                             }
                         }
@@ -219,12 +219,27 @@ pub fn status_badge(status: &str) -> Markup {
     }
 }
 
+/// A message as a sentence. Many of them are also printed after "error: " on the command line, so
+/// they start in lower case there. Something that is a name or an output is left as it is.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let first = text.split(' ').next().unwrap_or("");
+    let mut out = text.to_string();
+    if !first.is_empty() && first.chars().all(|c| c.is_ascii_lowercase() || matches!(c, ',' | '\'')) {
+        out[..1].make_ascii_uppercase();
+    }
+    if !text.ends_with(['.', '!', '?', ':', '…', ')', '`', '"']) {
+        out.push('.');
+    }
+    out
+}
+
 /// `kind`: `destructive`, `success` or `` (neutral).
 pub fn alert(kind: &str, text: &str) -> Markup {
     html! {
         div class=(format!("alert {kind}")) role="alert" {
             (icon(if kind == "success" { "check" } else { "alert" }))
-            div.alert-body { (text) }
+            div.alert-body { (sentence(text)) }
         }
     }
 }
@@ -346,6 +361,20 @@ mod tests {
         assert!(html.contains(r#"rel="icon""#) && html.contains("<title>Alerts · Rhino Serve</title>"));
         let signed_out = page("Sign in", None, Nav::None, false, html! {}).into_string();
         assert!(!signed_out.contains("Sign out") && !signed_out.contains(r#"class="nav""#));
+    }
+
+    #[test]
+    fn messages_read_as_sentences_and_names_stay_as_they_are() {
+        for (text, shown) in [
+            ("the port is taken", "The port is taken."),
+            ("`a.b` is taken. Pick another", "`a.b` is taken. Pick another."),
+            ("npm: command not found", "npm: command not found."),
+            ("my-app is down", "my-app is down."),
+            ("Done.", "Done."),
+            ("", "."),
+        ] {
+            assert_eq!(sentence(text), shown);
+        }
     }
 
     #[test]

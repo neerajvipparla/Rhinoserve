@@ -92,7 +92,7 @@ pub async fn enable(State(state): State<AppState>, AuthUser(user): AuthUser, Cli
         }
     };
     let Some(mode) = Mode::parse(&f.mode) else {
-        return refuse("choose how visitors reach this server".into()).await;
+        return refuse("Choose how visitors reach this server".into()).await;
     };
     let email = Some(f.email.trim().to_string()).filter(|e| !e.is_empty());
     let dashboard = f.dashboard.trim();
@@ -151,7 +151,7 @@ pub async fn check(State(state): State<AppState>, AuthUser(user): AuthUser, Form
     let domain = f.domain.trim().to_ascii_lowercase();
     // Only names rhinoserve serves: this is a check of this server, not a way to make it fetch anything.
     if !known_domains(&state)?.iter().any(|(d, _)| *d == domain) {
-        let page = render(&state, &user, Some("that is not one of this server's domains"), None, None).await?;
+        let page = render(&state, &user, Some("That is not one of this server's domains. Add it on a project's page first."), None, None).await?;
         return Ok(html_status(StatusCode::BAD_REQUEST, page));
     }
     let result = run_check(&state, &domain).await;
@@ -322,7 +322,7 @@ pub fn view(d: &PageData) -> Markup {
                         }
                     }
                     @if let Some(name) = &v.dashboard {
-                        form method="post" action="/https/dashboard" onsubmit="return confirm('Remove the address? If you opened this page through it, you need another way in, such as SSH.')" {
+                        form method="post" action="/https/dashboard" onsubmit="return confirm('Remove the address of this dashboard? If you opened this page through it, you need another way in, such as SSH.')" {
                             input type="hidden" name="name" value="";
                             button.btn.outline type="submit" disabled[v.running_job] { "Remove " (name) }
                         }
@@ -482,7 +482,7 @@ mod tests {
         let u = user(&s);
         let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "bogus".into(), email: String::new(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        assert!(body(r).await.contains("choose how visitors reach this server"));
+        assert!(body(r).await.contains("Choose how visitors reach this server"));
         let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: "not an email".into(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert!(body(r).await.contains("does not look like an email"));

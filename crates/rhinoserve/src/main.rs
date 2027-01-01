@@ -68,6 +68,13 @@ enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Print a new link for setting up Rhino Serve in the browser. It makes the first account, works
+    /// once and for an hour, and replaces any earlier link.
+    SetupLink {
+        /// Where the dashboard listens (`serve --bind`).
+        #[arg(long, default_value = "127.0.0.1:8080", env = "RHINOSERVE_BIND")]
+        bind: SocketAddr,
+    },
     /// Print a Caddyfile that puts HTTPS (Let's Encrypt certificates) in front of rhinoserve.
     CaddyConfig {
         /// rhinoserve's dashboard address (`serve --bind`); Caddy asks it which domains are valid.
@@ -231,6 +238,10 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Db { .. } => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
+        Command::SetupLink { bind } => {
+            println!("{}", owner::setup_link(&db, bind)?);
+            Ok(())
+        }
         Command::User { command } => owner::user(&db, command),
         Command::Key { command: owner::KeyCommand::ClearUnreadable { delete, key_is_lost } } => {
             owner::clear_unreadable(&db, &secret_key_file, delete, key_is_lost)

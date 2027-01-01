@@ -301,7 +301,7 @@ fn next_button(step: Step, done: bool) -> Markup {
     markup! {
         form method="post" action="/setup/skip" {
             input type="hidden" name="step" value=(step.as_str());
-            @if done { button.btn type="submit" { "Next" } } @else { button.btn.ghost type="submit" { "Skip for now" } }
+            @if done { button.btn type="submit" { "Next" } } @else { button.btn.outline type="submit" { "Skip for now" } }
         }
     }
 }
@@ -519,7 +519,7 @@ fn database_step(project: Option<&Project>) -> Markup {
     card(Some("A database for your app"), Some("If your app keeps data, it needs a database. The simplest is a hosted one: another company runs it and backs it up, and this server keeps its memory for your app."), markup! {
         @if has_one { p { (badge("success", "set")) " " code { (DATABASE_URL) } " is set for " strong { (p.name) } ". Saving another address replaces it." } }
         ol.howto {
-            li { "Create a database at a provider, for example " (views::ext_link("https://supabase.com")) " or " (views::ext_link("https://neon.tech")) ". Both have a free plan." }
+            li { "Create a database at a provider, for example " (views::ext_link("https://supabase.com")) " or " (views::ext_link("https://neon.tech")) "." }
             li { "Copy its connection string. It starts with " code { "postgresql://" } ". At Supabase, press Connect and take the one called " strong { "Session pooler" } ": the direct one works only over IPv6." }
             li { "Put your database password into it, and paste it here." }
         }
@@ -605,7 +605,7 @@ fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>,
                 div.card-actions { (finish("btn")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Open the project" } @if !key_saved { a.btn.ghost href="/setup?step=key" { "Save the recovery key" } } }
             }))
         } @else if !status::is_active(&d.status) {
-            (alert("destructive", &format!("{} is not running. {}", p.name, d.error.as_deref().unwrap_or("The deploy was stopped."))))
+            (alert("destructive", &format!("The app {} is not running: {}", p.name, d.error.as_deref().unwrap_or("the deploy was stopped"))))
             div.row { (button("Try again")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Change its settings" } (finish("btn ghost")) }
         }
         section.card { div.card-header { (head("Build log")) } div.card-content { (log) } }

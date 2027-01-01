@@ -141,7 +141,7 @@ pub fn check_email(email: &str) -> Result<(), String> {
             !user.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
         })
         && email.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | '+'));
-    if ok { Ok(()) } else { Err("that does not look like an email address".into()) }
+    if ok { Ok(()) } else { Err("that does not look like an email address. Use one like you@example.com, or leave it empty".into()) }
 }
 
 // ---- the setup log ----

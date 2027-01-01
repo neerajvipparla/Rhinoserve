@@ -216,7 +216,7 @@ async fn a_project_with_its_domain_and_database() {
     // A bad domain leaves no project behind, and a password in the address is not sent back.
     for (bad, why) in [
         ("name=api&branch=main&repo_url=%2Fr&domain=not+a+domain", "not a valid domain"),
-        ("name=API&branch=main&repo_url=%2Fr", "name must be"),
+        ("name=API&branch=main&repo_url=%2Fr", "name must be 1 to 40"),
         ("name=api&branch=main&repo_url=https%3A%2F%2Fu%3As3cret%40host%2Fr", "must not contain a password"),
     ] {
         let res = owner.post("/setup/project", bad).await;
