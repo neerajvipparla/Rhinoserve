@@ -1,4 +1,4 @@
-use crate::logs::{self, read_chunk};
+use crate::logs::Follower;
 use crate::alerts::{self, AlertSettings};
 use crate::{account, deploy, hooks, previews};
 use crate::state::AppState;
@@ -1215,7 +1215,7 @@ async fn app_log_stream(
     let deploy = log_deploy(&state, &p, q.deploy)?.ok_or(AppError::NotFound)?;
     let path = state.paths.app_log(id, deploy.id);
     let stream = async_stream::stream! {
-        let mut offset = logs::tail_start(&path, 16 * 1024);
+        let mut log = Follower::new(&path, 16 * 1024);
         let mut checked = Instant::now();
         loop {
             // This can stay open for days: a session that was ended must not keep reading.
@@ -1225,7 +1225,7 @@ async fn app_log_stream(
                     break;
                 }
             }
-            let chunk = read_chunk(&path, &mut offset);
+            let chunk = log.read();
             if !chunk.is_empty() {
                 yield Ok(Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()));
                 // More may be waiting; do not sleep between full chunks.
@@ -1642,7 +1642,7 @@ async fn deploy_stream(
     let log = state.paths.build_log(id, did);
     let db = state.db.clone();
     let stream = async_stream::stream! {
-        let mut offset = 0u64;
+        let mut lines = Follower::new(&log, u64::MAX);
         let mut last_status = String::new();
         if let Some(note) = log_was_deleted(&log, &db, did) {
             yield Ok(Event::default().data(serde_json::to_string(&note).unwrap_or_default()));
@@ -1651,7 +1651,7 @@ async fn deploy_stream(
             // Read the status *before* the log: a terminal status means every log line was
             // written already, so an empty read after it really is the end.
             let current = db.get_deploy(did).ok().flatten().map(|d| d.status).unwrap_or_else(|| status::FAILED.into());
-            let chunk = read_chunk(&log, &mut offset);
+            let chunk = lines.read();
             if !chunk.is_empty() {
                 yield Ok(Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()));
             }
