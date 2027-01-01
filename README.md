@@ -389,7 +389,7 @@ next deploy fits, and the System page shows the numbers: what each app uses, the
 what it may use, what its builds need, and what is left of memory and disk. What was never measured is a
 guess, and says so. After a build that ran out of memory, the next one is not expected to fit. If a
 deploy probably does not fit, its page and its log say why and what helps. It is never stopped for that.
-As JSON: `GET /api/v1/server`.
+In the terminal: `rhinoserve fit`. As JSON: `GET /api/v1/server`.
 
 The dashboard uses argon2id passwords, optional two-factor sign-in, `HttpOnly; SameSite=Lax`
 sessions (only a hash is stored) and an `Origin` check on every non-GET request. Five wrong

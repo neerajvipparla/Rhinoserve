@@ -501,7 +501,8 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         }
     }
     drop(turn);
-    if plan.install.is_some() || !plan.build.is_empty() {
+    // Also if there is nothing to build any more: that is one way out of a build that had too little memory.
+    if !uploaded || plan.install.is_some() || !plan.build.is_empty() {
         crate::fit::record_build(state, project_id, build_peak, false);
     }
     kept::check(state, project_id, &release, &stored.background.keep)?;

@@ -7,6 +7,8 @@ Sign in once. A person makes the token on the dashboard's Account page.
 Look
   rhinoserve projects --json
   rhinoserve status PROJECT --json        status, addresses, latest deploys and their errors
+  rhinoserve fit --json                   room for a new app and for each next deploy: yes, tight,
+                                          no or unknown, with the reason (needs a token for everything)
 
 Deploy
   rhinoserve deploy PROJECT --wait        from its Git repository: commit and push first

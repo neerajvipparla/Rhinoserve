@@ -579,7 +579,10 @@ pub fn record_build(state: &AppState, project: i64, peak: u64, ran_out: bool) {
         if !measured {
             return Ok(());
         }
-        state.db.record_metric(&if ran_out { ran_out_scope(project) } else { build_scope(project) }, &point)
+        // The last one counts, so that a build that was made smaller is believed at once.
+        let scope = if ran_out { ran_out_scope(project) } else { build_scope(project) };
+        state.db.delete_metrics(&scope)?;
+        state.db.record_metric(&scope, &point)
     };
     if let Err(e) = record() {
         tracing::warn!("recording the memory of a build of project {project}: {e:#}");
@@ -1166,6 +1169,17 @@ mod tests {
         record_build(&state, p, MB, true);
         record_build(&state, p, 0, true);
         assert_eq!(known().1, Some(MB), "one that was not measured takes nothing away");
+        record_build(&state, p, 90 * MB, false);
+        assert_eq!(known().0, Some(90 * MB), "the last build counts, also if it needs less");
+
+        // A way out of a build with too little memory is to have none any more.
+        record_build(&state, p, 450 * MB, true);
+        std::fs::write(files.path().join("rhinoserve.toml"), "").unwrap();
+        let commit = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"]).arg(files.path()).args(["commit", "-q", "-a", "-m", "no build"]).status();
+        assert!(commit.unwrap().success());
+        let third = trigger(&state, p, "test").await.unwrap();
+        assert_eq!(finished(&state, third).await.status, status::LIVE);
+        assert_eq!(known().1, None);
         crate::deploy::delete_project(&state, p).await.unwrap();
         assert!(state.db.memory_peaks(0).unwrap().is_empty());
     }

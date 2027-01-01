@@ -141,6 +141,7 @@ check "plain HTTP to another machine is refused" eval 'exits 2 && says "plain HT
 CODE=0; echo "$TOKEN" | RHINOSERVE_CONFIG="$CONFIG" "$BIN" login "$BASE" --json >"$WORK/out" 2>"$WORK/err" || CODE=$?
 check "the token is read from standard input" eval 'exits 0 && [ "$(json "d[\"projects\"]" <"$WORK/out")" = 2 ]'
 check "only its owner can read the file" python3 -I -c 'import os,sys; sys.exit(os.stat(sys.argv[1]).st_mode & 0o777 != 0o600)' "$CONFIG"
+check "fit tells whether another app fits" cli_json 0 'd["new_app"]["fits"] in ("yes", "tight", "no", "unknown") and d["new_app"]["why"] and [p["name"] for p in d["projects"]] == ["brochure", "shop"]' fit
 check "projects, as JSON" cli_json 0 '[p["name"] for p in d["projects"]] == ["brochure", "shop"]' projects
 
 echo "== over HTTPS"
@@ -276,6 +277,7 @@ CODE=0; echo "$ONLY" | RHINOSERVE_CONFIG="$CONFIG" "$BIN" login "$BASE" >"$WORK/
 check "it logs in and sees its project only" eval 'exits 0 && says "1 project"'
 cli status brochure
 check "another project does not exist for it" eval 'exits 1 && says "no project"'
+check "and what the whole server has is not for it" cli_json 3 'd["code"] == "forbidden"' fit
 check "also by number, as JSON" cli_json 1 'd["code"] == "not_found"' logs "$SITE"
 OTHER=$(curl -s -H "Authorization: Bearer $ONLY" "$BASE/api/v1/projects/$SITE")
 check "the API refuses it, in JSON" eval '[ "$(json "d[\"code\"]" <<<"$OTHER")" = forbidden ]'
