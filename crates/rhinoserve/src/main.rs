@@ -161,6 +161,13 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // A password check needs 19 MB for a moment. After the first one, glibc would serve such blocks
+    // from each thread's own heap and keep them; a fixed threshold has it hand them back.
+    // SAFETY: mallopt only sets a number in the allocator, and nothing else is running yet.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20)
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

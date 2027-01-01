@@ -150,6 +150,7 @@ after = rss()
 status = f"/proc/{pid}/status"
 if os.path.exists(status):  # exact on Linux
     peak = next(int(l.split()[1]) / 1024 for l in open(status) if l.startswith("VmHWM"))
+    assert after < idle + 12, f"{after:.0f} MB are still in use afterwards, and it was {idle:.0f} MB before"
 count = collections.Counter(s for s, _ in results)
 refused = max(t for s, t in results if s == 503)
 print(f"  300 sign-ins, 100 at a time: {dict(count)}; slowest refusal {refused:.2f} s; memory {idle:.0f} MB before, {peak:.0f} MB at most, {after:.0f} MB after")
