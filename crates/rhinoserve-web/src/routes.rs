@@ -1,4 +1,4 @@
-use crate::logs::{self, read_chunk};
+use crate::logs::Follower;
 use crate::alerts::{self, AlertSettings};
 use crate::{account, deploy, hooks, previews, setup, ui};
 use crate::state::AppState;
@@ -72,6 +72,9 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}/source", post(crate::source_ui::save))
         .route("/projects/{id}/doppler", post(save_doppler))
         .route("/projects/{id}/commands", post(save_commands))
+        .route("/projects/{id}/background", get(crate::background_ui::page_get).post(crate::background_ui::save))
+        .route("/projects/{id}/folders/delete", post(crate::background_ui::delete_folder))
+        .route("/projects/{id}/jobs/run", post(crate::background_ui::run_job))
         .route("/projects/{id}/public-port", post(save_public_port))
         .route("/projects/{id}/domains", post(save_domains))
         .route("/projects/{id}/auto-deploy", post(save_auto_deploy))
@@ -227,7 +230,17 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
     // their own page lacks the warning.
     let by_proxy = state.opts.secure_cookies && (state.opts.dashboard_bind.ip().is_loopback() || says_https(req.headers()));
     let link = if by_proxy || came_over_https(req.extensions(), req.headers()) { ui::Link::Https } else if is_local(&host_of(req.headers())) { ui::Link::Local } else { ui::Link::Open(state.opts.dashboard_bind) };
-    let mut res = ui::LINK.scope(link, next.run(req)).await;
+    // A browser that goes away takes its request with it, wherever that is at the moment: an app would be
+    // stopped and its worker not, or a new version started and the old one left running. So whatever
+    // changes something is done in a task of its own, to its end. Not signing in: a password check that
+    // waits for its turn is not worth doing for someone who left.
+    let to_its_end = unsafe_method && !req.uri().path().starts_with("/login");
+    let response = ui::LINK.scope(link, next.run(req));
+    let mut res = if to_its_end {
+        tokio::spawn(response).await.unwrap_or_else(|e| AppError::from(e).into_response())
+    } else {
+        response.await
+    };
     let h = res.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
@@ -792,6 +805,7 @@ pub(crate) fn render_project_in(
         route_hours,
         note,
         public_port: state.public_ports.status(state, p.id),
+        background: crate::background_ui::summary_card(state, p),
     }))
 }
 
@@ -814,7 +828,7 @@ async fn project_page(
 ) -> Res {
     let p = state.db.find_project(id)?.ok_or(AppError::NotFound)?;
     if let Some(why) = &p.unreadable {
-        return Ok(html_status(StatusCode::INTERNAL_SERVER_ERROR, views::damaged_project(&user.username, &p, why)));
+        return Ok(html_status(StatusCode::INTERNAL_SERVER_ERROR, views::damaged_project(&user.username, &p, state.proxy.upstream_of(id).is_some(), why)));
     }
     let hours = q.routes.filter(|h| ROUTE_WINDOWS.contains(h)).unwrap_or(24);
     Ok(html(render_project_in(&state, &user, &p, &headers, None, None, hours)?))
@@ -1169,13 +1183,14 @@ async fn stop_project(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Res {
-    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let p = state.db.find_project(id)?.ok_or(AppError::NotFound)?;
     match deploy::stop_project(&state, id).await {
         Ok(()) => {
             let kind = if p.parent_id.is_some() { "preview.stop" } else { "project.stop" };
             state.audit(&user.username, &ip, kind, &p.name, "");
             Ok(Redirect::to(&format!("/projects/{id}")).into_response())
         }
+        Err(e) if p.unreadable.is_some() => Ok(html_status(StatusCode::BAD_REQUEST, views::error_page(Some(&user.username), 400, &format!("{e:#}.")))),
         Err(e) => Ok(html_status(
             StatusCode::BAD_REQUEST,
             render_project(&state, &user, &p, &headers, Some(&format!("{e:#}")))?,
@@ -1198,6 +1213,40 @@ async fn delete_project(State(state): State<AppState>, AuthUser(user): AuthUser,
 #[derive(Deserialize)]
 struct LogQuery {
     deploy: Option<i64>,
+    /// Instead of the app's output, that of this worker of the release.
+    worker: Option<String>,
+    /// Or that of this run of a scheduled job.
+    run: Option<i64>,
+}
+
+/// A log that can be followed: whose it is, and where it is.
+pub struct LogOf {
+    pub deploy: rhinoserve_core::models::Deploy,
+    /// `None`: the app's.
+    pub title: Option<String>,
+    /// What to ask for to get the same of another release. `None` if there is no such thing.
+    pub query: Option<String>,
+    pub path: std::path::PathBuf,
+}
+
+/// Every name in a path comes from the database here, not from the request.
+fn log_of(state: &AppState, project: &Project, q: &LogQuery) -> Res<Option<LogOf>> {
+    if let Some(run) = q.run {
+        let Some(run) = state.db.get_job_run(run)?.filter(|r| r.project_id == project.id) else { return Ok(None) };
+        let Some(deploy) = state.db.get_deploy(run.deploy_id)? else { return Ok(None) };
+        let (path, title) = (crate::jobs::log_path(state, &run), Some(format!("Job {}, run {}", run.job, run.id)));
+        return Ok(Some(LogOf { deploy, title, query: None, path }));
+    }
+    let Some(deploy) = log_deploy(state, project, q.deploy)? else { return Ok(None) };
+    let Some(worker) = &q.worker else {
+        let path = state.paths.app_log(project.id, deploy.id);
+        return Ok(Some(LogOf { deploy, title: None, query: Some(String::new()), path }));
+    };
+    if !crate::background::of_release(&deploy)?.workers.contains_key(worker) {
+        return Ok(None);
+    }
+    let path = crate::background::worker_log(state, project.id, deploy.id, worker);
+    Ok(Some(LogOf { deploy, title: Some(format!("Worker {worker}")), query: Some(format!("&worker={worker}")), path }))
 }
 
 /// The release whose output to show: the one asked for, else the live one, else the newest.
@@ -1215,11 +1264,16 @@ fn log_deploy(state: &AppState, project: &Project, wanted: Option<i64>) -> Res<O
 
 async fn app_log_page(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<i64>, Query(q): Query<LogQuery>) -> Res {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
-    let Some(deploy) = log_deploy(&state, &p, q.deploy)? else {
-        return Ok(html(views::error_page(Some(&user.username), 404, "This project has no deploys yet, so there is no output to show.")));
+    let Some(log) = log_of(&state, &p, &q)? else {
+        let why = if q.worker.is_some() || q.run.is_some() { "There is no such log." } else { "This project has no deploys yet, so there is no output to show." };
+        return Ok(html(views::error_page(Some(&user.username), 404, why)));
+    };
+    let stream = match q.run {
+        Some(run) => format!("run={run}"),
+        None => format!("deploy={}{}", log.deploy.id, log.query.as_deref().unwrap_or_default()),
     };
     let choices = state.db.list_deploys(id, 30)?;
-    Ok(html(views::app_logs(&user.username, &p, &deploy, &choices)))
+    Ok(html(views::app_logs(&user.username, &p, &log, &stream, &choices)))
 }
 
 /// How often an open log stream checks that its session still exists.
@@ -1235,10 +1289,9 @@ async fn app_log_stream(
     headers: HeaderMap,
 ) -> Res<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
-    let deploy = log_deploy(&state, &p, q.deploy)?.ok_or(AppError::NotFound)?;
-    let path = state.paths.app_log(id, deploy.id);
+    let path = log_of(&state, &p, &q)?.ok_or(AppError::NotFound)?.path;
     let stream = async_stream::stream! {
-        let mut offset = logs::tail_start(&path, 16 * 1024);
+        let mut log = Follower::new(&path, 16 * 1024);
         let mut checked = Instant::now();
         loop {
             // This can stay open for days: a session that was ended must not keep reading.
@@ -1248,7 +1301,7 @@ async fn app_log_stream(
                     break;
                 }
             }
-            let chunk = read_chunk(&path, &mut offset);
+            let chunk = log.read();
             if !chunk.is_empty() {
                 yield Ok(Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()));
                 // More may be waiting; do not sleep between full chunks.
@@ -1665,7 +1718,7 @@ async fn deploy_stream(
     let log = state.paths.build_log(id, did);
     let db = state.db.clone();
     let stream = async_stream::stream! {
-        let mut offset = 0u64;
+        let mut lines = Follower::new(&log, u64::MAX);
         let mut last_status = String::new();
         if let Some(note) = log_was_deleted(&log, &db, did) {
             yield Ok(Event::default().data(serde_json::to_string(&note).unwrap_or_default()));
@@ -1674,7 +1727,7 @@ async fn deploy_stream(
             // Read the status *before* the log: a terminal status means every log line was
             // written already, so an empty read after it really is the end.
             let current = db.get_deploy(did).ok().flatten().map(|d| d.status).unwrap_or_else(|| status::FAILED.into());
-            let chunk = read_chunk(&log, &mut offset);
+            let chunk = lines.read();
             if !chunk.is_empty() {
                 yield Ok(Event::default().data(serde_json::to_string(&chunk).unwrap_or_default()));
             }

@@ -6,6 +6,9 @@
 # RHINOSERVE_MODE=dev (default)  plain child processes; runs anywhere.
 # RHINOSERVE_MODE=system         the real systemd runner; needs root + systemd + RHINOSERVE_BIN.
 set -euo pipefail
+# Nothing of the developer's: Apple's Git asks the macOS keychain for every http(s) address, and stores there
+# what worked. Rhino Serve passes this on to the Git it starts.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 
 MODE="${RHINOSERVE_MODE:-dev}"
 if [ -n "${RHINOSERVE_BIN:-}" ]; then

@@ -4,6 +4,8 @@ pub mod account;
 pub mod alerts;
 #[cfg(test)]
 mod auth_tests;
+pub mod background;
+pub mod background_ui;
 pub mod caddy;
 pub mod charts;
 pub mod domaincheck;
@@ -12,6 +14,8 @@ pub mod doppler;
 pub mod hooks;
 pub mod https;
 pub mod https_ui;
+pub mod jobs;
+pub mod kept;
 pub mod logs;
 pub mod monitor;
 pub mod poller;
@@ -86,6 +90,7 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         tokio::spawn(poller::run(state.clone(), interval, stop_rx.clone()));
     }
     tokio::spawn(monitor::run(state.clone(), stop_rx.clone()));
+    tokio::spawn(jobs::run(state.clone(), stop_rx.clone()));
     if let Some(interval) = state.opts.check_interval {
         tokio::spawn(monitor::run_checks(state.clone(), interval, stop_rx.clone()));
     }

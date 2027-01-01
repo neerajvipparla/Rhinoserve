@@ -1,7 +1,7 @@
 //! Queries. All of them are plain functions on [`Db`] so callers never see SQL.
 
 use crate::db::Db;
-use crate::models::{Alert, ApiToken, AuditEntry, Check, Deploy, MetricPoint, Project, RequestTotals, RouteSample, RouteTotals, TwoFactor, User, status};
+use crate::models::{Alert, ApiToken, AuditEntry, Check, Deploy, JobRun, MetricPoint, Project, RequestTotals, RouteSample, RouteTotals, TwoFactor, User, status};
 use crate::secrets::{self, SECRET_SETTINGS, SecretKey};
 use crate::util::now;
 use anyhow::{Result, bail};
@@ -19,7 +19,8 @@ const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_depl
     webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
     preview_inherit_env,doppler_token,doppler_preview_token,\
     install_command,build_commands,start_command,health_path,public_port,memory_limit_mb,\
-    deploy_key,deploy_key_public,repo_host_keys";
+    deploy_key,deploy_key_public,repo_host_keys,background";
+const JOB_RUN_COLS: &str = "id,project_id,deploy_id,job,due,started_at,finished_at,ok,detail,skipped";
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
                            created_at,started_at,finished_at,commit_message";
 
@@ -55,11 +56,19 @@ fn project_row(key: Option<&SecretKey>, r: &Row) -> crate::sql::Result<Project> 
         health_path: r.get(20)?,
         public_port: r.get(21)?,
         memory_limit_mb: r.get(22)?,
+        background: Default::default(),
         deploy_key: open("deploy_key", 23)?,
         deploy_key_public: r.get(24)?,
         repo_host_keys: r.get(25)?,
         unreadable: None,
     };
+    if let Some(text) = r.get::<Option<String>>(26)? {
+        match serde_json::from_str(&text) {
+            Ok(settings) => project.background = settings,
+            // Going on without the list of kept folders could cost the owner their files.
+            Err(e) => unreadable = Some(format!("the workers, jobs and kept folders of project {id} cannot be read: {e}")),
+        }
+    }
     project.unreadable = unreadable;
     Ok(project)
 }
@@ -94,6 +103,21 @@ fn alert_row(r: &Row) -> crate::sql::Result<Alert> {
         started_at: r.get(6)?,
         resolved_at: r.get(7)?,
         last_delivery_error: r.get(8)?,
+    })
+}
+
+fn job_run_row(r: &Row) -> crate::sql::Result<JobRun> {
+    Ok(JobRun {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        deploy_id: r.get(2)?,
+        job: r.get(3)?,
+        due: r.get(4)?,
+        started_at: r.get(5)?,
+        finished_at: r.get(6)?,
+        ok: r.get(7)?,
+        detail: r.get(8)?,
+        skipped: r.get(9)?,
     })
 }
 
@@ -690,6 +714,15 @@ impl Db {
         })
     }
 
+    /// What the project page says about kept folders, workers and so on. It applies from the next deploy.
+    pub fn set_background(&self, id: i64, settings: &crate::background::BackgroundSettings) -> Result<()> {
+        let text = serde_json::to_string(settings)?;
+        self.with(|c| {
+            c.execute("UPDATE projects SET background = ?2 WHERE id = ?1", params![id, text])?;
+            Ok(())
+        })
+    }
+
     /// Set (or clear, with `None`) a project's Doppler service tokens. `None` leaves a token
     /// as it is; `Some("")` removes it.
     pub fn set_doppler_tokens(&self, id: i64, token: Option<&str>, preview_token: Option<&str>) -> Result<()> {
@@ -839,6 +872,79 @@ impl Db {
         self.with(|c| {
             c.execute("DELETE FROM projects WHERE id = ?1", [id])?;
             Ok(())
+        })
+    }
+
+    // ---- scheduled jobs ----
+
+    /// Record that a job starts now. `None` if it is still running.
+    pub fn start_job_run(&self, project_id: i64, deploy_id: i64, job: &str, due: Option<i64>) -> Result<Option<i64>> {
+        self.with(|c| {
+            // The unique index on unfinished runs turns a second start into "nothing inserted".
+            let id = c.query_all(
+                "INSERT INTO job_runs (project_id, deploy_id, job, due, started_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING RETURNING id",
+                params![project_id, deploy_id, job, due, now()],
+                |r| r.get::<i64>(0),
+            )?;
+            Ok(id.first().copied())
+        })
+    }
+
+    /// The job was due again while it was running.
+    pub fn skip_job_run(&self, project_id: i64, job: &str, due: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE job_runs SET skipped = skipped + 1, due = ?3 WHERE project_id = ?1 AND job = ?2 AND finished_at IS NULL", params![project_id, job, due])?;
+            Ok(())
+        })
+    }
+
+    /// Was something done about what was due at `due`, or about a later time up to `now`?
+    pub fn job_was_handled(&self, project_id: i64, job: &str, due: i64, now: i64) -> Result<bool> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_runs WHERE project_id = ?1 AND job = ?2 AND due >= ?3 AND due <= ?4)",
+                params![project_id, job, due, now],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// A run ended: well, or with this problem.
+    pub fn finish_job_run(&self, id: i64, problem: Option<&str>) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE job_runs SET finished_at = ?2, ok = ?3, detail = ?4 WHERE id = ?1 AND finished_at IS NULL",
+                params![id, now(), i64::from(problem.is_none()), problem],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Runs that have not finished, of every project.
+    pub fn running_job_runs(&self) -> Result<Vec<JobRun>> {
+        self.with(|c| Ok(c.query_all(&format!("SELECT {JOB_RUN_COLS} FROM job_runs WHERE finished_at IS NULL ORDER BY id"), (), job_run_row)?))
+    }
+
+    pub fn get_job_run(&self, id: i64) -> Result<Option<JobRun>> {
+        self.with(|c| Ok(c.query_row(&format!("SELECT {JOB_RUN_COLS} FROM job_runs WHERE id = ?1"), [id], job_run_row).optional()?))
+    }
+
+    /// A project's runs, newest first.
+    pub fn job_runs(&self, project_id: i64, limit: i64) -> Result<Vec<JobRun>> {
+        self.with(|c| Ok(c.query_all(&format!("SELECT {JOB_RUN_COLS} FROM job_runs WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2"), params![project_id, limit], job_run_row)?))
+    }
+
+    /// Forget all but the newest `keep` runs of a job. Returns the others, whose logs can go. The last one
+    /// that the schedule asked for stays too: without it, the same time would count as missed and run again.
+    pub fn prune_job_runs(&self, project_id: i64, job: &str, keep: i64) -> Result<Vec<i64>> {
+        self.with(|c| {
+            Ok(c.query_all(
+                "DELETE FROM job_runs WHERE project_id = ?1 AND job = ?2 AND finished_at IS NOT NULL
+                     AND id NOT IN (SELECT id FROM job_runs WHERE project_id = ?1 AND job = ?2 ORDER BY id DESC LIMIT ?3)
+                     AND id NOT IN (SELECT id FROM job_runs WHERE project_id = ?1 AND job = ?2 AND due IS NOT NULL ORDER BY id DESC LIMIT 1) RETURNING id",
+                params![project_id, job, keep],
+                |r| r.get::<i64>(0),
+            )?)
         })
     }
 
@@ -2377,5 +2483,50 @@ mod tests {
         db.set_public_port(a, None).unwrap();
         db.set_public_port(b, Some(9090)).unwrap(); // freed ports can be reused
         assert_eq!(db.public_ports().unwrap(), vec![(b, 9090)]);
+    }
+
+    #[test]
+    fn a_job_runs_once_at_a_time_and_its_history_is_kept_short() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        let other = db.create_project("web", "/r", "main").unwrap();
+        let first = db.start_job_run(p, 7, "nightly", Some(100)).unwrap().unwrap();
+        assert_eq!(db.start_job_run(p, 7, "nightly", Some(160)).unwrap(), None, "still running");
+        assert!(db.start_job_run(p, 7, "hourly", None).unwrap().is_some(), "another job");
+        assert!(db.start_job_run(other, 8, "nightly", None).unwrap().is_some(), "another project");
+        db.skip_job_run(p, "nightly", 160).unwrap();
+        assert!(db.job_was_handled(p, "nightly", 160, 200).unwrap());
+        assert!(!db.job_was_handled(p, "nightly", 161, 200).unwrap());
+        assert!(!db.job_was_handled(p, "nightly", 50, 99).unwrap(), "a time in the future, from before the clock was put right, does not count");
+        db.finish_job_run(first, Some("exited with code 3")).unwrap();
+        db.finish_job_run(first, None).unwrap();
+        let run = db.get_job_run(first).unwrap().unwrap();
+        assert_eq!((run.ok, run.detail.as_deref(), run.skipped), (Some(false), Some("exited with code 3"), 1), "the first result stands");
+        assert_eq!(db.running_job_runs().unwrap().len(), 2);
+
+        for _ in 0..4 {
+            let id = db.start_job_run(p, 7, "nightly", None).unwrap().unwrap();
+            db.finish_job_run(id, None).unwrap();
+        }
+        let gone = db.prune_job_runs(p, "nightly", 3).unwrap();
+        assert!(gone.len() == 1 && !gone.contains(&first), "the last one that was due stays, or it would run again");
+        assert_eq!(db.job_runs(p, 50).unwrap().iter().filter(|r| r.job == "nightly").count(), 4);
+        assert!(db.job_was_handled(p, "nightly", 160, 200).unwrap());
+        db.delete_project(other).unwrap();
+        assert_eq!(db.running_job_runs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn background_settings_are_stored_and_damaged_ones_are_not_taken_for_none() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        assert_eq!(db.get_project(p).unwrap().unwrap().background, Default::default());
+        let mut settings = crate::background::BackgroundSettings { previews: true, ..Default::default() };
+        settings.set.keep = vec!["data".into()];
+        db.set_background(p, &settings).unwrap();
+        assert_eq!(db.get_project(p).unwrap().unwrap().background, settings);
+        db.with(|c| Ok(c.execute("UPDATE projects SET background = '{' WHERE id = ?1", [p])?)).unwrap();
+        assert!(db.get_project(p).unwrap_err().to_string().contains("kept folders"));
+        assert!(db.find_project(p).unwrap().unwrap().unreadable.is_some() && db.list_projects().unwrap().len() == 1);
     }
 }

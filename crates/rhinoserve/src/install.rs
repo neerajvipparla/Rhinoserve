@@ -564,7 +564,7 @@ mod tests {
         let s = Server::new();
         run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
         Db::open(&s.path(DB)).unwrap().create_user("owner", "hash").unwrap();
-        for file in ["/active/rhinoserve-7.service", "/active/rhinoserve-caddy.service", "/etc/systemd/system/rhinoserve-caddy.service", "/opt/rhinoserve/caddy", "/var/lib/private/rhinoserve-caddy/key", "/srv/rhinoserve/projects/1/home/file", "/srv/rhinoserve/previous/rhinoserve"] {
+        for file in ["/active/rhinoserve-7.service", "/active/rhinoserve-1.slice", "/active/rhinoserve.slice", "/active/rhinoserve-caddy.service", "/etc/systemd/system/rhinoserve-caddy.service", "/opt/rhinoserve/caddy", "/var/lib/private/rhinoserve-caddy/key", "/srv/rhinoserve/projects/1/home/file", "/srv/rhinoserve/previous/rhinoserve"] {
             s.write(file, "");
         }
         s.write("/etc/passwd", "root:x:0:0::/root:/bin/sh\nsv-1:x:990:990::/srv/rhinoserve/projects/1/home:/x\nsv-2:x:991:991::/home/sv-2:/bin/sh\n");
@@ -580,7 +580,7 @@ mod tests {
         uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap();
         assert!(!s.exists("/usr/local/bin/.rhinoserve.next"));
         assert!(!s.exists("/rhinoserve.swap") && s.read("/fstab-at-last-reload").is_empty(), "systemd makes a unit of the swap file until it reads the boot table again");
-        for gone in [BIN, UNIT, "/etc/systemd/system/rhinoserve-caddy.service", OPT_DIR, "/srv/rhinoserve/previous", "/active/rhinoserve.service", "/active/rhinoserve-7.service", "/active/rhinoserve-caddy.service"] {
+        for gone in [BIN, UNIT, "/etc/systemd/system/rhinoserve-caddy.service", OPT_DIR, "/srv/rhinoserve/previous", "/active/rhinoserve.service", "/active/rhinoserve-7.service", "/active/rhinoserve-1.slice", "/active/rhinoserve.slice", "/active/rhinoserve-caddy.service"] {
             assert!(!s.exists(gone), "{gone}");
         }
         assert_eq!(s.calls("userdel"), ["sv-1"], "sv-2 has nothing to do with us");

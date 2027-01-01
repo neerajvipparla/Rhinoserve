@@ -5,6 +5,9 @@
 # Needs root, systemd, git, curl and python3, and RHINOSERVE_MODE=system with a built RHINOSERVE_BIN. Only for
 # a machine made for testing: it stops every rhinoserve-* unit and removes every sv-* user it finds.
 set -euo pipefail
+# Nothing of the developer's: Apple's Git asks the macOS keychain for every http(s) address, and stores there
+# what worked. Rhino Serve passes this on to the Git it starts.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 
 [ "${RHINOSERVE_MODE:-}" = system ] || { echo "skipped: needs RHINOSERVE_MODE=system"; exit 0; }
 [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 1; }
@@ -16,6 +19,7 @@ WORK=$(mktemp -d)
 DATA=/srv/rhinoserve-e2e-engine
 FULL=/srv/rhinoserve-e2e-full
 VICTIM=/srv/rhinoserve-e2e-victim
+NO_DBUS=/srv/rhinoserve-e2e-no-dbus
 PORT="${PORT:-18380}"
 PPORT="${PPORT:-19380}"
 DPORT="${DPORT:-18880}" # the stand-in for api.doppler.com
@@ -52,7 +56,7 @@ clean_machine() {
     userdel "$user" 2>/dev/null || true
   done
   umount "$FULL" 2>/dev/null || true
-  rm -rf "$DATA" "$FULL" "$VICTIM" /srv/rhinoserve-e2e-attack.py
+  rm -rf "$DATA" "$FULL" "$VICTIM" "$NO_DBUS" /srv/rhinoserve-e2e-attack.py
 }
 cleanup() {
   for pid in $SERVER_PID $DOP_PID $ATTACK_PID $LOOP_PID $SSHD_PID $PAGE_PID; do kill "$pid" 2>/dev/null || true; done
@@ -219,8 +223,23 @@ clean_machine
 echo "a machine without D-Bus"
 no_dbus() { timeout 20 unshare --mount sh -c 'mount -t tmpfs none /run/dbus && exec "$@"' sh "$@" 2>&1 || true; }
 check "(precondition) systemd-run cannot wait for a unit there" has 'Failed to connect' <<<"$(no_dbus systemd-run --wait --quiet true)"
-check "the server does not start there, and says what is missing" has 'the D-Bus system bus is not running' \
-  <<<"$(no_dbus "$BIN" --data-dir "$WORK/no-dbus" serve --bind "127.0.0.1:$PORT" --no-repos-dir)"
+# Its server starts, so that live apps stay up, and only a build fails.
+mkdir "$WORK/no-dbus-app" && git -C "$WORK/no-dbus-app" init -q -b main
+printf '[app]\nstart = "sleep 1"\n[build]\ncommands = ["true"]\n' >"$WORK/no-dbus-app/rhinoserve.toml"
+git -C "$WORK/no-dbus-app" add -A && git -C "$WORK/no-dbus-app" -c user.name=t -c user.email=t@t commit -q -m x
+printf 'password123' | "$BIN" --data-dir "$NO_DBUS" init --username admin --password-stdin >/dev/null
+unshare --mount sh -c 'mount -t tmpfs none /run/dbus && exec "$@"' sh \
+  "$BIN" --data-dir "$NO_DBUS" serve --bind "127.0.0.1:$PORT" --poll-interval 0 --no-repos-dir >"$WORK/no-dbus.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 100); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+check "the server starts there, with a warning" has 'the D-Bus system bus is not running' <"$WORK/no-dbus.log"
+curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/login"
+curl -s -b "$JAR" -o /dev/null -d "name=app&repo_url=$WORK/no-dbus-app&branch=main" "$BASE/projects"
+N=$(deploy 1); wait_status "$N" live failed
+says "a build there fails, and says what to install" "$N" 'Install and start it (on Debian and Ubuntu: the `dbus` package), then deploy again'
+post "$BASE/projects/1/delete" >/dev/null
+stop_server TERM
+rm -rf "$NO_DBUS"
 
 sign_up "$DATA"
 
@@ -396,13 +415,13 @@ build_with app-b </dev/null
 touch "$WORK/app-b/eat-at-start"; commit app-b
 set_memory "$B" 64
 D=$(deploy "$B"); wait_status "$D" failed
-says "an app that runs out while starting says so, with its limit" "$D" 'the app ran out of memory. Either it reached its limit of 64 MB, or the server itself had none left'
+says "an app that runs out while starting says so, with its limit" "$D" 'the app ran out of memory. Either it reached its limit of 64 MB, which it shares with its workers and jobs, or the server itself had none left'
 says "a first deploy does not claim an older release is live" "$D" 'no live release yet'
 rm "$WORK/app-b/eat-at-start"; commit app-b
 D=$(deploy "$B"); goes_live "$D"
 check "the limit from the settings is in force" [ "$(systemctl show -p MemoryMax --value "rhinoserve-$D")" = $((64 * 1024 * 1024)) ]
 via app-b /eat >/dev/null || true
-explained() { has '[rhinoserve] the app ran out of memory and was stopped. Either it reached its limit of 64 MB, or the server itself had none left' <"$DATA/projects/$B/logs/app-$D.log"; }
+explained() { has '[rhinoserve] the app ran out of memory and was stopped. Either it reached its limit of 64 MB, which an app shares with its workers and jobs, or the server itself had none left' <"$DATA/projects/$B/logs/app-$D.log"; }
 answers() { via app-b / | has ok; }
 check "a live app that runs out has it explained in its log" soon explained
 check "and comes back by itself" soon answers

@@ -37,6 +37,9 @@ pub struct StartSpec {
     pub log: PathBuf,
     /// Stop the app if it uses more memory than this. Not enforced in dev mode.
     pub memory_mb: Option<u32>,
+    /// The project's kept folders: outside the release, and the app can write to them. Nobody but root
+    /// may be able to change the directory they are in.
+    pub kept: Vec<PathBuf>,
 }
 
 /// One command of a build, run to its end as the project's user.
@@ -55,6 +58,44 @@ pub struct BuildStep {
     /// Output is appended here.
     pub log: PathBuf,
     pub timeout: Duration,
+}
+
+/// A process of a release besides its app: a worker, or one run of a scheduled job.
+#[derive(Clone, Debug)]
+pub struct ProcessSpec {
+    /// Unique: `worker-<project>-<deploy>-<name>` or `job-<project>-<run>-<name>`.
+    pub name: String,
+    pub project: i64,
+    /// The release directory.
+    pub cwd: PathBuf,
+    /// A shell command line.
+    pub script: String,
+    pub env: Vec<(String, String)>,
+    /// See [`StartSpec::kept`].
+    pub kept: Vec<PathBuf>,
+    pub log: PathBuf,
+    pub memory_mb: Option<u32>,
+    /// How long a job may take. `None` for a worker, which is started again whenever it ends.
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessStatus {
+    pub name: String,
+    pub state: ProcessState,
+    /// How often a worker was started again after it ended by itself.
+    pub restarts: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessState {
+    Running,
+    /// A worker that ended and will be started again in a moment.
+    Restarting,
+    /// A job that is over.
+    Ended(StepEnd),
+    /// A job whose command could not be run at all.
+    NotStarted,
 }
 
 /// A job for [`fetch`], prepared in `dir`.
@@ -200,6 +241,30 @@ pub trait Runner: Send + Sync {
     async fn stop_all_builds(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Run the command a release has to run before it goes live, like a build step, so
+    /// [`stop_build`](Self::stop_build) stops it too. Unlike a build it may write to the kept folders
+    /// and counts towards the project's memory limit.
+    async fn run_before_deploy(&self, step: BuildStep, kept: Vec<PathBuf>, memory_mb: Option<u32>) -> Result<StepEnd>;
+
+    /// Start a worker or a job, without waiting for what becomes of it.
+    async fn start_process(&self, spec: ProcessSpec) -> Result<()>;
+
+    /// The workers and jobs whose name begins like this. A job is listed until it is stopped, so that
+    /// its end can be read later, also after Rhino Serve was restarted.
+    async fn processes(&self, prefix: &str) -> Result<Vec<ProcessStatus>>;
+
+    /// Stop these workers and jobs and forget them. An error means that one may still be running.
+    async fn stop_processes(&self, names: &[String]) -> Result<()>;
+
+    /// Stop every worker and job that is not one of these: what a crash or a deletion cut short left.
+    async fn stop_other_processes(&self, _keep: &[String]) -> Result<()> {
+        Ok(())
+    }
+
+    /// A project's app, workers and jobs share one memory limit. Starting a release next to the live one
+    /// makes room for both; call this when one of them is gone.
+    async fn fit_memory(&self, _project: i64) {}
 
     /// The most memory a build may use. `None` means no limit is enforced.
     fn build_memory_mb(&self) -> Option<u32> {

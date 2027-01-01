@@ -297,6 +297,8 @@ pub struct ProjectPage<'a> {
     /// A positive message to show above the page (for example after connecting Doppler).
     pub note: Option<&'a str>,
     pub public_port: crate::ports::PortStatus,
+    /// The card about workers, jobs and kept folders.
+    pub background: Markup,
 }
 
 pub fn project(v: &ProjectPage) -> Markup {
@@ -333,12 +335,7 @@ pub fn project(v: &ProjectPage) -> Markup {
             }
             div.actions {
                 a.btn.outline href=(format!("/projects/{}/logs", p.id)) { (icon("terminal")) "Logs" }
-                @if live.is_some() {
-                    form method="post" action=(format!("/projects/{}/stop", p.id))
-                        data-confirm=(format!("Stop {}? The app goes offline until you deploy again.", p.name)) onsubmit="return confirm(this.dataset.confirm)" {
-                        button.btn.outline type="submit" { (icon("stop")) "Stop" }
-                    }
-                }
+                @if live.is_some() { (stop_project_form(p)) }
                 @if p.has_repo() {
                     form method="post" action=(format!("/projects/{}/deploy", p.id)) {
                         button.btn type="submit" { (icon("play")) "Deploy " (p.branch) }
@@ -439,17 +436,20 @@ pub fn project(v: &ProjectPage) -> Markup {
                             p.help { "Stored encrypted. Applied on the next deploy." } }
                         div.field { label for="m" { "Memory limit (MB)" }
                             input.input #m type="number" min="32" step="1" name="memory" value=(p.memory_limit_mb.map(|mb| mb.to_string()).unwrap_or_default()) placeholder="No limit";
-                            p.help { "An app that uses more is stopped and started again, so it cannot take the others down. Empty: what " code { "app.memory" } " in " code { "rhinoserve.toml" } " says, or no limit. Previews use the same limit. Applied the next time the app starts, so deploy again after changing it." } }
+                            p.help { "For the app, its workers and its jobs together. What goes over it is stopped and started again, so it cannot take other projects down. Empty: what " code { "app.memory" } " in " code { "rhinoserve.toml" } " says, or no limit. Previews use the same limit. Applied the next time the app starts, so deploy again after changing it." } }
                         div.field { button.btn type="submit" { "Save" } }
                     }
                 }))
                 (public_port_card(v))
+                (v.background)
                 (commands_card(v))
                 (doppler_card(v))
             }
 
+            @if v.parent.is_some() { (v.background) }
+
             section.card style="border-color:color-mix(in oklab,var(--destructive) 40%,transparent)" {
-                div.card-header { h2.card-title { "Danger zone" } p.card-description { "Stops the app and deletes its releases, logs, metrics, variables and previews. The Git repository is not touched." } }
+                div.card-header { h2.card-title { "Danger zone" } p.card-description { "Stops the app and deletes its releases, logs, metrics, variables, previews and kept folders, with all files in them. The Git repository is not touched." } }
                 div.card-content { (delete_project_form(p)) }
             }
         }
@@ -820,21 +820,29 @@ pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
     })
 }
 
-pub fn app_logs(user: &str, p: &Project, d: &Deploy, choices: &[Deploy]) -> Markup {
-    let src = format!("/projects/{}/logs/stream?deploy={}", p.id, d.id);
+pub fn app_logs(user: &str, p: &Project, log: &crate::routes::LogOf, stream: &str, choices: &[Deploy]) -> Markup {
+    let d = &log.deploy;
+    let src = format!("/projects/{}/logs/stream?{stream}", p.id);
     page(&format!("{} logs", p.name), Some(user), Nav::Projects, false, html! {
-        a.crumb href=(format!("/projects/{}", p.id)) { (icon("back")) (p.name) }
+        @match &log.title {
+            None => { a.crumb href=(format!("/projects/{}", p.id)) { (icon("back")) (p.name) } }
+            Some(_) => { a.crumb href=(format!("/projects/{}/background", p.id)) { (icon("back")) (p.name) ": workers, jobs and files" } }
+        }
         div.page-head {
             div.titles {
-                div.row { h1 { "Logs" } (status_badge(&d.status)) }
+                div.row { h1 { (log.title.as_deref().unwrap_or("Logs")) } (status_badge(&d.status)) }
                 p.muted { "deploy #" (d.id) " · " (short(&d.commit_sha)) " · following live" }
             }
-            div.actions { a.btn.outline.sm href=(format!("/projects/{}/deploys/{}/app-log", p.id, d.id)) { "Raw" } }
+            @if log.title.is_none() {
+                div.actions { a.btn.outline.sm href=(format!("/projects/{}/deploys/{}/app-log", p.id, d.id)) { "Raw" } }
+            }
         }
-        div.chips style="margin-bottom:12px" {
-            span.muted.small { "Releases:" }
-            @for c in choices.iter().take(8) {
-                a.chip href=(format!("/projects/{}/logs?deploy={}", p.id, c.id)) aria-current=[(c.id == d.id).then_some("true")] { "#" (c.id) }
+        @if let Some(query) = &log.query {
+            div.chips style="margin-bottom:12px" {
+                span.muted.small { "Releases:" }
+                @for c in choices.iter().take(8) {
+                    a.chip href=(format!("/projects/{}/logs?deploy={}{query}", p.id, c.id)) aria-current=[(c.id == d.id).then_some("true")] { "#" (c.id) }
+                }
             }
         }
         pre.log #log tabindex="0" aria-label="App output" data-src=(src) {}
@@ -1011,21 +1019,35 @@ pub fn error_page(user: Option<&str>, code: u16, message: &str) -> Markup {
 fn delete_project_form(p: &Project) -> Markup {
     html! {
         form method="post" action=(format!("/projects/{}/delete", p.id))
-            data-confirm=(format!("Stop {} and delete it, with its releases, logs, metrics, variables and previews? This cannot be undone.", p.name)) onsubmit="return confirm(this.dataset.confirm)" {
+            data-confirm=(format!("Stop {} and delete it, with its releases, logs, metrics, variables, previews and kept folders? Files that the app stored are gone for good.", p.name)) onsubmit="return confirm(this.dataset.confirm)" {
             button.btn.destructive type="submit" { (icon("trash")) "Delete " (p.name) }
         }
     }
 }
 
-/// In place of the page of a project that has a secret which cannot be read. Deleting it still works.
-pub fn damaged_project(user: &str, p: &Project, why: &str) -> Markup {
+fn stop_project_form(p: &Project) -> Markup {
+    html! {
+        form method="post" action=(format!("/projects/{}/stop", p.id))
+            data-confirm=(format!("Stop {}? The app goes offline until you deploy again.", p.name)) onsubmit="return confirm(this.dataset.confirm)" {
+            button.btn.outline type="submit" { (icon("stop")) "Stop" }
+        }
+    }
+}
+
+/// In place of the page of a project that has a secret which cannot be read. Stopping and deleting it
+/// still work.
+pub fn damaged_project(user: &str, p: &Project, running: bool, why: &str) -> Markup {
     page(&p.name, Some(user), Nav::None, false, html! {
         div.auth { div.card {
             div.card-header { h1.card-title style="font-size:20px" { (p.name) } p.card-description { "Something stored here is damaged: " (why) "." } }
-            div.card-content { div.row {
-                a.btn.outline href="/" { (icon("back")) "Back to the dashboard" }
-                (delete_project_form(p))
-            } }
+            div.card-content {
+                div.row {
+                    a.btn.outline href="/" { (icon("back")) "Back to the dashboard" }
+                    @if running { (stop_project_form(p)) }
+                    (delete_project_form(p))
+                }
+                @if p.parent_id.is_none() { p.help { "Deleting this project also deletes its branch previews." } }
+            }
         } }
     })
 }

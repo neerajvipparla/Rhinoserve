@@ -12,6 +12,7 @@
 //!
 //! [`Runner::tools_dir`]: rhinoserve_run::Runner::tools_dir
 
+use crate::background::Stored;
 use crate::https::{let_through, release_arch, set_mode};
 use crate::state::AppState;
 use anyhow::{Context, Result, anyhow, bail};
@@ -51,7 +52,7 @@ pub async fn provide(
     state: &AppState,
     project_id: i64,
     deploy_id: i64,
-    plan: &mut Plan,
+    release: &mut Stored,
     wants: &[Want],
     env: &[(String, String)],
     log: &Path,
@@ -65,7 +66,7 @@ pub async fn provide(
         return Ok(());
     };
     // An owner who builds it elsewhere has commands that only fetch the result.
-    let rust = plan.stack == "rust" && runs(plan, &["cargo"]);
+    let rust = release.plan.stack == "rust" && runs(&release.plan, &["cargo"]);
     if wants.is_empty() && !rust {
         return Ok(());
     }
@@ -93,9 +94,9 @@ pub async fn provide(
                 append_log(log, &format!("{} {v}, which is installed on this server ({})", w.name(), why(w)));
             }
             _ => {
-                plan.path.push(job.get(w).await?);
+                release.plan.path.push(job.get(w).await?);
                 // After each one: if the next one fails, this one is still there for the next try.
-                state.db.set_deploy_plan(deploy_id, &serde_json::to_string(plan)?)?;
+                state.db.set_deploy_plan(deploy_id, &serde_json::to_string(release)?)?;
             }
         }
     }
@@ -501,7 +502,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::state::test_state_with_runner;
     use rhinoserve_core::models::RunKind;
-    use rhinoserve_run::{Runner, StartSpec, Started};
+    use rhinoserve_run::{ProcessSpec, ProcessStatus, Runner, StartSpec, Started};
     use std::sync::{Arc, Mutex};
 
     /// Stands in for mise: has a list of versions, and "installs" a program that prints its version.
@@ -553,6 +554,18 @@ pub(crate) mod tests {
         async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd> {
             self.dev.run_build_step(step).await
         }
+        async fn run_before_deploy(&self, step: BuildStep, kept: Vec<PathBuf>, memory_mb: Option<u32>) -> Result<StepEnd> {
+            self.dev.run_before_deploy(step, kept, memory_mb).await
+        }
+        async fn start_process(&self, spec: ProcessSpec) -> Result<()> {
+            self.dev.start_process(spec).await
+        }
+        async fn processes(&self, prefix: &str) -> Result<Vec<ProcessStatus>> {
+            self.dev.processes(prefix).await
+        }
+        async fn stop_processes(&self, names: &[String]) -> Result<()> {
+            self.dev.stop_processes(names).await
+        }
         fn tools_dir(&self) -> Option<PathBuf> {
             Some(self.base())
         }
@@ -590,6 +603,10 @@ pub(crate) mod tests {
         Plan { stack: "node".into(), install: None, build: vec![], run: RunKind::Command { cmd: "node x".into() }, health: None, rate_limit: None, memory_mb: None, path: vec![] }
     }
 
+    fn stored(plan: Plan) -> Stored {
+        Stored { plan, background: Default::default(), background_file: Default::default() }
+    }
+
     struct Server {
         state: AppState,
         fake: Arc<FakeMise>,
@@ -611,9 +628,9 @@ pub(crate) mod tests {
             std::fs::create_dir_all(state.paths.release_dir(self.project, id)).unwrap();
             let log = state.paths.build_log(self.project, id);
             std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-            let mut plan = plan();
-            let result = provide(state, self.project, id, &mut plan, &[node(range)], &[], &log).await;
-            (id, result.map(|()| plan), std::fs::read_to_string(log).unwrap_or_default())
+            let mut release = stored(plan());
+            let result = provide(state, self.project, id, &mut release, &[node(range)], &[], &log).await;
+            (id, result.map(|()| release.plan), std::fs::read_to_string(log).unwrap_or_default())
         }
     }
 
@@ -675,7 +692,7 @@ pub(crate) mod tests {
         let log = s.state.paths.build_log(s.project, 1);
         let id = s.state.db.create_deploy(s.project, "main", "test").unwrap();
         std::fs::create_dir_all(s.state.paths.release_dir(s.project, id)).unwrap();
-        provide(&s.state, s.project, id, &mut plan(), &[node("1.1.0"), node("1.1.1")], &[], &log).await.unwrap_err();
+        provide(&s.state, s.project, id, &mut stored(plan()), &[node("1.1.0"), node("1.1.1")], &[], &log).await.unwrap_err();
         fail(id);
         prune(&s.state).await;
         assert_eq!(s.fake.folders(), ["node-1.1.0"]);
@@ -692,8 +709,8 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink("/bin/sh", no_cargo.path().join("sh")).unwrap();
         let env = [("PATH".to_string(), no_cargo.path().display().to_string())];
         let provide = async |build: &str| {
-            let mut plan = Plan { stack: "rust".into(), build: vec![build.into()], run: RunKind::Command { cmd: "./app".into() }, ..plan() };
-            provide(&s.state, s.project, id, &mut plan, &[], &env, &log).await
+            let plan = Plan { stack: "rust".into(), build: vec![build.into()], run: RunKind::Command { cmd: "./app".into() }, ..plan() };
+            provide(&s.state, s.project, id, &mut stored(plan), &[], &env, &log).await
         };
         provide("curl -fLo app https://example.com/cargo/app").await.unwrap();
         let e = provide("cd api && cargo build --release").await.unwrap_err().to_string();

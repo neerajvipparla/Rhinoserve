@@ -8,6 +8,9 @@
 //! * **So is fetching a repository or unpacking an upload** (`rhinoserve-fetch-<name>`), which reads
 //!   what strangers wrote. It runs as a user that exists only for as long as it takes, sees nothing
 //!   of the data directory but its own folder, and is the only one that gets the project's SSH key.
+//! * **Workers and jobs are units of their own** (`rhinoserve-worker-…`, `rhinoserve-job-…`), and so is the
+//!   command before a deploy, which takes the place of a build step. Together with the app they are
+//!   in the project's slice (`rhinoserve-<project id>.slice`), which holds them to one memory limit.
 //! * **One unprivileged user per project** (`sv-<project id>`). Builds and the app both run as
 //!   it, and its units are sandboxed (read-only system, private /tmp and /dev, no capabilities,
 //!   a syscall filter, no access to the cloud metadata address).
@@ -26,7 +29,7 @@
 
 use crate::exec::{append_log, hand_over, lchown, write_private};
 use crate::fetch::Rights;
-use crate::{BuildStep, FetchStep, Runner, Sandbox, StartSpec, Started, StepEnd, ToolStep};
+use crate::{BuildStep, FetchStep, ProcessSpec, ProcessState, ProcessStatus, Runner, Sandbox, StartSpec, Started, StepEnd, ToolStep};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rhinoserve_core::models::RunKind;
@@ -113,6 +116,19 @@ pub struct SystemdRunner {
     cgroups: std::sync::Mutex<std::collections::HashMap<i64, PathBuf>>,
 }
 
+const BUS: &str = "/run/dbus/system_bus_socket";
+
+/// `systemd-run --wait`, which runs the builds, hears about their end over D-Bus. Nothing else does.
+fn check_bus(socket: &Path) -> Result<()> {
+    if !socket.exists() {
+        bail!(
+            "the D-Bus system bus is not running, and builds need it. Install and start it \
+             (on Debian and Ubuntu: the `dbus` package), then deploy again"
+        );
+    }
+    Ok(())
+}
+
 pub fn unit_name(instance: i64) -> String {
     format!("rhinoserve-{instance}")
 }
@@ -120,6 +136,11 @@ pub fn unit_name(instance: i64) -> String {
 /// Not a number after `rhinoserve-`, so a build can never be taken for an app's unit.
 pub fn build_unit_name(deploy: i64) -> String {
     format!("rhinoserve-build-{deploy}")
+}
+
+/// Holds everything of a project but its builds. systemd makes it when the first unit asks for it.
+pub fn slice_name(project: i64) -> String {
+    format!("rhinoserve-{project}.slice")
 }
 
 /// Like [`build_unit_name`], never a number. Also the name of the user it runs as, which has room for
@@ -165,12 +186,9 @@ impl SystemdRunner {
                 bail!("`{tool}` was not found on PATH");
             }
         }
-        // `systemd-run --wait`, which runs the builds, hears about their end over D-Bus.
-        if !Path::new("/run/dbus/system_bus_socket").exists() {
-            bail!(
-                "the D-Bus system bus is not running, and builds need it; install and start it \
-                 (on Debian and Ubuntu: the `dbus` package), then start Rhino Serve again"
-            );
+        // Not worth keeping every site offline for: only new versions need it.
+        if let Err(e) = check_bus(Path::new(BUS)) {
+            tracing::warn!("{e}. Until then every deploy that has something to build fails. Apps that are live are not affected");
         }
         if root.to_string_lossy().contains(char::is_whitespace) {
             bail!("the data directory must not contain whitespace when running under systemd");
@@ -353,17 +371,17 @@ fn shell(script: &str) -> Vec<String> {
 
 /// Runs after an app stops for any reason, and explains in the app's log if it was out of memory.
 /// systemd then restarts the app, so without this line nobody would know why it went away.
-fn explain_out_of_memory(memory_mb: Option<u32>) -> String {
+fn explain_out_of_memory(what: &str, memory_mb: Option<u32>) -> String {
     // Inside single and double quotes: no quotes, backslashes, `$` or `%` in these.
     let why = match memory_mb {
         Some(mb) => format!(
-            "Either it reached its limit of {mb} MB, or the server itself had none left. If the server has memory to spare, \
-             raise the limit in Settings on the project page, then deploy again. If not, stop something else that runs on it."
+            "Either it reached its limit of {mb} MB, which an app shares with its workers and jobs, or the server itself had none left. \
+             If the server has memory to spare, raise the limit in Settings on the project page, then deploy again. If not, stop something else that runs on it."
         ),
         None => "It has no limit of its own, so the server itself was out of memory.".to_string(),
     };
     format!(
-        "ExecStopPost=-/bin/sh -c 'if [ \"$$SERVICE_RESULT\" = oom-kill ]; then echo \"[rhinoserve] the app ran out of memory and was stopped. {why}\"; fi'"
+        "ExecStopPost=-/bin/sh -c 'if [ \"$$SERVICE_RESULT\" = oom-kill ]; then echo \"[rhinoserve] {what} ran out of memory and was stopped. {why}\"; fi'"
     )
 }
 
@@ -374,12 +392,13 @@ pub fn app_args(spec: &StartSpec, port: u16, sb: &Sandbox, env_file: &Path, exe:
         "Restart=on-failure".to_string(),
         "RestartSec=2".to_string(),
         format!("TimeoutStopSec={STOP_TIMEOUT_SECS}"),
-        explain_out_of_memory(spec.memory_mb),
+        explain_out_of_memory("the app", spec.memory_mb),
+        format!("Slice={}", slice_name(spec.project)),
     ];
     props.extend(APP_HARDENING.iter().map(|p| p.to_string()));
-    let (command, writable): (_, &[&Path]) = match &spec.kind {
-        // Apps may write inside their own release and home, and nowhere else.
-        RunKind::Command { cmd } => (shell(cmd), &[&spec.cwd, &sb.home]),
+    let (command, writable) = match &spec.kind {
+        // Apps may write inside their own release, home and kept folders, and nowhere else.
+        RunKind::Command { cmd } => (shell(cmd), writable(&spec.cwd, sb, &spec.kept)),
         RunKind::Static { dir, spa } => {
             let mut command = vec![
                 exe.display().to_string(),
@@ -392,7 +411,7 @@ pub fn app_args(spec: &StartSpec, port: u16, sb: &Sandbox, env_file: &Path, exe:
             if *spa {
                 command.push("--spa".into());
             }
-            (command, &[])
+            (command, vec![])
         }
     };
     Unit {
@@ -403,10 +422,98 @@ pub fn app_args(spec: &StartSpec, port: u16, sb: &Sandbox, env_file: &Path, exe:
         env_file,
         log: &spec.log,
         memory_mb: spec.memory_mb,
-        writable,
+        writable: &writable,
         flags: &["--collect"],
         props,
         command,
+    }
+    .args()
+}
+
+fn writable<'a>(release: &'a Path, sb: &'a Sandbox, kept: &'a [PathBuf]) -> Vec<&'a Path> {
+    [release, &sb.home].into_iter().chain(kept.iter().map(PathBuf::as_path)).collect()
+}
+
+/// For what may be lost when memory runs short: builds, jobs, and the command before a deploy. The kernel
+/// ends the process with the highest sum of its memory and this many thousandths of the limit. With all
+/// of them, that is always more than the app can have, which has none.
+const EXPENDABLE: &str = "OOMScoreAdjust=1000";
+/// For workers: a little less, so that a build of the same size goes first if the whole server is full.
+/// Much less would no longer protect an app that uses nearly all of the limit.
+const WORKER_EXPENDABLE: &str = "OOMScoreAdjust=999";
+
+/// The `systemd-run` argument list for a worker or one run of a job. If memory runs short, those go
+/// before the app, whatever their size.
+pub fn process_args(spec: &ProcessSpec, sb: &Sandbox, env_file: &Path) -> Vec<String> {
+    let (flags, mut props): (&[&str], _) = match spec.timeout {
+        None => (
+            &["--collect"],
+            vec![
+                "Type=exec".to_string(),
+                "Restart=always".to_string(),
+                "RestartSec=5".to_string(),
+                // Time to finish the piece of work it has taken.
+                "TimeoutStopSec=30".to_string(),
+                WORKER_EXPENDABLE.to_string(),
+                explain_out_of_memory("this worker", spec.memory_mb),
+            ],
+        ),
+        // Not waited for, and it stays after its end, whatever that was, until someone has read it. What
+        // it leaves running ends then, too.
+        Some(timeout) => (
+            &["--no-block"],
+            vec![
+                "Type=oneshot".to_string(),
+                "RemainAfterExit=yes".to_string(),
+                format!("TimeoutStartSec={}", timeout.as_secs().max(1)),
+                "TimeoutStopSec=10".to_string(),
+                EXPENDABLE.to_string(),
+            ],
+        ),
+    };
+    props.push(format!("Slice={}", slice_name(spec.project)));
+    props.extend(APP_HARDENING.iter().map(|p| p.to_string()));
+    Unit {
+        name: format!("rhinoserve-{}", spec.name),
+        description: format!("rhinoserve {} (project {})", spec.name, spec.project),
+        sandbox: sb,
+        cwd: &spec.cwd,
+        env_file,
+        log: &spec.log,
+        memory_mb: spec.memory_mb,
+        writable: &writable(&spec.cwd, sb, &spec.kept),
+        flags,
+        props,
+        command: shell(&spec.script),
+    }
+    .args()
+}
+
+/// The `systemd-run` argument list for the command before a deploy. It has the name of a build step,
+/// so everything that stops a build stops it too.
+pub fn before_args(step: &BuildStep, kept: &[PathBuf], sb: &Sandbox, env_file: &Path, memory_mb: Option<u32>) -> Vec<String> {
+    let mut props = vec![
+        "Type=oneshot".to_string(),
+        format!("TimeoutStartSec={}", step.timeout.as_secs().max(1)),
+        // Unlike a build it may be changing a database, so it is asked to stop first.
+        "TimeoutStopSec=30".to_string(),
+        EXPENDABLE.to_string(),
+        "Environment=TERM=dumb".to_string(),
+        format!("Slice={}", slice_name(step.project)),
+    ];
+    props.extend(BUILD_HARDENING.iter().map(|p| p.to_string()));
+    Unit {
+        name: build_unit_name(step.deploy),
+        description: format!("rhinoserve command before deploy {} (project {})", step.deploy, step.project),
+        sandbox: sb,
+        cwd: &step.cwd,
+        env_file,
+        log: &step.log,
+        memory_mb,
+        writable: &writable(&step.cwd, sb, kept),
+        flags: &["--wait"],
+        props,
+        command: shell(&step.script),
     }
     .args()
 }
@@ -422,7 +529,7 @@ fn run_once_props(timeout: Duration, tmp: &Path) -> Vec<String> {
         "TimeoutStopSec=10".to_string(),
         // If memory runs out anywhere, a build is what the kernel should end, and all of it.
         "OOMPolicy=kill".to_string(),
-        "OOMScoreAdjust=500".to_string(),
+        EXPENDABLE.to_string(),
         format!("Environment=TMPDIR={}", tmp.display()),
         "Environment=TERM=dumb".to_string(),
     ]
@@ -488,7 +595,7 @@ pub fn fetch_args(step: &FetchStep, root: &Path, env_file: &Path, key_file: Opti
         "KillSignal=SIGKILL".to_string(),
         "TimeoutStopSec=10".to_string(),
         "OOMPolicy=kill".to_string(),
-        "OOMScoreAdjust=500".to_string(),
+        EXPENDABLE.to_string(),
         // A crashed `ssh` must not leave the key in a core dump.
         "LimitCORE=0".to_string(),
         // The pack file with the repository. Unpacked files have a limit of their own.
@@ -561,9 +668,65 @@ fn parse_end(show: &str) -> Option<StepEnd> {
     }
 }
 
+const PROCESS_PROPS: [&str; 14] =
+    ["-p", "Id", "-p", "ActiveState", "-p", "SubState", "-p", "Job", "-p", "Result", "-p", "ExecMainStatus", "-p", "NRestarts"];
+
+/// Reads `systemctl show` with [`PROCESS_PROPS`] for any number of units.
+fn parse_processes(show: &str) -> Vec<ProcessStatus> {
+    show.split("\n\n")
+        .filter_map(|unit| {
+            let get = |key: &str| unit.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('='));
+            let name = get("Id")?.strip_prefix("rhinoserve-")?.strip_suffix(".service")?.to_string();
+            let state = match (get("ActiveState")?, get("SubState")?) {
+                // Asked to start, but systemd did not get round to it yet.
+                ("inactive", _) if get("Job").is_some_and(|job| !matches!(job, "" | "0")) => ProcessState::Running,
+                ("inactive", _) => return None,
+                (_, sub) if sub.starts_with("auto-restart") => ProcessState::Restarting,
+                ("active", "exited") => ProcessState::Ended(StepEnd::Success),
+                ("failed", _) => parse_end(unit).map_or(ProcessState::NotStarted, ProcessState::Ended),
+                _ => ProcessState::Running,
+            };
+            Some(ProcessStatus { name, state, restarts: get("NRestarts").and_then(|n| n.parse().ok()).unwrap_or(0) })
+        })
+        .collect()
+}
+
+/// The limit for a slice, as systemd takes it: that of the apps in it together, and of a release that is
+/// about to start in it, if any. From `systemctl show -p Slice -p MemoryMax -p ActiveState`.
+fn slice_limit(show: &str, slice: &str, starting: Option<Option<u32>>) -> String {
+    let in_slice = show.split("\n\n").filter_map(|unit| {
+        let get = |key: &str| unit.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('='));
+        let runs = get("Slice")? == slice && !all_stopped(get("ActiveState")?);
+        runs.then(|| get("MemoryMax")?.parse::<u64>().ok())
+    });
+    // `None` is a release without a limit, and then there is none for all of them either.
+    let limits = in_slice.chain(starting.map(|mb| Some(u64::from(mb?) * 1024 * 1024)));
+    let total = limits.collect::<Option<Vec<u64>>>().filter(|l| !l.is_empty()).map(|l| l.iter().sum::<u64>());
+    total.map_or_else(|| "infinity".into(), |bytes| bytes.to_string())
+}
+
+/// Set a slice's memory limit. Each unit in it has its own as well, so going on without this one is
+/// better than keeping a site offline.
+async fn fit_slice(project: i64, starting: Option<Option<u32>>) {
+    let slice = slice_name(project);
+    let result = async {
+        let show = ctl("systemctl", &["show", "-p", "Slice", "-p", "MemoryMax", "-p", "ActiveState", "rhinoserve-[0-9]*.service"]).await?;
+        let limit = slice_limit(&String::from_utf8_lossy(&show.stdout), &slice, starting);
+        let out = ctl("systemctl", &["set-property", "--runtime", &slice, &format!("MemoryMax={limit}"), &format!("MemorySwapMax={limit}")]).await?;
+        if !out.status.success() {
+            bail!(stderr_of(&out));
+        }
+        Ok(())
+    };
+    if let Err(e) = result.await {
+        tracing::error!("setting the memory limit that the app, workers and jobs of project {project} share: {e:#}");
+    }
+}
+
 /// Run a `--wait` unit to its end. When this returns, systemd has ended everything the unit
 /// started. Dropping it leaves the unit running.
 async fn run_to_end(name: &str, args: &[String], timeout: Duration) -> Result<StepEnd> {
+    check_bus(Path::new(BUS))?;
     let unit = format!("{name}.service");
     let mut tries = 0;
     let out = loop {
@@ -611,6 +774,7 @@ async fn output_of(mut cmd: Command, program: &str) -> Result<Output> {
         .with_context(|| format!("running `{program}`"))
 }
 
+/// Run the unit of a build step, or of what takes its place, and remove its variables.
 async fn run_build_unit(deploy: i64, args: &[String], env_file: &Path, timeout: Duration) -> Result<StepEnd> {
     let end = run_to_end(&build_unit_name(deploy), args, timeout).await;
     let _ = std::fs::remove_file(env_file);
@@ -622,16 +786,16 @@ async fn run_build_unit(deploy: i64, args: &[String], env_file: &Path, timeout: 
     end
 }
 
-/// Stop the units with this name or pattern and make sure that they did stop.
-async fn stop_units(pattern: &str) -> Result<()> {
+/// Stop the units with these names or patterns and make sure that they did stop.
+async fn stop_units(patterns: &[&str]) -> Result<()> {
     // Fails for a unit that does not exist as well, so the state is what counts.
-    let stop = ctl("systemctl", &["stop", pattern]).await;
-    let show = ctl("systemctl", &["show", "-p", "ActiveState", "--value", pattern]).await?;
+    let stop = ctl("systemctl", &[&["stop"], patterns].concat()).await;
+    let show = ctl("systemctl", &[&["show", "-p", "ActiveState", "--value"], patterns].concat()).await?;
     if !show.status.success() || !all_stopped(&String::from_utf8_lossy(&show.stdout)) {
         let why = stop.map_or_else(|e| format!("{e:#}"), |o| stderr_of(&o));
-        bail!("systemd did not stop {pattern}: {why}");
+        bail!("systemd did not stop {}: {why}", patterns.join(", "));
     }
-    let _ = ctl("systemctl", &["reset-failed", pattern]).await;
+    let _ = ctl("systemctl", &[&["reset-failed"], patterns].concat()).await;
     Ok(())
 }
 
@@ -658,6 +822,7 @@ impl Runner for SystemdRunner {
 
         let env_file = self.write_env_file(&format!("{}.env", spec.instance), &spec.env, Some(port))?;
 
+        fit_slice(spec.project, Some(spec.memory_mb)).await;
         append_log(&spec.log, &format!("starting unit {unit}.service on port {port}"));
         let mut run = Command::new("systemd-run");
         // If the deploy is cancelled now, this must not start the app later on.
@@ -753,6 +918,69 @@ impl Runner for SystemdRunner {
         end
     }
 
+    async fn run_before_deploy(&self, step: BuildStep, kept: Vec<PathBuf>, memory_mb: Option<u32>) -> Result<StepEnd> {
+        let sb = self.sandbox_for(step.project)?;
+        let env_file = self.write_env_file(&build_env_name(step.deploy), &step.env, None)?;
+        fit_slice(step.project, Some(memory_mb)).await;
+        let args = before_args(&step, &kept, &sb, &env_file, memory_mb);
+        run_build_unit(step.deploy, &args, &env_file, step.timeout).await
+    }
+
+    async fn start_process(&self, spec: ProcessSpec) -> Result<()> {
+        let sb = self.sandbox_for(spec.project)?;
+        let env_file = self.write_env_file(&format!("{}.env", spec.name), &spec.env, None)?;
+        let mut run = Command::new("systemd-run");
+        run.args(process_args(&spec, &sb, &env_file)).kill_on_drop(true);
+        let problem = match output_of(run, "systemd-run").await {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => anyhow::anyhow!("systemd-run failed: {}", stderr_of(&out)),
+            Err(e) => e,
+        };
+        // It may be there all the same, trying again and again.
+        let _ = self.stop_processes(&[spec.name]).await;
+        Err(problem)
+    }
+
+    async fn processes(&self, prefix: &str) -> Result<Vec<ProcessStatus>> {
+        let show = ctl("systemctl", &[&["show"], &PROCESS_PROPS[..], &[&format!("rhinoserve-{prefix}*.service")]].concat()).await?;
+        if !show.status.success() {
+            bail!("asking systemd about {prefix}*: {}", stderr_of(&show));
+        }
+        let found = parse_processes(&String::from_utf8_lossy(&show.stdout));
+        let failed = |p: &ProcessStatus| !matches!(p.state, ProcessState::Running | ProcessState::Ended(StepEnd::Success));
+        if found.iter().any(failed) && machine_is_stopping().await {
+            bail!("the machine is shutting down, which ends everything"); // and is nobody's failure
+        }
+        Ok(found)
+    }
+
+    async fn stop_processes(&self, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        // As for builds, the file goes first.
+        for name in names {
+            let _ = std::fs::remove_file(self.env_dir().join(format!("{name}.env")));
+        }
+        let units: Vec<String> = names.iter().map(|name| format!("rhinoserve-{name}.service")).collect();
+        stop_units(&units.iter().map(String::as_str).collect::<Vec<_>>()).await
+    }
+
+    async fn stop_other_processes(&self, keep: &[String]) -> Result<()> {
+        let mut others = self.processes("worker-").await?;
+        others.extend(self.processes("job-").await?);
+        let others: Vec<String> = others.into_iter().map(|p| p.name).filter(|name| !keep.contains(name)).collect();
+        for name in &others {
+            tracing::warn!("stopping orphaned process {name}");
+        }
+        self.forget_env(|file| (file.starts_with("worker-") || file.starts_with("job-")) && !keep.iter().any(|k| file.strip_suffix(".env") == Some(k)));
+        self.stop_processes(&others).await
+    }
+
+    async fn fit_memory(&self, project: i64) {
+        fit_slice(project, None).await;
+    }
+
     fn tools_dir(&self) -> Option<PathBuf> {
         Some(TOOLS_DIR.into())
     }
@@ -772,14 +1000,12 @@ impl Runner for SystemdRunner {
         // the build either is there to be stopped or never runs.
         let (build, fetch) = (build_env_name(deploy), crate::fetch_name(deploy));
         self.forget_env(|file| file == build || file.starts_with(&format!("fetch-{fetch}.")));
-        let fetch = stop_units(&format!("{}.service", fetch_unit_name(&fetch))).await;
-        stop_units(&format!("{}.service", build_unit_name(deploy))).await.and(fetch)
+        stop_units(&[&format!("{}.service", build_unit_name(deploy)), &format!("{}.service", fetch_unit_name(&fetch))]).await
     }
 
     async fn stop_all_builds(&self) -> Result<()> {
         self.forget_env(|file| file.starts_with("build-") || file.starts_with("fetch-"));
-        let fetches = stop_units("rhinoserve-fetch-*.service").await;
-        stop_units("rhinoserve-build-*.service").await.and(fetches)
+        stop_units(&["rhinoserve-build-*.service", "rhinoserve-fetch-*.service"]).await
     }
 
     fn build_memory_mb(&self) -> Option<u32> {
@@ -845,6 +1071,13 @@ impl Runner for SystemdRunner {
     }
 
     async fn end_processes(&self, project: i64) {
+        let (slice, of) = (slice_name(project), [format!("worker-{project}-"), format!("job-{project}-")]);
+        self.forget_env(|name| of.iter().any(|prefix| name.starts_with(prefix)));
+        // Everything in the slice stops with it. What is left here would also limit the next project that
+        // gets this number.
+        let _ = ctl("systemctl", &["stop", &slice]).await;
+        let _ = ctl("systemctl", &["reset-failed", &format!("rhinoserve-worker-{project}-*"), &format!("rhinoserve-job-{project}-*")]).await;
+        let _ = std::fs::remove_dir_all(Path::new("/run/systemd/system.control").join(format!("{slice}.d")));
         let Ok(sb) = self.sandbox_for(project) else {
             return; // never deployed, so there is no user
         };
@@ -909,7 +1142,109 @@ mod tests {
             kind,
             log: PathBuf::from("/srv/rhinoserve/projects/7/logs/app-42.log"),
             memory_mb: Some(512),
+            kept: vec![PathBuf::from("/srv/rhinoserve/projects/7/keep/uploads")],
         }
+    }
+
+    fn process(timeout: Option<u64>) -> ProcessSpec {
+        ProcessSpec {
+            name: if timeout.is_some() { "job-7-3-nightly" } else { "worker-7-42-queue" }.into(),
+            project: 7,
+            cwd: PathBuf::from("/srv/rhinoserve/projects/7/releases/42"),
+            script: "node w.js $X".into(),
+            env: vec![("TOKEN".into(), "hunter2".into())],
+            kept: vec![PathBuf::from("/srv/rhinoserve/projects/7/keep/uploads")],
+            log: PathBuf::from("/srv/rhinoserve/projects/7/logs/x.log"),
+            memory_mb: Some(512),
+            timeout: timeout.map(Duration::from_secs),
+        }
+    }
+
+    #[test]
+    fn workers_jobs_and_the_command_before_a_deploy_have_the_apps_sandbox_and_slice() {
+        let env = Path::new("/srv/rhinoserve/env/x.env");
+        let (worker, job) = (process_args(&process(None), &sandbox(), env), process_args(&process(Some(90)), &sandbox(), env));
+        let before = before_args(&step("migrate $X"), &[PathBuf::from("/srv/rhinoserve/projects/7/keep/uploads")], &sandbox(), env, Some(512));
+        let app = app_args(&spec(RunKind::Command { cmd: "x".into() }), 1, &sandbox(), env, Path::new("/b"));
+        for args in [&worker, &job, &before, &app] {
+            let p = props(args);
+            for want in HARDENING.iter().chain(&[
+                "User=sv-7",
+                "Slice=rhinoserve-7.slice",
+                "MemoryMax=512M",
+                "ReadWritePaths=/srv/rhinoserve/projects/7/releases/42 /srv/rhinoserve/projects/7/home /srv/rhinoserve/projects/7/keep/uploads",
+            ]) {
+                assert!(p.contains(want), "missing {want}\n{p:#?}");
+            }
+            assert!(!args.iter().any(|a| a.contains("hunter2")), "values stay out of the command line");
+        }
+        let has = |args: &[String], wants: &[&str]| wants.iter().for_each(|w| assert!(args.iter().any(|a| a == w), "missing {w}\n{args:#?}"));
+        has(&worker, &["--unit=rhinoserve-worker-7-42-queue", "--collect", "Type=exec", "Restart=always", "node w.js $$X"]);
+        has(&job, &["--unit=rhinoserve-job-7-3-nightly", "--no-block", "Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=90"]);
+        has(&before, &["--unit=rhinoserve-build-42", "--wait", "TimeoutStartSec=90", "migrate $$X"]);
+        assert!(!job.contains(&"--collect".to_string()), "how it ended has to stay until it was read");
+        assert!(!props(&build_args(&step("x"), &sandbox(), env, None)).iter().any(|p| p.contains("keep") || p.starts_with("Slice")), "a build has its own limit and cannot touch kept files");
+    }
+
+    #[test]
+    fn the_app_is_the_last_to_go_when_memory_runs_short() {
+        let env = Path::new("/srv/rhinoserve/env/x.env");
+        let score = |args: &[String]| props(args).iter().find_map(|p| p.strip_prefix("OOMScoreAdjust=")?.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0;
+        let app = score(&app_args(&spec(RunKind::Command { cmd: "x".into() }), 1, &sandbox(), env, Path::new("/b")));
+        let before = score(&before_args(&step("x"), &[], &sandbox(), env, Some(512)));
+        for other in [score(&process_args(&process(None), &sandbox(), env)), score(&process_args(&process(Some(90)), &sandbox(), env)), before] {
+            // The kernel ends whoever has the most: its share of the limit plus its score. The limit is
+            // reached, so the app has what the other one has not.
+            for share in [0.01, 0.2, 0.5, 0.9] {
+                assert!(other + share > app + (1.0 - share), "at {share} of the limit the app would be ended instead");
+            }
+        }
+    }
+
+    #[test]
+    fn what_systemd_says_about_workers_and_jobs_is_understood() {
+        let unit = |name: &str, rest: &str| format!("Id=rhinoserve-{name}.service\n{rest}\n");
+        let show = [
+            unit("worker-7-42-a", "NRestarts=3\nResult=success\nExecMainStatus=0\nActiveState=active\nSubState=running"),
+            unit("worker-7-42-b", "NRestarts=9\nResult=exit-code\nExecMainStatus=1\nActiveState=activating\nSubState=auto-restart"),
+            unit("job-7-1-a", "NRestarts=0\nResult=success\nExecMainStatus=0\nActiveState=activating\nSubState=start"),
+            unit("job-7-2-b", "NRestarts=0\nResult=success\nExecMainStatus=0\nActiveState=active\nSubState=exited"),
+            unit("job-7-3-c", "NRestarts=0\nResult=exit-code\nExecMainStatus=3\nActiveState=failed\nSubState=failed"),
+            unit("job-7-4-d", "NRestarts=0\nResult=timeout\nExecMainStatus=15\nActiveState=failed\nSubState=failed"),
+            unit("job-7-5-e", "NRestarts=0\nResult=resources\nExecMainStatus=0\nActiveState=failed\nSubState=failed"),
+            unit("job-7-6-f", "NRestarts=0\nResult=success\nExecMainStatus=0\nActiveState=inactive\nSubState=dead\nJob=812"),
+            unit("job-7-7-g", "NRestarts=0\nResult=success\nExecMainStatus=0\nActiveState=inactive\nSubState=dead"),
+        ]
+        .join("\n");
+        let found: Vec<(String, ProcessState, u32)> = parse_processes(&show).into_iter().map(|p| (p.name, p.state, p.restarts)).collect();
+        use ProcessState::{Ended, NotStarted, Restarting, Running};
+        let want = [
+            ("worker-7-42-a", Running, 3),
+            ("worker-7-42-b", Restarting, 9),
+            ("job-7-1-a", Running, 0),
+            ("job-7-2-b", Ended(StepEnd::Success), 0),
+            ("job-7-3-c", Ended(StepEnd::Exited(3)), 0),
+            ("job-7-4-d", Ended(StepEnd::TimedOut), 0),
+            ("job-7-5-e", NotStarted, 0),
+            ("job-7-6-f", Running, 0),
+        ];
+        assert_eq!(found, want.map(|(n, s, r)| (n.to_string(), s, r)));
+        assert!(parse_processes("").is_empty());
+    }
+
+    #[test]
+    fn a_slice_has_room_for_both_releases_during_a_deploy_and_only_then() {
+        let unit = |slice: &str, max: &str, state: &str| format!("Slice={slice}\nMemoryMax={max}\nActiveState={state}\n");
+        let mb = |n: u64| (n * 1024 * 1024).to_string();
+        let live = unit("rhinoserve-7.slice", &mb(256), "active");
+        let others = [unit("rhinoserve-77.slice", &mb(999), "active"), unit("system.slice", &mb(999), "active"), unit("rhinoserve-7.slice", &mb(999), "failed")].join("\n");
+        let limit = |units: &[&str], starting| slice_limit(&units.join("\n"), "rhinoserve-7.slice", starting);
+        assert_eq!(limit(&[&live, &others], None), mb(256));
+        assert_eq!(limit(&[&others, &live], Some(Some(100))), mb(356));
+        assert_eq!(limit(&[&others], Some(Some(100))), mb(100), "the first release");
+        assert_eq!(limit(&[&live], Some(None)), "infinity", "one of them has no limit");
+        assert_eq!(limit(&[&unit("rhinoserve-7.slice", "infinity", "active")], Some(Some(100))), "infinity");
+        assert_eq!(limit(&[""], None), "infinity");
     }
 
     fn step(script: &str) -> BuildStep {
@@ -962,7 +1297,7 @@ mod tests {
             "IPAddressDeny=169.254.169.254",
             "InaccessiblePaths=-/run/dbus -/run/snapd.socket -/run/snapd-snap.socket",
             "TemporaryFileSystem=/run/systemd:ro",
-            "ReadWritePaths=/srv/rhinoserve/projects/7/releases/42 /srv/rhinoserve/projects/7/home",
+            "ReadWritePaths=/srv/rhinoserve/projects/7/releases/42 /srv/rhinoserve/projects/7/home /srv/rhinoserve/projects/7/keep/uploads",
             "ProcSubset=pid",
             "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
             "SystemCallErrorNumber=EPERM",
@@ -1014,7 +1349,7 @@ mod tests {
             "ReadWritePaths=/srv/rhinoserve/projects/7/releases/42 /srv/rhinoserve/projects/7/home",
             "MemoryMax=1024M",
             "MemorySwapMax=1024M",
-            "OOMScoreAdjust=500",
+            "OOMScoreAdjust=1000",
             "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
             "SystemCallErrorNumber=EPERM",
         ] {
@@ -1037,6 +1372,16 @@ mod tests {
         let unlimited = build_args(&BuildStep { timeout: Duration::from_millis(3), ..step("x") }, &sandbox(), Path::new("/e"), None);
         assert!(!unlimited.iter().any(|a| a.starts_with("Memory")));
         assert!(unlimited.contains(&"TimeoutStartSec=1".to_string()), "0 would switch the time limit off");
+    }
+
+    #[test]
+    fn a_build_without_d_bus_says_what_to_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("system_bus_socket");
+        let why = check_bus(&socket).unwrap_err().to_string();
+        assert!(why.contains("the D-Bus system bus is not running") && why.contains("`dbus` package"), "{why}");
+        std::fs::write(&socket, "").unwrap();
+        check_bus(&socket).unwrap();
     }
 
     #[test]
@@ -1128,8 +1473,8 @@ mod tests {
 
     #[test]
     fn the_out_of_memory_note_names_the_limit_and_survives_its_quoting() {
-        for (limit, want) in [(Some(512), "Either it reached its limit of 512 MB, or the server itself had none left"), (None, "no limit of its own")] {
-            let prop = explain_out_of_memory(limit);
+        for (limit, want) in [(Some(512), "the app ran out of memory and was stopped. Either it reached its limit of 512 MB, which an app shares with its workers and jobs, or the server itself had none left"), (None, "no limit of its own")] {
+            let prop = explain_out_of_memory("the app", limit);
             let script = prop.strip_prefix("ExecStopPost=-/bin/sh -c '").unwrap().strip_suffix('\'').unwrap();
             assert!(!script.contains(['\'', '\\', '%']), "{script}");
             // Run it as systemd would, after turning `$$` into `$`.

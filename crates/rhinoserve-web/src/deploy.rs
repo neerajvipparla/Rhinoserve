@@ -6,7 +6,7 @@
 //! waits for another project's build does not keep its own project from being stopped or rolled back.
 
 use crate::state::AppState;
-use crate::{sources, uploads};
+use crate::{background, kept, sources, uploads};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::FutureExt;
 use rhinoserve_core::config::{self, ProjectConfig};
@@ -36,7 +36,7 @@ const STOP_GRACE: Duration = Duration::from_secs(15);
 /// How long the old release may keep serving its in-flight requests after the route swap.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Release directories kept per project: the live one plus the newest others, as rollback targets.
-const KEEP_RELEASES: usize = 3;
+pub(crate) const KEEP_RELEASES: usize = 3;
 /// Deploys whose build and app logs are kept, per project, besides those of the releases above.
 pub const KEEP_LOGS: i64 = 10;
 /// How often, a second apart, to try to record that a deploy failed.
@@ -116,9 +116,10 @@ async fn abandon(state: &AppState, project_id: i64, deploy_id: i64, task: JoinHa
         anyhow!("the deploy was cancelled, but its build could not be stopped and may still be running: {e:#}. Restarting Rhino Serve tries again")
     });
     state.runner.stop(deploy_id, STOP_GRACE).await;
+    state.runner.fit_memory(project_id).await;
     let note = stopped.as_ref().map_or_else(|e| format!("{e:#}"), |()| "deploy cancelled".into());
     append_log(&state.paths.build_log(project_id, deploy_id), &note);
-    state.db.cancel_deploy(deploy_id)?;
+    record(deploy_id, || state.db.cancel_deploy(deploy_id)).await?;
     remove_dirs(sources::files_of(state, project_id, deploy_id)).await;
     stopped
 }
@@ -280,6 +281,21 @@ async fn run(
     prune(&state, project_id, &guard).await;
 }
 
+/// Write down what became of a deploy that is over. One left "in progress" or "live" with nothing running
+/// could not be cancelled or started again, and every later push would wait for it. So a database that is
+/// away for a moment gets another chance.
+async fn record<T>(deploy_id: i64, write: impl Fn() -> Result<T>) -> Result<T> {
+    let mut tries = 1;
+    loop {
+        match write() {
+            Err(e) if tries < RECORD_TRIES => tracing::error!("recording the end of deploy {deploy_id} (try {tries} of {RECORD_TRIES}): {e:#}"),
+            result => return result,
+        }
+        tries += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Record that a deploy failed, tell people, and clean up after it.
 async fn fail(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
     end_failed(state, project_id, deploy_id, why).await;
@@ -290,14 +306,8 @@ async fn fail(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
 async fn end_failed(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
     let log = state.paths.build_log(project_id, deploy_id);
     append_log(&log, &format!("deploy failed: {why}"));
-    // A deploy left "in progress" with nothing working on it could not be cancelled, and every later
-    // push would wait for it. So a database that is away for a moment gets another chance.
-    for attempt in 1..=RECORD_TRIES {
-        match state.db.fail_deploy(deploy_id, why) {
-            Ok(()) => break,
-            Err(e) => tracing::error!("recording failed deploy {deploy_id} (try {attempt} of {RECORD_TRIES}): {e:#}"),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    if let Err(e) = record(deploy_id, || state.db.fail_deploy(deploy_id, why)).await {
+        tracing::error!("deploy {deploy_id} failed, and that could not be recorded: {e:#}");
     }
     crate::alerts::notify_deploy(state, project_id, deploy_id, Some(why));
     if let Err(e) = state.runner.stop_build(deploy_id).await {
@@ -305,6 +315,7 @@ async fn end_failed(state: &AppState, project_id: i64, deploy_id: i64, why: &str
         append_log(&log, &format!("its build may still be running: {e:#}"));
     }
     state.runner.stop(deploy_id, STOP_GRACE).await;
+    state.runner.fit_memory(project_id).await;
 }
 
 /// The project whose build others are waiting for, for their logs.
@@ -407,23 +418,28 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     let overrides = command_overrides(state, &project)?;
     let mut own = overrides.set_fields();
     // How long this takes is up to the repository, and the proxy runs on the async threads.
-    let (dir, to) = (release.clone(), log.to_path_buf());
-    let (mut plan, tools, own_install) = tokio::task::spawn_blocking(move || {
+    let (st, of, dir, to) = (state.clone(), project.clone(), release.clone(), log.to_path_buf());
+    let (mut stored, tools, own_install) = tokio::task::spawn_blocking(move || {
         let mut cfg = read_config(&dir, &to)?;
         cfg.apply_overrides(&overrides);
         let plan = if uploaded { uploads::plan(&dir, &cfg)? } else { rhinoserve_build::detect(&dir, &cfg)? };
+        let stored = background::resolve(&st, &of, &cfg, plan, &to)?;
+        // What a worker or a job runs needs its tools as well.
+        let mut plan = stored.plan.clone();
+        plan.build.extend(stored.background.commands().map(String::from));
         let mut tools = rhinoserve_build::wanted_tools(&dir, &plan)?;
         // A Go program that was built elsewhere needs nothing to run.
         tools.retain(|t| !uploaded || t.tool != "go" || rhinoserve_build::runs(&plan, &["go"]));
-        anyhow::Ok((plan, tools, cfg.build.install.is_some()))
+        anyhow::Ok((stored, tools, cfg.build.install.is_some()))
     })
     .await??;
-    own.retain(|field| !uploaded || plan.stack == "python" || !["install", "build"].contains(field));
+    own.retain(|field| !uploaded || stored.plan.stack == "python" || !["install", "build"].contains(field));
     if !own.is_empty() {
         append_log(log, &format!("using the project's own {} command(s) from its settings", own.join(", ")));
     }
-    db.set_deploy_plan(deploy_id, &serde_json::to_string(&plan)?)?;
-    append_log(log, &format!("detected {} ({})", plan.stack, describe(&plan)));
+    db.set_deploy_plan(deploy_id, &serde_json::to_string(&stored)?)?;
+    let plan = &stored.plan;
+    append_log(log, &format!("detected {} ({})", plan.stack, describe(plan)));
     if !plan.path.is_empty() && (own_install || plan.stack != "python") {
         append_log(log, "`python3` and `pip` in this project's commands are those of the release's own environment, .venv, which does not see Python packages from apt. To use those, write /usr/bin/python3 instead");
     }
@@ -431,14 +447,19 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         && setting != file {
             append_log(log, &format!("the memory limit is {setting} MB, from the project's settings; rhinoserve.toml says {file} MB"));
         }
+    kept::place(state, &project, &release, &stored.background.keep, sandbox.as_ref(), log).await?;
     // From here on the release belongs to the project's user, who may change it at any moment:
     // nothing that runs as root may read or change anything in it again.
     if let Some(sb) = &sandbox {
-        hand_over(&release, sb.uid, sb.gid)?;
+        // Off the async threads: it can be a lot of files. If this deploy is cancelled meanwhile, the
+        // release is only deleted under it.
+        let (release, uid, gid) = (release.clone(), sb.uid, sb.gid);
+        tokio::task::spawn_blocking(move || hand_over(&release, uid, gid)).await??;
     }
 
-    crate::tools::provide(state, project_id, deploy_id, &mut plan, &tools, &env, log).await?;
-    let mut build_env = crate::tools::environment(state, &plan, &release, env.clone())?;
+    crate::tools::provide(state, project_id, deploy_id, &mut stored, &tools, &env, log).await?;
+    let plan = &stored.plan;
+    let mut build_env = crate::tools::environment(state, plan, &release, env.clone())?;
     build_env.push(("CI".into(), "1".into()));
     let memory_mb = state.runner.build_memory_mb();
     let node_heap_mb = node_heap_mb(&env, memory_mb);
@@ -468,18 +489,22 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         }
     }
     drop(turn);
+    kept::check(state, project_id, &release, &stored.background.keep)?;
 
     // ---- start next to the old release, gate on health, then swap ----
     db.set_deploy_status(deploy_id, status::STARTING)?;
-    let port = start_and_gate(state, &project, deploy_id, &plan, env, Some(log))
-        .await
-        .map_err(|e| anyhow!("{e:#}; {}", what_is_live(state, project_id)))?;
+    let port = async {
+        background::run_before(state, &project, deploy_id, &stored, env.clone(), log).await?;
+        start_and_gate(state, &project, deploy_id, plan, env, Some(log)).await
+    }
+    .await
+    .map_err(|e| anyhow!("{e:#}; {}", what_is_live(state, project_id)))?;
     if !commit(state, deploy_id) {
         // Cancelled a moment ago: that cancel is aborting this task and cleans up after it. Wait
         // for it rather than going on to fail the deploy over the cancelled status.
         std::future::pending::<()>().await;
     }
-    go_live(state, project_id, deploy_id, port, &plan, log).await
+    go_live(state, project_id, deploy_id, port, plan, log).await
 }
 
 /// What visitors get after a release failed to start.
@@ -494,7 +519,7 @@ fn what_is_live(state: &AppState, project_id: i64) -> &'static str {
 
 /// The project whose settings apply. A branch preview runs the same code the same way, so it uses
 /// its parent's.
-fn settings_of(state: &AppState, project: &Project) -> Result<Project> {
+pub(crate) fn settings_of(state: &AppState, project: &Project) -> Result<Project> {
     Ok(match project.parent_id {
         Some(parent) => state.db.get_project(parent)?.unwrap_or_else(|| project.clone()),
         None => project.clone(),
@@ -503,7 +528,7 @@ fn settings_of(state: &AppState, project: &Project) -> Result<Project> {
 
 /// The most memory an app may use: the project's setting, or else what its `rhinoserve.toml` said.
 /// Read at every start, so a changed setting takes effect the next time the app starts.
-fn memory_limit(state: &AppState, project: &Project, plan: &Plan) -> Result<Option<u32>> {
+pub(crate) fn memory_limit(state: &AppState, project: &Project, plan: &Plan) -> Result<Option<u32>> {
     Ok(settings_of(state, project)?.memory_limit_mb.or(plan.memory_mb))
 }
 
@@ -520,6 +545,8 @@ async fn start_and_gate(
     let reservation = alloc_port()?;
     let port = reservation.port();
     let memory_mb = memory_limit(state, project, plan)?;
+    let deploy = state.db.get_deploy(deploy_id)?.context("deploy not found")?;
+    let kept = kept::ready(state, project.id, &background::of_release(&deploy)?.keep).await?;
     let env = crate::tools::environment(state, plan, &state.paths.release_dir(project.id, deploy_id), env)?;
     let started = state
         .runner
@@ -532,6 +559,7 @@ async fn start_and_gate(
             kind: plan.run.clone(),
             log: state.paths.app_log(project.id, deploy_id),
             memory_mb,
+            kept,
         })
         .await?;
     state.db.set_deploy_process(deploy_id, port, started.pid)?;
@@ -543,6 +571,7 @@ async fn start_and_gate(
         // Asked before stopping it, which makes systemd forget.
         let out_of_memory = state.runner.ran_out_of_memory(deploy_id).await;
         state.runner.stop(deploy_id, Duration::from_secs(5)).await;
+        state.runner.fit_memory(project.id).await;
         bail!("the app failed its health check: {}", if out_of_memory { app_out_of_memory(memory_mb) } else { format!("{e:#}") });
     }
     Ok(port)
@@ -551,7 +580,7 @@ async fn start_and_gate(
 fn app_out_of_memory(memory_mb: Option<u32>) -> String {
     match memory_mb {
         Some(mb) => format!(
-            "the app ran out of memory. Either it reached its limit of {mb} MB, or the server itself had none left. If the server has memory to spare, \
+            "the app ran out of memory. Either it reached its limit of {mb} MB, which it shares with its workers and jobs, or the server itself had none left. If the server has memory to spare, \
              raise the limit in the project's settings, then deploy again. If not, stop something else that runs on it"
         ),
         None => "the app ran out of memory. It has no limit of its own, so the whole server had none left; stop something else that runs on it".into(),
@@ -576,6 +605,7 @@ async fn go_live(
         plan.rate_limit,
     );
     append_log(log, "healthy: new release is live");
+    background::sync_workers(state, project_id, deploy_id).await;
     if let Some(old) = old_upstream {
         if old.inflight() > 0 {
             append_log(log, &format!("draining {} in-flight request(s) on the old release", old.inflight()));
@@ -591,6 +621,7 @@ async fn go_live(
         state.runner.stop(previous, STOP_GRACE).await;
         append_log(log, &format!("stopped previous release {previous}"));
     }
+    state.runner.fit_memory(project_id).await;
     Ok(())
 }
 
@@ -630,6 +661,9 @@ pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Resu
     .await;
     if let Err(e) = &result {
         append_log(&log, &format!("rollback failed: {e:#}"));
+        // It went wrong before the database made it the live one, so nothing of it may go on running.
+        state.runner.stop(deploy_id, STOP_GRACE).await;
+        state.runner.fit_memory(project_id).await;
     }
     prune(state, project_id, &guard).await;
     result
@@ -692,7 +726,9 @@ fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
         return Ok(());
     };
     let runnable = state.db.runnable_deploys(project_id)?;
-    let mut others = runnable.iter().map(|d| d.id).filter(|id| Some(*id) != project.current_deploy_id);
+    // A job goes on in the release it was started in.
+    let busy: HashSet<i64> = state.db.running_job_runs()?.iter().filter(|r| r.project_id == project_id).map(|r| r.deploy_id).collect();
+    let mut others = runnable.iter().map(|d| d.id).filter(|id| Some(*id) != project.current_deploy_id && !busy.contains(id));
     let mut keep: HashSet<i64> = others.by_ref().take(KEEP_RELEASES - 1).chain(project.current_deploy_id).collect();
     for old in others {
         if let Err(e) = remove_dir(&state.paths.release_dir(project_id, old)) {
@@ -709,10 +745,15 @@ fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// The deploy a log file belongs to: `build-7.log`, `app-7.log`, or a rotated `app-7.log.1`.
+/// The deploy a log file belongs to: `build-7.log`, `app-7.log`, `worker-7-queue.log`, or a rotated
+/// `app-7.log.1`. The logs of jobs go with their runs.
 fn log_owner(name: &str) -> Option<i64> {
-    let rest = name.strip_prefix("build-").or_else(|| name.strip_prefix("app-"))?;
-    rest.split_once(".log")?.0.parse().ok()
+    let (kind, rest) = name.split_once('-')?;
+    match kind {
+        "build" | "app" => rest.split_once(".log")?.0.parse().ok(),
+        "worker" => rest.split_once('-')?.0.parse().ok(),
+        _ => None,
+    }
 }
 
 /// Take the project's live release down without deleting anything. The release stays the
@@ -721,23 +762,26 @@ fn log_owner(name: &str) -> Option<i64> {
 pub async fn stop_project(state: &AppState, project_id: i64) -> Result<()> {
     let lock = state.project_lock(project_id);
     let _guard = lock.lock().await;
-    let project = state.db.get_project(project_id)?.context("project not found")?;
+    let project = state.db.find_project(project_id)?.context("project not found")?;
     let current = project.current_deploy_id.context("this project has no release running")?;
     let deploy = state.db.get_deploy(current)?.context("live deploy row is missing")?;
     if deploy.status != status::LIVE {
         bail!("only a running project can be stopped (this one is {})", deploy.status);
     }
+    // The database first. If this is cut short, by a restart or a crash, the next start reads there that
+    // the project is stopped, and ends what still runs.
+    state.db.mark_stopped(current, None)?;
     // Stop routing to it, let accepted requests finish, then stop it. The route itself stays so
     // the project's counters and domains do; the proxy answers 503 until it is deployed again.
     if let Some(old) = state.proxy.set_upstream(project_id, None, None) {
         old.wait_drained(DRAIN_TIMEOUT).await;
     }
     state.runner.stop(current, STOP_GRACE).await;
-    state.db.mark_stopped(current, None)?;
+    let rest = background::stop(state, project_id).await;
     // Uptime checks skip a project with no upstream, so nothing would ever close an outage
     // that was open when it was stopped.
     state.db.resolve_alert("down", &format!("p:{project_id}"))?;
-    Ok(())
+    rest.context("the app was stopped, but one of its workers or jobs may still be running")
 }
 
 /// Stop the project's running release and remove everything it owns.
@@ -758,11 +802,19 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     }
     let lock = state.project_lock(project_id);
     let _guard = lock.lock().await;
+    let project = state.db.find_project(project_id)?;
+    let current = project.as_ref().and_then(|p| p.current_deploy_id);
+    if let Some(current) = current {
+        // If this is cut short, the next start must not bring back a project with half of its files.
+        state.db.mark_stopped(current, None)?;
+    }
     // Stop routing to it before stopping it, so no request lands on a dying process.
     state.proxy.remove_project(project_id);
-    let project = state.db.find_project(project_id)?;
-    if let Some(current) = project.as_ref().and_then(|p| p.current_deploy_id) {
+    if let Some(current) = current {
         state.runner.stop(current, STOP_GRACE).await;
+    }
+    if let Err(e) = background::stop(state, project_id).await {
+        tracing::warn!("deleting project {project_id}: {e:#}"); // the next line ends them another way
     }
     // The row goes last. If this is cut short the project is still listed, and can be deleted again.
     let removed = remove_from_machine(state, project_id).await;
@@ -823,12 +875,6 @@ pub async fn reconcile(state: &AppState) {
         stale.extend(sources::left_over(state, &queued));
     }
     let (cleaning, ids) = (state.clone(), projects.iter().map(|p| p.id).collect::<Vec<_>>());
-    tokio::spawn(async move {
-        remove_dirs(stale).await;
-        for id in ids {
-            prune(&cleaning, id, &cleaning.project_lock(id).lock().await).await;
-        }
-    });
     // What to bring back: each project's current release, unless the user stopped it.
     let mut relaunch_these = Vec::new();
     for project in projects {
@@ -849,6 +895,7 @@ pub async fn reconcile(state: &AppState) {
             state.runner.stop(instance, STOP_GRACE).await;
         }
     }
+    background::stop_orphans(state, &relaunch_these).await;
     for (project, deploy_id) in relaunch_these {
         // Taken before the queue starts again, so a deploy that was waiting goes live after this.
         let guard = state.project_lock(project.id).lock_owned().await;
@@ -856,14 +903,34 @@ pub async fn reconcile(state: &AppState) {
         tokio::spawn(async move {
             let _guard = guard;
             match relaunch(&state, &project, deploy_id).await {
-                Ok(port) => tracing::info!("relaunched {} (deploy {deploy_id}) on port {port}", project.name),
+                Ok(port) => {
+                    tracing::info!("relaunched {} (deploy {deploy_id}) on port {port}", project.name);
+                    background::sync_workers(&state, project.id, deploy_id).await;
+                    // A deploy that was cut short may have left room for two.
+                    state.runner.fit_memory(project.id).await;
+                }
                 Err(e) => {
                     tracing::error!("relaunching {}: {e:#}", project.name);
-                    let _ = state.db.mark_stopped(deploy_id, Some(&format!("{e:#}")));
+                    state.runner.stop(deploy_id, STOP_GRACE).await; // it may have got as far as running
+                    state.runner.fit_memory(project.id).await;
+                    if let Err(e) = background::stop(&state, project.id).await {
+                        tracing::error!("stopping the workers and jobs of {}: {e:#}", project.name);
+                    }
+                    if let Err(e) = record(deploy_id, || state.db.mark_stopped(deploy_id, Some(&format!("{e:#}")))).await {
+                        tracing::error!("{} could not be recorded as stopped: {e:#}", project.name);
+                    }
                 }
             }
         });
     }
+    // Only now that every app to bring back has its project's lock: clearing out takes the same one, and
+    // a big release directory would keep visitors waiting.
+    tokio::spawn(async move {
+        remove_dirs(stale).await;
+        for id in ids {
+            prune(&cleaning, id, &cleaning.project_lock(id).lock().await).await;
+        }
+    });
     for d in queued {
         append_log(&state.paths.build_log(d.project_id, d.id), "Rhino Serve was restarted; this deploy is in the queue again");
         spawn_deploy(state, d.project_id, d.id);
@@ -927,7 +994,7 @@ async fn relaunch(state: &AppState, project: &Project, deploy_id: i64) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::state::test_state;
 
@@ -974,6 +1041,112 @@ mod tests {
         assert!(format!("{again:#}").contains("stopped"), "{again:#}");
     }
 
+    /// Make the database refuse a kind of change to a table, such as `("OF port", "deploys", "")`, as if it
+    /// were away at that moment. Until [`accept`].
+    pub(crate) fn refuse(state: &AppState, of: &str, table: &str, when: &str) {
+        let run = |sql: String| state.db.with(|c| Ok(c.execute(&sql, ())?)).unwrap();
+        let what = if state.db.is_postgres() {
+            run("CREATE OR REPLACE FUNCTION away() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''the database is away''; END'".into());
+            "EXECUTE FUNCTION away()"
+        } else {
+            "BEGIN SELECT RAISE(ABORT, 'the database is away'); END"
+        };
+        run(format!("CREATE TRIGGER away BEFORE UPDATE {of} ON {table} FOR EACH ROW {when} {what}"));
+    }
+
+    pub(crate) fn accept(state: &AppState, table: &str) {
+        let on = if state.db.is_postgres() { format!(" ON {table}") } else { String::new() };
+        state.db.with(|c| Ok(c.execute(&format!("DROP TRIGGER away{on}"), ())?)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_was_asked_for_is_done_to_its_end_when_the_browser_goes_away() {
+        let state = crate::auth_tests::with_admin();
+        let owner = crate::auth_tests::Client::new(&state, "203.0.113.5").signed_in().await;
+        let ((stopped, d), (deleted, _)) = (live_project(&state, "stopped"), live_project(&state, "deleted"));
+        let files = repo(&[("index.html", "hi")]);
+        let back = project(&state, "back", &files);
+        let first = trigger(&state, back, "test").await.unwrap();
+        finished(&state, first).await;
+        let second = trigger(&state, back, "test").await.unwrap();
+        finished(&state, second).await;
+        for (project, path) in [(stopped, "stop".to_string()), (deleted, "delete".into()), (back, format!("rollback/{first}"))] {
+            let lock = state.project_lock(project);
+            let guard = lock.lock().await;
+            // The request is at work, and the connection is closed.
+            let path = format!("/projects/{project}/{path}");
+            assert!(tokio::time::timeout(Duration::from_millis(200), owner.post(&path, "")).await.is_err(), "{path} waits for the project");
+            drop(guard);
+        }
+        until("it is stopped", || deploy_row(&state, d).stopped_on_purpose() && state.proxy.upstream_of(stopped).is_none()).await;
+        until("it is deleted", || state.db.get_project(deleted).unwrap().is_none()).await;
+        until("the old version is back", || state.proxy.upstream_of(back).is_some_and(|u| u.instance == first)).await;
+        let _done = state.project_lock(back).lock_owned().await;
+        assert!(!state.runner.is_running(second).await && state.runner.is_running(first).await, "only one version runs");
+        state.runner.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_stopped_or_deleted_that_the_database_would_still_call_live() {
+        let state = test_state();
+        let (project, deploy) = live_project(&state, "api");
+        std::fs::create_dir_all(state.paths.release_dir(project, deploy)).unwrap();
+        refuse(&state, "", "deploys", "");
+        assert!(format!("{:#}", stop_project(&state, project).await.unwrap_err()).contains("the database is away"));
+        assert!(delete_project(&state, project).await.is_err());
+        assert!(state.proxy.upstream_of(project).is_some() && state.paths.release_dir(project, deploy).exists());
+        accept(&state, "deploys");
+        stop_project(&state, project).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_that_could_not_be_made_live_does_not_go_on_running() {
+        use rhinoserve_run::Runner;
+        let runner = std::sync::Arc::new(TroubledRunner::default());
+        *runner.apps_are_fine.lock().unwrap() = true;
+        let state = crate::state::test_state_with_runner(runner.clone());
+        let files = repo(&[("index.html", "hi")]);
+        let p = project(&state, "api", &files);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            ids.push(trigger(&state, p, "test").await.unwrap());
+            assert_eq!(finished(&state, ids[ids.len() - 1]).await.status, status::LIVE);
+        }
+        runner.fitted.lock().unwrap().clear();
+        refuse(&state, "OF current_deploy_id", "projects", "");
+        assert!(rollback(&state, p, ids[0]).await.is_err());
+        assert_eq!(runner.limits.lock().unwrap().len(), 3, "it was started");
+        assert!(!runner.is_running(ids[0]).await && runner.is_running(ids[1]).await);
+        assert_eq!(*runner.fitted.lock().unwrap(), [p], "the limit is for one version again");
+        accept(&state, "projects");
+
+        // The same when the live version is started again after a restart.
+        runner.stop(ids[1], Duration::ZERO).await;
+        refuse(&state, "", "deploys", "WHEN (NEW.port IS NOT NULL)");
+        reconcile(&state).await;
+        until("the failed start is recorded", || deploy_row(&state, ids[1]).status == status::STOPPED).await;
+        assert_eq!(runner.limits.lock().unwrap().len(), 4, "it was started");
+        assert!(!runner.is_running(ids[1]).await);
+        runner.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_is_recorded_even_if_the_database_is_away_for_a_moment() {
+        let state = test_state();
+        let slow = site("sleep 60");
+        let p = project(&state, "slow", &slow);
+        let d = trigger(&state, p, "test").await.unwrap();
+        until("it builds", || deploy_row(&state, d).status == status::BUILDING).await;
+        refuse(&state, "", "deploys", "WHEN (NEW.status = 'cancelled')");
+        let back = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            accept(&state, "deploys");
+        };
+        let (cancelled, ()) = tokio::join!(cancel_deploy(&state, p, d), back);
+        cancelled.unwrap();
+        assert_eq!(deploy_row(&state, d).status, status::CANCELLED);
+    }
+
     #[tokio::test]
     async fn a_restart_leaves_a_stopped_project_down_but_retries_a_failed_relaunch() {
         let state = test_state();
@@ -1006,7 +1179,7 @@ mod tests {
     }
 
     /// A git repository with these files committed on `main`.
-    fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    pub(crate) fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
         for (name, body) in files {
             std::fs::write(repo.path().join(name), body).unwrap();
@@ -1024,19 +1197,19 @@ mod tests {
         repo(&[("index.html", "hi"), ("rhinoserve.toml", &format!("[build]\ncommands = ['{build}']\n"))])
     }
 
-    fn project(state: &AppState, name: &str, repo: &tempfile::TempDir) -> i64 {
+    pub(crate) fn project(state: &AppState, name: &str, repo: &tempfile::TempDir) -> i64 {
         state.db.create_project(name, &repo.path().to_string_lossy(), "main").unwrap()
     }
 
-    fn deploy_row(state: &AppState, deploy: i64) -> rhinoserve_core::models::Deploy {
+    pub(crate) fn deploy_row(state: &AppState, deploy: i64) -> rhinoserve_core::models::Deploy {
         state.db.get_deploy(deploy).unwrap().unwrap()
     }
 
-    fn log_of(state: &AppState, project: i64, deploy: i64) -> String {
+    pub(crate) fn log_of(state: &AppState, project: i64, deploy: i64) -> String {
         std::fs::read_to_string(state.paths.build_log(project, deploy)).unwrap_or_default()
     }
 
-    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
         for _ in 0..600 {
             if done() {
                 return;
@@ -1046,7 +1219,7 @@ mod tests {
         panic!("gave up waiting until {what}");
     }
 
-    async fn finished(state: &AppState, deploy: i64) -> rhinoserve_core::models::Deploy {
+    pub(crate) async fn finished(state: &AppState, deploy: i64) -> rhinoserve_core::models::Deploy {
         until("the deploy finished", || status::is_terminal(&deploy_row(state, deploy).status) && !state.deploy_tasks.lock().unwrap().contains_key(&deploy)).await;
         deploy_row(state, deploy)
     }
@@ -1176,6 +1349,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(state.paths.release_dir(p, d).join("version")).unwrap(), "fake 1.1.0\n");
         let bin = fake.base().join("node-1.1.0/tool/bin");
         assert!(deploy_row(&state, d).plan.unwrap().contains(&*bin.to_string_lossy()), "kept with the release, for its next start");
+
+        // So does what runs besides the app, also if nothing else of the release needs it.
+        let config = "[deploy]\nbefore = \"node > before\"\n[workers]\nqueue = \"node > worker; exec sleep 600\"\n[cron.hourly]\nschedule = \"0 * * * *\"\nrun = \"node > job\"\n";
+        let files = repo(&[("rhinoserve.toml", config), ("index.html", "x"), (".nvmrc", "1.1.0")]);
+        let p = project(&state, "besides", &files);
+        let d = trigger(&state, p, "test").await.unwrap();
+        assert_eq!(finished(&state, d).await.status, status::LIVE, "{}", log_of(&state, p, d));
+        let what = background::of_release(&deploy_row(&state, d)).unwrap();
+        assert!(what.workers.len() == 1 && what.jobs.len() == 1, "installing tools did not make it forget them");
+        crate::jobs::run_now(&state, p, "hourly").await.unwrap();
+        for file in ["before", "worker", "job"] {
+            let path = state.paths.release_dir(p, d).join(file);
+            for _ in 0..100 {
+                if std::fs::read_to_string(&path).is_ok_and(|s| !s.is_empty()) { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "fake 1.1.0\n", "{file}");
+        }
+        background::stop(&state, p).await.unwrap();
     }
 
     #[tokio::test]
@@ -1200,26 +1392,40 @@ mod tests {
 
     /// A runner whose apps run out of memory and whose clean-up fails, which records what it was asked.
     #[derive(Default)]
-    struct TroubledRunner {
+    pub(crate) struct TroubledRunner {
         dev: rhinoserve_run::DevRunner,
         steps: std::sync::Mutex<Vec<BuildStep>>,
         limits: std::sync::Mutex<Vec<Option<u32>>>,
         stopped_builds: std::sync::Mutex<Vec<i64>>,
         builds_go_on: std::sync::Mutex<bool>,
         user_stays: std::sync::Mutex<bool>,
+        watched: std::sync::Mutex<PathBuf>,
+        /// Whether `watched` existed when an app was started.
+        there_at_start: std::sync::Mutex<Option<bool>>,
+        /// Workers and jobs started and stopped, in order.
+        pub processes: std::sync::Mutex<Vec<String>>,
+        pub processes_stay: std::sync::Mutex<bool>,
+        pub apps_are_fine: std::sync::Mutex<bool>,
+        /// Projects whose memory limit was worked out again.
+        pub fitted: std::sync::Mutex<Vec<i64>>,
     }
 
     #[async_trait::async_trait]
     impl rhinoserve_run::Runner for TroubledRunner {
         async fn start(&self, spec: StartSpec) -> Result<rhinoserve_run::Started> {
             self.limits.lock().unwrap().push(spec.memory_mb);
+            *self.there_at_start.lock().unwrap() = Some(self.watched.lock().unwrap().exists());
             self.dev.start(spec).await
         }
         async fn stop(&self, instance: i64, grace: Duration) {
             self.dev.stop(instance, grace).await;
         }
-        async fn is_running(&self, _: i64) -> bool {
-            false
+        async fn is_running(&self, instance: i64) -> bool {
+            *self.apps_are_fine.lock().unwrap() && self.dev.is_running(instance).await
+        }
+        async fn running_instances(&self) -> Vec<i64> {
+            tokio::time::sleep(Duration::from_millis(300)).await; // systemd has a lot to do after a restart
+            Vec::new()
         }
         async fn stop_all(&self) {
             self.dev.stop_all().await;
@@ -1227,6 +1433,31 @@ mod tests {
         async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd> {
             self.steps.lock().unwrap().push(step.clone());
             self.dev.run_build_step(step).await
+        }
+        async fn run_before_deploy(&self, step: BuildStep, kept: Vec<PathBuf>, memory_mb: Option<u32>) -> Result<StepEnd> {
+            self.limits.lock().unwrap().push(memory_mb);
+            self.dev.run_before_deploy(step, kept, memory_mb).await
+        }
+        async fn start_process(&self, spec: rhinoserve_run::ProcessSpec) -> Result<()> {
+            self.processes.lock().unwrap().push(format!("start {}", spec.name));
+            self.dev.start_process(spec).await
+        }
+        async fn processes(&self, prefix: &str) -> Result<Vec<rhinoserve_run::ProcessStatus>> {
+            self.dev.processes(prefix).await
+        }
+        async fn stop_processes(&self, names: &[String]) -> Result<()> {
+            if *self.processes_stay.lock().unwrap() {
+                bail!("systemd did not stop {}", names.join(", "));
+            }
+            self.processes.lock().unwrap().extend(names.iter().map(|n| format!("stop {n}")));
+            self.dev.stop_processes(names).await
+        }
+        async fn fit_memory(&self, project: i64) {
+            self.fitted.lock().unwrap().push(project);
+        }
+        async fn stop_other_processes(&self, keep: &[String]) -> Result<()> {
+            self.processes.lock().unwrap().push(format!("keep {}", keep.join(" ")));
+            Ok(())
         }
         async fn stop_build(&self, deploy: i64) -> Result<()> {
             self.stopped_builds.lock().unwrap().push(deploy);
@@ -1261,7 +1492,7 @@ mod tests {
         let p = project(&state, "api", &files);
         let d = trigger(&state, p, "test").await.unwrap();
         let error = finished(&state, d).await.error.unwrap();
-        assert!(error.contains("ran out of memory. Either it reached its limit of 512 MB, or the server itself had none left") && error.contains("project's settings"), "{error}");
+        assert!(error.contains("ran out of memory. Either it reached its limit of 512 MB, which it shares with its workers and jobs, or the server itself had none left") && error.contains("project's settings"), "{error}");
         assert!(log_of(&state, p, d).contains("the memory limit is 512 MB, from the project's settings; rhinoserve.toml says 300 MB"));
         let node_options = |step: &BuildStep| step.env.iter().filter(|(k, _)| k == "NODE_OPTIONS").map(|(_, v)| v.clone()).collect::<Vec<_>>();
         {
@@ -1412,6 +1643,29 @@ mod tests {
         assert_eq!(deploy_row(&state, d).status, status::FAILED);
         assert!(release.exists(), "the proxy starts only after this, and apps are down until then");
         until("they are gone", || !release.exists()).await;
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_apps_come_first_and_clearing_out_waits() {
+        let runner = std::sync::Arc::new(TroubledRunner::default());
+        let state = crate::state::test_state_with_runner(runner.clone());
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        let plan = r#"{"stack":"static","install":null,"build":[],"run":{"kind":"static","dir":".","spa":false},"health":null}"#;
+        // One release more than is kept: a power cut came between going live and clearing out.
+        let releases: Vec<PathBuf> = (0..=KEEP_RELEASES)
+            .map(|_| {
+                let d = state.db.create_deploy(p, "main", "test").unwrap();
+                state.db.set_deploy_plan(d, plan).unwrap();
+                state.db.promote_deploy(p, d).unwrap();
+                std::fs::create_dir_all(state.paths.release_dir(p, d)).unwrap();
+                state.paths.release_dir(p, d)
+            })
+            .collect();
+        *runner.watched.lock().unwrap() = releases[0].clone();
+        reconcile(&state).await;
+        until("the app was started", || runner.there_at_start.lock().unwrap().is_some()).await;
+        assert_eq!(*runner.there_at_start.lock().unwrap(), Some(true), "clearing out holds the project's lock, so the app would have waited for it");
+        until("it is cleared out", || !releases[0].exists()).await;
     }
 
     #[tokio::test]

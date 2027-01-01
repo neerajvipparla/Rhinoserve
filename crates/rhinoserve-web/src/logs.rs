@@ -8,10 +8,12 @@
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use rhinoserve_core::util::{fmt_ts, now};
 
-/// Emitted to a streaming reader whose file shrank underneath it.
+/// Emitted to a streaming reader whose file was rotated or cut underneath it.
 pub const ROTATED_MARKER: &str = "[rhinoserve] log rotated\n";
 
 const CHUNK: usize = 64 * 1024;
@@ -25,37 +27,85 @@ const BUILD_LOG_TAIL: u64 = 2 * 1024 * 1024;
 /// Followed by how many bytes are missing, all earlier cuts included.
 const CUT_MARK: &str = "[rhinoserve] the middle of this log was cut to keep it small; bytes removed: ";
 
-/// Read up to 64 KiB from `offset` and advance it, but only past complete UTF-8 so a
-/// multi-byte character split across two reads is not mangled. If the file is now shorter than
-/// `offset` it was rotated or cut: say so and go on with its newest lines (all of a rotated log,
-/// which has just started again; only the end of a build log, whose start was read before).
-pub fn read_chunk(path: &Path, offset: &mut u64) -> String {
-    let Ok(mut f) = File::open(path) else {
-        return String::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len < *offset {
-        *offset = tail_start(path, CHUNK as u64);
-        return ROTATED_MARKER.to_string();
+/// How many bytes at the start of a log, and right before the place it was read up to, a [`Follower`]
+/// remembers.
+const REMEMBERED: usize = 128;
+
+/// Reads a log that is still being written, from some place on.
+///
+/// A log that was rotated or cut can have grown past that place again by the next look, so its length
+/// does not give it away. What was read does: the follower compares the start of the file and the
+/// bytes before its place with what they were. An app can write the same lines all over again, which
+/// is why [`rotate_if_large`] begins every new log with a line that has the time in it.
+pub struct Follower {
+    path: PathBuf,
+    offset: u64,
+    head: Vec<u8>,
+    last: Vec<u8>,
+}
+
+impl Follower {
+    /// Starts with roughly the last `max_bytes` of the log; with all of it for `u64::MAX`.
+    pub fn new(path: &Path, max_bytes: u64) -> Self {
+        let mut follower = Self { path: path.to_path_buf(), offset: 0, head: Vec::new(), last: Vec::new() };
+        if let Ok(file) = File::open(path) {
+            follower.go_to(&file, tail_start(path, max_bytes));
+        }
+        follower
     }
-    if f.seek(SeekFrom::Start(*offset)).is_err() {
-        return String::new();
+
+    fn go_to(&mut self, file: &File, offset: u64) {
+        let size = offset.min(REMEMBERED as u64) as usize;
+        self.offset = offset;
+        self.head = bytes_at(file, 0, size);
+        self.last = bytes_at(file, offset - size as u64, size);
     }
-    let mut buf = vec![0u8; CHUNK];
-    let n = f.read(&mut buf).unwrap_or(0);
-    buf.truncate(n);
-    let keep = match std::str::from_utf8(&buf) {
-        Ok(_) => n,
-        Err(e) if e.error_len().is_some() => n,
-        Err(e) => e.valid_up_to(),
-    };
-    *offset += keep as u64;
-    String::from_utf8_lossy(&buf[..keep]).into_owned()
+
+    /// Up to 64 KiB of what was written since the last call, but only complete UTF-8, so that a
+    /// multi-byte character split across two reads is not mangled. If the log was rotated or cut, say
+    /// so and go on with what it holds now: all of a rotated log, which has just started again, and
+    /// the newest lines of a build log, whose start was read before.
+    pub fn read(&mut self) -> String {
+        let Ok(file) = File::open(&self.path) else {
+            return String::new();
+        };
+        let same = |was: &[u8], at: u64| bytes_at(&file, at, was.len()) == was;
+        let rotated = !same(&self.head, 0);
+        if rotated || !same(&self.last, self.offset - self.last.len() as u64) {
+            let start = if rotated { 0 } else { tail_start(&self.path, CHUNK as u64) };
+            self.go_to(&file, start);
+            return ROTATED_MARKER.to_string();
+        }
+        let mut buf = bytes_at(&file, self.offset, CHUNK);
+        match std::str::from_utf8(&buf) {
+            Err(e) if e.error_len().is_none() => buf.truncate(e.valid_up_to()),
+            _ => {}
+        }
+        self.offset += buf.len() as u64;
+        self.head.extend(buf.iter().take(REMEMBERED.saturating_sub(self.head.len())));
+        self.last.extend(&buf);
+        self.last.drain(..self.last.len().saturating_sub(REMEMBERED));
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+}
+
+/// Up to `len` bytes from `offset`, fewer at the end of the file.
+fn bytes_at(file: &File, offset: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let mut got = 0;
+    while got < len {
+        match file.read_at(&mut buf[got..], offset + got as u64) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+    }
+    buf.truncate(got);
+    buf
 }
 
 /// Where to start streaming so a new viewer sees roughly the last `max_bytes`, beginning on a
 /// line boundary rather than halfway through one.
-pub fn tail_start(path: &Path, max_bytes: u64) -> u64 {
+fn tail_start(path: &Path, max_bytes: u64) -> u64 {
     let Ok(mut f) = File::open(path) else {
         return 0;
     };
@@ -76,7 +126,8 @@ pub fn tail_start(path: &Path, max_bytes: u64) -> u64 {
 }
 
 /// If `path` is bigger than `max_bytes`, keep its last `keep_bytes` in `<path>.1` (replacing any
-/// earlier one) and truncate it. Lines written between the copy and the truncate are lost.
+/// earlier one) and start it again, with a line that says so. Lines written between the copy and the
+/// truncate are lost.
 pub fn rotate_if_large(path: &Path, max_bytes: u64, keep_bytes: u64) -> std::io::Result<bool> {
     let len = std::fs::metadata(path)?.len();
     if len <= max_bytes {
@@ -91,7 +142,11 @@ pub fn rotate_if_large(path: &Path, max_bytes: u64, keep_bytes: u64) -> std::io:
     File::create(&rotated)?.write_all(&tail)?;
     // No O_TRUNC through a new descriptor would also work; set_len keeps the inode the writer
     // already has open.
-    OpenOptions::new().write(true).open(path)?.set_len(0)?;
+    let mut log = OpenOptions::new().append(true).open(path)?;
+    log.set_len(0)?;
+    let rotated = Path::new(&rotated).file_name().unwrap_or_default().to_string_lossy();
+    // With the time, so that no two logs start alike: see `Follower`.
+    writeln!(log, "[rhinoserve] this log was getting large and started again at {}. The lines before this are in {rotated}", fmt_ts(now()))?;
     Ok(true)
 }
 
@@ -166,7 +221,8 @@ pub fn rotate_all(root: &Path, max_bytes: u64) -> usize {
         for file in files.flatten() {
             let name = file.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("app-") && name.ends_with(".log") {
+            // Everything a unit keeps open; a build log has an end.
+            if ["app-", "worker-", "job-"].iter().any(|kind| name.starts_with(kind)) && name.ends_with(".log") {
                 match rotate_if_large(&file.path(), max_bytes, (max_bytes / 4).max(1024)) {
                     Ok(true) => rotated += 1,
                     Ok(false) => {}
@@ -188,10 +244,10 @@ mod tests {
         let path = dir.path().join("l");
         let bytes = "héllo".as_bytes();
         std::fs::write(&path, &bytes[..2]).unwrap(); // 'h' + first byte of 'é'
-        let mut off = 0;
-        assert_eq!(read_chunk(&path, &mut off), "h");
+        let mut log = Follower::new(&path, u64::MAX);
+        assert_eq!(log.read(), "h");
         std::fs::write(&path, bytes).unwrap();
-        assert_eq!(read_chunk(&path, &mut off), "éllo");
+        assert_eq!(log.read(), "éllo");
     }
 
     #[test]
@@ -199,16 +255,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("l");
         std::fs::write(&path, "0123456789".repeat(10)).unwrap();
-        let mut off = 0;
-        assert_eq!(read_chunk(&path, &mut off).len(), 100);
-        assert_eq!(off, 100);
+        let mut log = Follower::new(&path, u64::MAX);
+        assert_eq!(log.read().len(), 100);
         // Rotated: the same path now holds less than we had already read.
         std::fs::write(&path, "new\n").unwrap();
-        assert_eq!(read_chunk(&path, &mut off), ROTATED_MARKER);
-        assert_eq!(off, 0);
-        assert_eq!(read_chunk(&path, &mut off), "new\n");
-        assert_eq!(read_chunk(&path, &mut off), "", "nothing more yet");
-        assert_eq!(read_chunk(&dir.path().join("missing"), &mut off), "");
+        assert_eq!(log.read(), ROTATED_MARKER);
+        assert_eq!(log.read(), "new\n");
+        assert_eq!(log.read(), "", "nothing more yet");
+        assert_eq!(Follower::new(&dir.path().join("missing"), u64::MAX).read(), "");
+    }
+
+    #[test]
+    fn a_log_that_was_rotated_and_outgrew_its_reader_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("l");
+        for (before, after) in [("a\n", "b\n"), ("same start\n", "same start\nbut not after that\n")] {
+            std::fs::write(&path, before.repeat(1000)).unwrap();
+            let mut log = Follower::new(&path, u64::MAX);
+            assert_eq!(log.read().len(), before.len() * 1000);
+            // Between two reads: shortened, and longer again than what was read.
+            std::fs::write(&path, after.repeat(5000)).unwrap();
+            assert_eq!(log.read(), ROTATED_MARKER, "{before:?}");
+            let rest: String = std::iter::from_fn(|| Some(log.read()).filter(|chunk| !chunk.is_empty())).collect();
+            assert_eq!(rest, after.repeat(5000), "{before:?}: goes on with what is there now");
+        }
+    }
+
+    #[test]
+    fn an_app_that_repeats_itself_does_not_hide_a_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-1.log");
+        let mut app = OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        app.write_all("spam\n".repeat(1000).as_bytes()).unwrap();
+        // One that saw it from the start, and one that came later and began near the end.
+        let mut logs = [Follower::new(&path, u64::MAX), Follower::new(&path, 500)];
+        assert_eq!(logs.each_mut().map(|l| l.read().len()), [5000, 495]);
+        assert!(rotate_if_large(&path, 1000, 500).unwrap());
+        app.write_all("spam\n".repeat(3000).as_bytes()).unwrap();
+        for log in &mut logs {
+            assert_eq!(log.read(), ROTATED_MARKER);
+            let text = log.read();
+            assert!(text.starts_with("[rhinoserve] this log was getting large") && text.ends_with(&"spam\n".repeat(3000)), "every line since");
+            assert_eq!(log.read(), "");
+        }
     }
 
     #[test]
@@ -237,12 +326,13 @@ mod tests {
         }
         assert!(!rotate_if_large(&path, 10_000, 1000).unwrap(), "under the limit: untouched");
         assert!(rotate_if_large(&path, 1_000, 500).unwrap());
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "truncated");
+        let note = std::fs::read_to_string(&path).unwrap();
+        assert!(note.contains("started again") && note.ends_with("are in app-1.log.1\n") && note.lines().count() == 1, "{note}");
         let kept = std::fs::read(dir.path().join("app-1.log.1")).unwrap();
         assert_eq!(kept.len(), 500, "the last 500 bytes were kept");
         // The writer's next write lands at the new end, not at its old offset (no sparse hole).
         writer.write_all(b"after rotation\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after rotation\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), note + "after rotation\n");
     }
 
     #[test]
@@ -290,23 +380,25 @@ mod tests {
         let path = dir.path().join("l");
         let line = "x".repeat(99) + "\n";
         std::fs::write(&path, line.repeat(5000)).unwrap();
-        let mut off = 500_000;
+        let mut log = Follower::new(&path, 0);
         std::fs::write(&path, line.repeat(3000) + "the end\n").unwrap();
-        assert_eq!(read_chunk(&path, &mut off), ROTATED_MARKER);
-        let rest = read_chunk(&path, &mut off);
+        assert_eq!(log.read(), ROTATED_MARKER);
+        let rest = log.read();
         assert!(rest.len() <= CHUNK && rest.ends_with("the end\n"), "not everything again");
     }
 
     #[test]
-    fn rotate_all_finds_app_logs_only() {
+    fn rotate_all_finds_the_logs_of_what_keeps_running() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("projects/7/logs");
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(logs.join("app-3.log"), vec![b'a'; 5000]).unwrap();
         std::fs::write(logs.join("build-3.log"), vec![b'b'; 5000]).unwrap();
         std::fs::write(logs.join("app-4.log"), "tiny").unwrap();
-        assert_eq!(rotate_all(dir.path(), 1000), 1);
-        assert_eq!(std::fs::metadata(logs.join("app-3.log")).unwrap().len(), 0);
+        std::fs::write(logs.join("worker-3-queue.log"), vec![b'w'; 5000]).unwrap();
+        std::fs::write(logs.join("job-9-nightly.log"), vec![b'j'; 5000]).unwrap();
+        assert_eq!(rotate_all(dir.path(), 1000), 3);
+        assert!(std::fs::metadata(logs.join("app-3.log")).unwrap().len() < 1000);
         assert_eq!(std::fs::metadata(logs.join("build-3.log")).unwrap().len(), 5000, "build logs are left alone");
         assert_eq!(rotate_all(&dir.path().join("nope"), 1000), 0);
     }

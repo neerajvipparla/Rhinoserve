@@ -28,9 +28,9 @@ and any secret.key.replaced-... next to it. Once you no longer need that databas
 /// What Rhino Serve keeps in its data folder. Only these are deleted: the folder can be a whole disk
 /// with other things on it. The projects and the database come last, because they are how a second
 /// run sees that the folder is ours.
-const DATA: [&str; 18] = [
+const DATA: [&str; 20] = [
     "preparing", service::UPDATING, service::RESTORING, service::PREVIOUS, service::SET_ASIDE, crate::serveit::MOVING, "download", "tmp", "https", "caddy", "doppler", "env",
-    "projects",
+    "fetch", "uploads", "projects",
     "rhinoserve.db-journal", "rhinoserve.db-wal", "rhinoserve.db-shm", "rhinoserve.db.partial", "rhinoserve.db",
 ];
 /// What it keeps in the folder for programs.
@@ -307,4 +307,16 @@ fn is_empty_dir(path: &Path) -> bool {
 /// Delete a file or folder. If a disk is mounted there, the folder itself stays, empty.
 fn delete_all(path: &Path) -> Result<()> {
     remove_if_there(path).or_else(|e| if is_empty_dir(path) { Ok(()) } else { Err(e) })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_folder_in_the_data_directory_is_deleted_with_the_data() {
+        let paths = rhinoserve_core::paths::Paths::new("/d");
+        for path in [paths.db(), paths.doppler_cache(1), paths.project_dir(1), paths.fetch_dir(), paths.uploads_dir()] {
+            let name = path.strip_prefix("/d").unwrap().iter().next().unwrap().to_str().unwrap();
+            assert!(super::DATA.contains(&name), "{name}");
+        }
+    }
 }

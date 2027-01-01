@@ -3,14 +3,15 @@
 //! Apps do not outlive rhinoserve. On startup the deploy layer re-launches whatever was live.
 
 use crate::exec::{append_log, kill_group, run_shell};
-use crate::{BuildStep, Runner, StartSpec, Started, StepEnd};
+use crate::{BuildStep, ProcessSpec, ProcessState, ProcessStatus, Runner, StartSpec, Started, StepEnd};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rhinoserve_core::models::RunKind;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -21,9 +22,18 @@ enum Instance {
     Static(JoinHandle<()>),
 }
 
+/// A worker or job: the task that runs it, and what it reports.
+struct Process {
+    task: JoinHandle<()>,
+    status: Arc<Mutex<(ProcessState, u32)>>,
+}
+
+const WORKER_RESTART_DELAY: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 pub struct DevRunner {
     instances: Mutex<HashMap<i64, Instance>>,
+    processes: Mutex<HashMap<String, Process>>,
     /// Previous (time, cumulative CPU seconds) per instance, to turn readings into rates.
     last_cpu: Mutex<HashMap<i64, (Instant, f64)>>,
 }
@@ -37,6 +47,22 @@ impl DevRunner {
         self.last_cpu.lock().unwrap().remove(&instance);
         self.instances.lock().unwrap().remove(&instance)
     }
+}
+
+async fn run_to_end(script: &str, cwd: &Path, env: &[(String, String)], log: &Path, timeout: Duration) -> Result<StepEnd> {
+    use std::os::unix::process::ExitStatusExt;
+    // Our own timer, so running out of time is not just another error. Dropping the command
+    // kills its process group; `run_shell`'s later limit never comes into play.
+    let run = run_shell(script, cwd, env, log, timeout.saturating_mul(2));
+    let Ok(status) = tokio::time::timeout(timeout, run).await else {
+        return Ok(StepEnd::TimedOut);
+    };
+    let status = status?;
+    Ok(match status.code() {
+        Some(0) => StepEnd::Success,
+        Some(code) => StepEnd::Exited(code),
+        None => StepEnd::Killed(status.signal().unwrap_or_default()),
+    })
 }
 
 #[async_trait]
@@ -155,22 +181,62 @@ impl Runner for DevRunner {
     }
 
     async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd> {
-        use std::os::unix::process::ExitStatusExt;
-        // Our own timer, so running out of time is not just another error. Dropping the command
-        // kills its process group; `run_shell`'s later limit never comes into play.
-        let run = run_shell(&step.script, &step.cwd, &step.env, &step.log, step.timeout * 2);
-        let Ok(status) = tokio::time::timeout(step.timeout, run).await else {
-            return Ok(StepEnd::TimedOut);
-        };
-        let status = status?;
-        Ok(match status.code() {
-            Some(0) => StepEnd::Success,
-            Some(code) => StepEnd::Exited(code),
-            None => StepEnd::Killed(status.signal().unwrap_or_default()),
-        })
+        run_to_end(&step.script, &step.cwd, &step.env, &step.log, step.timeout).await
+    }
+
+    async fn run_before_deploy(&self, step: BuildStep, _kept: Vec<PathBuf>, _memory_mb: Option<u32>) -> Result<StepEnd> {
+        self.run_build_step(step).await
+    }
+
+    async fn start_process(&self, spec: ProcessSpec) -> Result<()> {
+        let mut processes = self.processes.lock().unwrap();
+        if processes.contains_key(&spec.name) {
+            bail!("{} is already running", spec.name);
+        }
+        let name = spec.name.clone();
+        let status = Arc::new(Mutex::new((ProcessState::Running, 0)));
+        let report = status.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let end = run_to_end(&spec.script, &spec.cwd, &spec.env, &spec.log, spec.timeout.unwrap_or(Duration::MAX)).await;
+                if spec.timeout.is_some() {
+                    report.lock().unwrap().0 = end.map_or(ProcessState::NotStarted, ProcessState::Ended);
+                    return;
+                }
+                report.lock().unwrap().0 = ProcessState::Restarting;
+                tokio::time::sleep(WORKER_RESTART_DELAY).await;
+                let mut status = report.lock().unwrap();
+                *status = (ProcessState::Running, status.1 + 1);
+            }
+        });
+        processes.insert(name, Process { task, status });
+        Ok(())
+    }
+
+    async fn processes(&self, prefix: &str) -> Result<Vec<ProcessStatus>> {
+        let processes = self.processes.lock().unwrap();
+        let listed = processes.iter().filter(|(name, _)| name.starts_with(prefix)).map(|(name, p)| {
+            let (state, restarts) = *p.status.lock().unwrap();
+            ProcessStatus { name: name.clone(), state, restarts }
+        });
+        Ok(listed.collect())
+    }
+
+    async fn stop_processes(&self, names: &[String]) -> Result<()> {
+        for name in names {
+            let process = self.processes.lock().unwrap().remove(name);
+            if let Some(process) = process {
+                // ponytail: this kills at once, where systemd first asks politely. Enough for dev mode.
+                process.task.abort();
+                let _ = process.task.await;
+            }
+        }
+        Ok(())
     }
 
     async fn stop_all(&self) {
+        let names: Vec<String> = self.processes.lock().unwrap().keys().cloned().collect();
+        let _ = self.stop_processes(&names).await;
         let ids: Vec<i64> = self.instances.lock().unwrap().keys().copied().collect();
         for id in ids {
             self.stop(id, Duration::from_secs(5)).await;
@@ -193,7 +259,63 @@ mod tests {
             kind,
             log: dir.join("app.log"),
             memory_mb: None,
+            kept: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn a_worker_runs_until_it_is_stopped_and_a_job_tells_how_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = DevRunner::new();
+        let start = |name: &str, script: &str, timeout: Option<u64>| {
+            runner.start_process(ProcessSpec {
+                name: name.into(),
+                project: 1,
+                cwd: dir.path().into(),
+                script: script.into(),
+                env: vec![("WHO".into(), name.into())],
+                kept: vec![],
+                log: dir.path().join(format!("{name}.log")),
+                memory_mb: None,
+                timeout: timeout.map(Duration::from_millis),
+            })
+        };
+        let state = async |name: &str| runner.processes(name).await.unwrap().first().map(|p| p.state);
+        let becomes = async |name: &str, want: ProcessState| {
+            for _ in 0..100 {
+                if state(name).await == Some(want) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{name} is {:?}, not {want:?}", state(name).await);
+        };
+        start("worker-1-1-a", "echo $$ >pid; exec sleep 600", None).await.unwrap();
+        start("worker-1-1-b", "exit 3", None).await.unwrap();
+        start("job-1-1-a", "echo \"$WHO\"", Some(5000)).await.unwrap();
+        start("job-1-2-b", "exit 3", Some(5000)).await.unwrap();
+        start("job-1-3-c", "sleep 600", Some(200)).await.unwrap();
+        assert!(start("worker-1-1-a", "true", None).await.is_err(), "never two of the same");
+        becomes("worker-1-1-b", ProcessState::Restarting).await;
+        becomes("job-1-1-a", ProcessState::Ended(StepEnd::Success)).await;
+        becomes("job-1-2-b", ProcessState::Ended(StepEnd::Exited(3))).await;
+        becomes("job-1-3-c", ProcessState::Ended(StepEnd::TimedOut)).await;
+        assert!(std::fs::read_to_string(dir.path().join("job-1-1-a.log")).unwrap().contains("job-1-1-a"));
+        assert_eq!(state("worker-1-1-a").await, Some(ProcessState::Running));
+        assert_eq!(runner.processes("job-1-").await.unwrap().len(), 3);
+
+        let pid: i32 = std::fs::read_to_string(dir.path().join("pid")).unwrap().trim().parse().unwrap();
+        runner.stop_processes(&["worker-1-1-a".into(), "no-such".into()]).await.unwrap();
+        assert!(state("worker-1-1-a").await.is_none());
+        for _ in 0..100 {
+            if !kill_group(pid, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!kill_group(pid, 0), "its process is gone");
+        runner.stop_all().await;
+        assert!(runner.processes("").await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ a SQLite file (or your own PostgreSQL).
 - **Private repositories.** Each project can have its own read-only SSH key, made on the server and shown with the steps for GitHub, GitLab and others. Builds and apps cannot read it.
 - **Upload a finished build.** Build in GitHub Actions or anywhere else and send a `.tar.gz` with an API token. Recommended for Rust, and for servers with 1 GB of memory. Only the packages of a Python app are still installed on the server. The project page has ready examples.
 - **Branch previews.** Any other branch gets its own URL, with its own variables, and is cleaned up when the branch is deleted.
+- **More than a web process.** Workers, scheduled jobs, a command before each deploy (migrations), and folders that survive deploys.
 - **Built-in reverse proxy.** Host routing, WebSocket tunnelling, per-project rate limiting and fixed public ports.
 - **Observability included.** Live logs, CPU/memory and request charts, per-route latency, uptime checks, alerts and an audit log.
 - **Sandboxed apps.** Under systemd, each project runs as its own unprivileged user in a hardened unit.
@@ -54,7 +55,7 @@ are deleted.
 | To build | Rust 1.85+ |
 | To run | `git`, and `curl` (alert and Doppler delivery shell out to it) |
 | Dev mode (`--dev`) | macOS or Linux. Apps run as plain child processes. |
-| Production mode | Linux with systemd and D-Bus, running as root. Without `--dev`, `serve` refuses to start otherwise. |
+| Production mode | Linux with systemd, running as root. Without `--dev`, `serve` refuses to start otherwise. Builds also need the D-Bus system bus (on Debian and Ubuntu: the `dbus` package); without it, live apps keep running and deploys fail with a message that says so. |
 | Your apps | Nothing to install for Node.js, Python and Go: see [Versions](#nodejs-python-and-go-versions). Rust apps are best built elsewhere; to build one here, install `cargo` for all users. In dev mode, apps use what your computer has |
 
 ## Quickstart (local, dev mode)
@@ -162,10 +163,82 @@ commands = ["npm run build"]
 [static]
 dir = "dist"                      # serve a static site from this directory
 spa = true                        # fall back to index.html for unknown paths
+
+[storage]
+keep = ["uploads", "data"]        # folders that survive every deploy and rollback
+
+[deploy]
+before = "npm run migrate"        # runs once in the new version before it goes live
+
+[workers]                         # processes without a port that run next to the app
+queue = "node worker.js"
+
+[cron.nightly]
+schedule = "0 3 * * *"            # minute, hour, day of the month, month, day of the week
+timezone = "Europe/Berlin"        # default: UTC
+run      = "node report.js"
+timeout_minutes = 30              # default: 60, at most 1440
 ```
 
 These are the only supported keys. Unknown or not-yet-built keys log a warning in the build log.
 Domains are managed in the dashboard, not in `rhinoserve.toml`.
+
+## Files, migrations, workers and jobs
+
+All four are set in `rhinoserve.toml` (above) or on the project page under *Workers, jobs and files*.
+What is set on the page is used instead of the same list in the file. A change applies from the next
+deploy, and a rollback brings back what that version had. All of it runs as the project's own
+user, with its variables and the sandbox of the app, and together with the app it stays under the
+project's **memory limit**. During a deploy, when the old and the new version run side by side, each
+has the full limit. If memory runs short, a job or a worker is stopped before the app, even a small
+one. Among those it is usually the one that uses most.
+
+**Kept folders.** Everything else an app writes into its own directory is gone after the next
+deploy. A kept folder is outside the versions, and each version has a link to it in the same place.
+
+- The first time, it starts with the files the repository has there. After the app has run once, the
+  kept files win: later changes to them in the repository are not copied, and the deploy's log says so.
+- **Does the app store files there already?** They are not copied: the kept folder starts as above, and
+  the old files stay in the version that wrote them. They are deleted with it, once 3 newer versions
+  have gone live. The page and the deploy's log give the full path. Copy what you need, with the
+  project stopped if it is a database.
+- A build can read it but not write to it. If the build deletes or replaces it, the deploy fails.
+- To move a file into it from elsewhere in the project, copy it. A plain rename fails (`EXDEV`),
+  because it is a place of its own.
+- Take a folder off the list, and its files stay until you delete them on the page.
+- Going back to a version from before the folder was kept shows that version its own old files.
+- A preview has its own, which start the same way. They never contain production's files.
+- Deleting the project deletes them. There is no backup of them yet.
+
+**SQLite in a kept folder** works, with two things to know. For some seconds of every deploy the old and
+the new version have the database open at the same time. SQLite allows that, but only one of them can
+write at a time: turn on WAL mode and set a busy timeout (`PRAGMA journal_mode=WAL; PRAGMA
+busy_timeout=5000;`), or one of them gets `database is locked`. And keep the whole folder, not the
+file alone, because SQLite puts two more files next to it.
+
+**The command before a deploy** is for database migrations. It runs once per deploy, after the build
+and before the new version starts, for 10 minutes at most (`RHINOSERVE_BEFORE_DEPLOY_TIMEOUT_SECS`
+changes that). If it fails, the deploy fails and the old version stays live. That version is still
+serving visitors meanwhile, so a migration must leave a database that both can work with: add a
+column in one deploy, and remove the old one in a later one. A rollback does not run it and does not
+undo it. A preview runs it too, unless previews get production's variables: then it could change
+production's database, so it is skipped and the log says so.
+
+**Workers** start when the new version is live, after all workers of the old one have ended. They get
+SIGTERM and 30 seconds to finish. A worker that ends, for whatever reason, is started again after
+5 seconds. They keep running while Rhino Serve restarts, and stop with the project. Previews have none
+unless you turn that on.
+
+**Scheduled jobs** run while the project is live.
+
+- A job that is still running is not started again. Its entry says how often it came due meanwhile.
+- If the server or Rhino Serve was off when a job was due, it runs once when they are back, if that was less
+  than an hour ago. Earlier times are skipped. Several missed times make one run.
+- When the clocks change, a job with a fixed hour still runs exactly once that day.
+- A job goes on through a deploy, in the version it was started in, and through a restart of Rhino Serve.
+  Stopping the project stops it.
+- A run that fails or takes longer than its time limit raises an alert, which ends with the next run
+  that succeeds. The last 20 runs of each job are kept with their logs.
 
 ## Features
 

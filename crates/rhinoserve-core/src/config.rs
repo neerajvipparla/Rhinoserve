@@ -1,8 +1,10 @@
 //! `rhinoserve.toml`: the optional per-repo config. Milestone 2 reads a subset of the schema in
 //! docs/DESIGN.md; keys that are designed but not built yet produce a warning, not an error.
 
+use crate::background::{Background, Job};
 use crate::models::RateLimit;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -11,6 +13,10 @@ pub struct ProjectConfig {
     pub build: BuildConfig,
     #[serde(rename = "static")]
     pub static_site: StaticConfig,
+    pub storage: StorageConfig,
+    pub deploy: DeployConfig,
+    pub workers: BTreeMap<String, String>,
+    pub cron: BTreeMap<String, Job>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -158,6 +164,12 @@ impl CommandOverrides {
 }
 
 impl ProjectConfig {
+    /// Kept folders, the command before a deploy, workers and jobs.
+    pub fn background(&self) -> Result<Background, String> {
+        let all = Background { keep: self.storage.keep.clone(), before: self.deploy.before.clone(), workers: self.workers.clone(), jobs: self.cron.clone() };
+        all.checked().map_err(|p| p.in_file())
+    }
+
     /// Apply the project page's overrides on top of what `rhinoserve.toml` said.
     pub fn apply_overrides(&mut self, o: &CommandOverrides) {
         if let Some(install) = &o.install {
@@ -182,6 +194,20 @@ pub struct StaticConfig {
     pub spa: bool,
 }
 
+/// Folders that are kept between deploys.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub keep: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DeployConfig {
+    /// Runs in the new release before it goes live, such as database migrations.
+    pub before: Option<String>,
+}
+
 const IMPLEMENTED: &[&str] = &[
     "app.start",
     "app.health",
@@ -192,15 +218,16 @@ const IMPLEMENTED: &[&str] = &[
     "build.commands",
     "static.dir",
     "static.spa",
+    "storage.keep",
+    "deploy.before",
+    "workers",
+    "cron", // an unknown key in a job is an error: it could be a misspelled time zone
 ];
 
 /// Keys from the design doc that a later milestone will honour.
 const PLANNED: &[&str] = &[
     "domains",
     "app.port",
-    "workers",
-    "cron",
-    "storage",
 ];
 
 /// Parse `rhinoserve.toml` text. Returns the config plus human-readable warnings.
@@ -305,14 +332,56 @@ mod tests {
             [app]
             port = 3000
             bogus = 1
-            [cron.nightly]
-            run = "x"
+            [storage]
+            size = "1G"
             "#,
         )
         .unwrap();
         assert_eq!(warns.len(), 4, "{warns:?}");
         assert!(warns.iter().any(|w| w.contains("`domains`") && w.contains("not supported yet")));
         assert!(warns.iter().any(|w| w.contains("`app.bogus`") && w.contains("unknown")));
+    }
+
+    #[test]
+    fn reads_kept_folders_workers_jobs_and_the_command_before_a_deploy() {
+        let (cfg, warns) = parse(
+            r#"
+            [storage]
+            keep = ["uploads", "data/"]
+            [deploy]
+            before = "npm run migrate"
+            [workers]
+            queue = "node worker.js"
+            [cron.nightly]
+            schedule = "0 3 * * *"
+            timezone = "Europe/Berlin"
+            run = "node nightly.js"
+            timeout_minutes = 5
+            [cron.hourly]
+            schedule = "0 * * * *"
+            run = "./tidy"
+            "#,
+        )
+        .unwrap();
+        assert!(warns.is_empty(), "{warns:?}");
+        let b = cfg.background().unwrap();
+        assert_eq!(b.keep, ["data", "uploads"]);
+        assert_eq!(b.before.as_deref(), Some("npm run migrate"));
+        assert_eq!(b.workers["queue"], "node worker.js");
+        assert_eq!((b.jobs["nightly"].timezone.as_str(), b.jobs["nightly"].timeout_minutes), ("Europe/Berlin", 5));
+        assert_eq!((b.jobs["hourly"].timezone.as_str(), b.jobs["hourly"].timeout_minutes), ("UTC", 60));
+
+        for (text, want) in [
+            ("[cron.nightly]\nschedule = \"0 3 * * *\"\n", "run"),
+            ("[cron.nightly]\nschedule = \"0 3 * * *\"\nrun = \"x\"\ntimezome = \"UTC\"\n", "timezome"),
+            ("[workers]\nqueue = 3\n", "queue"),
+            ("[storage]\nkeep = \"uploads\"\n", "keep"),
+        ] {
+            let why = parse(text).unwrap_err();
+            assert!(why.contains(want), "{text}: {why}");
+        }
+        let (cfg, _) = parse("[storage]\nkeep = [\"../x\"]\n").unwrap();
+        assert!(cfg.background().unwrap_err().starts_with("rhinoserve.toml: `storage.keep`"));
     }
 
     #[test]
