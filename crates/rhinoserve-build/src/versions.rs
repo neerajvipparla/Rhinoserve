@@ -161,7 +161,7 @@ pub fn resolve(want: &Want, available: &[String]) -> Result<String> {
         return Ok(newest.clone());
     }
     let Some(groups) = parse(&want.range, want.tool == "python") else {
-        bail!("{by} asks for {name} `{asked}`, which Rhino Serve does not understand. Write a version number there, such as {newest}, then push again");
+        bail!("{by} asks for {name} `{asked:.60}`, which Rhino Serve does not understand. Write a version number there, such as {newest}, then push again");
     };
     let fits = || finished().filter(|(v, _)| within(*v, &groups));
     let usual = match want.tool {
@@ -181,7 +181,7 @@ pub fn resolve(want: &Want, available: &[String]) -> Result<String> {
         let asked_for = bound("", asked, false).map(|b| b.from);
         let near = [2, 1].into_iter().find_map(|n| finished().filter(|(v, _)| asked_for.is_some_and(|a| a[..n] == v[..n])).max());
         let hint = near.map(|(_, v)| format!("The closest one is {v}, and the newest is {newest}")).unwrap_or_else(|| format!("The newest is {newest}"));
-        bail!("{by} asks for {name} {asked}, and there is no such version to download. {hint}. Change it, then push again");
+        bail!("{by} asks for {name} {asked:.60}, and there is no such version to download. {hint}. Change it, then push again");
     };
     Ok(version.clone())
 }
