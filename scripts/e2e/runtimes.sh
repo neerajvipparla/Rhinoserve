@@ -6,6 +6,9 @@
 # a machine made for testing: it stops every rhinoserve-* unit, removes every sv-* user it finds, takes the
 # system's own Node.js, Python and Go away while it runs, and removes and installs a system package.
 set -euo pipefail
+# Nothing of the developer's: Apple's Git asks the macOS keychain for every http(s) address, and stores there
+# what worked. Rhino Serve passes this on to the Git it starts.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 
 [ "${RHINOSERVE_MODE:-}" = system ] || { echo "skipped: needs RHINOSERVE_MODE=system"; exit 0; }
 [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 1; }
