@@ -1,4 +1,5 @@
 use super::*;
+use axum::Router;
 use axum::routing::{get, post};
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -663,4 +664,322 @@ async fn hop_by_hop_headers_are_stripped_in_both_directions_and_upgrades_survive
     plain.insert("x-a", "1".parse().unwrap());
     strip_hop_by_hop(&mut plain, false);
     assert_eq!(plain.len(), 1);
+}
+
+// ---- slow and hostile clients ----
+
+fn limits(connections: usize, head_ms: u64, stall_ms: u64) -> Limits {
+    Limits { connections, head: Duration::from_millis(head_ms), stall: Duration::from_millis(stall_ms) }
+}
+
+/// A proxy with these limits, serving app "one" on `app.test`.
+async fn limited_proxy(limits: Limits) -> (Arc<Proxy>, SocketAddr, Arc<Upstream>) {
+    let proxy = Proxy::with_limits("http", limits);
+    let addr = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("app.test", 1)]));
+    let up = Upstream::new(1, spawn_app("one").await);
+    proxy.set_upstream(1, Some(up.clone()), None);
+    (proxy, addr, up)
+}
+
+/// How long until the other side closes this connection, ignoring anything it sends first.
+async fn closed_after(s: &mut TcpStream) -> Duration {
+    let started = Instant::now();
+    let mut buf = [0u8; 4096];
+    let closed = async { while !matches!(s.read(&mut buf).await, Ok(0) | Err(_)) {} };
+    tokio::time::timeout(Duration::from_secs(10), closed).await.expect("the connection was never closed");
+    started.elapsed()
+}
+
+/// An app that accepts requests and never answers them.
+async fn spawn_stuck_app() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.push(listener.accept().await.unwrap());
+        }
+    });
+    port
+}
+
+async fn open_tunnel(addr: SocketAddr, host: &str) -> TcpStream {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET /chat HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
+    let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_ne!(s.read(&mut b).await.unwrap(), 0, "closed during the handshake");
+        head.push(b[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+    s
+}
+
+async fn echoes(s: &mut TcpStream) -> bool {
+    let mut buf = [0u8; 4];
+    s.write_all(b"ping").await.is_ok() && s.read_exact(&mut buf).await.is_ok() && &buf == b"ping"
+}
+
+#[tokio::test]
+async fn a_client_that_sends_its_headers_slowly_or_not_at_all_is_dropped() {
+    let (_proxy, addr, _) = limited_proxy(limits(100, 400, 60_000)).await;
+
+    // One byte at a time, never finishing: each byte must not buy more time.
+    let (mut read, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+    tokio::spawn(async move {
+        for b in b"GET / HTTP/1.1\r\nHost: app.test\r\nX-Slow: ".iter().chain(std::iter::repeat(&b'a')) {
+            if write.write_all(&[*b]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let started = Instant::now();
+    let mut buf = [0u8; 64];
+    let end = tokio::time::timeout(Duration::from_secs(5), read.read(&mut buf)).await.expect("still open after 5s");
+    assert!(matches!(end, Ok(0) | Err(_)), "no answer, just closed: {end:?}");
+    assert!((300..3000).contains(&started.elapsed().as_millis()), "{:?}", started.elapsed());
+
+    // Nothing at all, and nothing more after a response (an idle keep-alive connection).
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    idle.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n").await.unwrap();
+    let (silent, idle) = tokio::join!(closed_after(&mut silent), closed_after(&mut idle));
+    assert!(silent < idle, "a request starts the clock again: {silent:?} then {idle:?}");
+}
+
+#[tokio::test]
+async fn a_client_that_stalls_mid_request_or_stops_reading_is_dropped_but_a_slow_app_is_not() {
+    let (proxy, addr, up) = limited_proxy(limits(100, 60_000, 400)).await;
+
+    // Promises ten bytes, sends one.
+    let mut half = TcpStream::connect(addr).await.unwrap();
+    half.write_all(b"POST /len HTTP/1.1\r\nHost: app.test\r\nContent-Length: 10\r\n\r\nx").await.unwrap();
+    assert!(closed_after(&mut half).await < Duration::from_secs(3));
+
+    // Asks for far more than the socket buffers hold, then reads nothing.
+    let big = Router::new().route("/", get(|| async { vec![b'x'; 64 << 20] }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let big_up = Upstream::new(2, listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, big).await.unwrap() });
+    proxy.set_hosts(hosts(&[("app.test", 1), ("big.test", 2)]));
+    proxy.set_upstream(2, Some(big_up.clone()), None);
+    let mut deaf = TcpStream::connect(addr).await.unwrap();
+    deaf.write_all(b"GET / HTTP/1.1\r\nHost: big.test\r\n\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(big_up.inflight(), 1);
+    assert!(big_up.wait_drained(Duration::from_secs(3)).await, "the app is released");
+
+    // The app takes longer (600ms) than a client may stall: that is not the client's fault.
+    assert_eq!(fetch(addr, "app.test", "GET", "/slow", "", b"").await.2, "slow one");
+    assert!(up.wait_drained(Duration::from_secs(1)).await);
+}
+
+#[tokio::test]
+async fn two_thousand_idle_connections_do_not_stop_a_new_visitor() {
+    raise_open_files_limit();
+    let (proxy, addr, _) = limited_proxy(Limits::default()).await;
+    let mut idle = Vec::new();
+    for i in 0..2_200 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        if i % 2 == 0 {
+            s.write_all(b"GET / HTTP/1.1\r\nHost: app").await.unwrap(); // half a head is idle too
+        }
+        idle.push(s);
+    }
+    for _ in 0..20 {
+        let started = Instant::now();
+        assert_eq!(fetch(addr, "app.test", "GET", "/", "", b"").await.0, 200);
+        assert!(started.elapsed() < Duration::from_secs(1), "waited {:?}", started.elapsed());
+    }
+    // The ones closed to make room are the ones that were idle longest.
+    assert!(closed_after(&mut idle[0]).await < Duration::from_millis(500));
+    let newest = idle.last_mut().unwrap();
+    newest.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut answer = String::new();
+    newest.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.ends_with("app one"), "{answer}");
+    drop(idle);
+    for _ in 0..100 {
+        if proxy.connections.free() == Limits::default().connections {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("connections are still counted after they closed: {} free", proxy.connections.free());
+}
+
+#[tokio::test]
+async fn when_every_connection_is_in_use_visitors_wait_for_one_and_requests_are_never_cut_off() {
+    let (_proxy, addr, _) = limited_proxy(limits(2, 60_000, 60_000)).await;
+    let slow = || tokio::spawn(async move { fetch(addr, "app.test", "GET", "/slow", "", b"").await.2 });
+    let (a, b) = (slow(), slow());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let started = Instant::now();
+    assert_eq!(fetch(addr, "app.test", "GET", "/", "", b"").await.2, "app one");
+    assert!(started.elapsed() > Duration::from_millis(200), "there was no room before one finished");
+    assert_eq!((a.await.unwrap().as_str(), b.await.unwrap().as_str()), ("slow one", "slow one"));
+}
+
+#[tokio::test]
+async fn an_app_that_never_answers_gets_503s_and_does_not_affect_another() {
+    let (proxy, addr, _) = limited_proxy(Limits::default()).await;
+    proxy.set_hosts(hosts(&[("app.test", 1), ("stuck.test", 2)]));
+    let stuck = Upstream::new(2, spawn_stuck_app().await);
+    proxy.set_upstream(2, Some(stuck.clone()), None);
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: stuck.test\r\n\r\n").await.unwrap();
+        waiting.push(s);
+    }
+    while stuck.inflight() < MAX_IN_FLIGHT {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (code, head, body) = fetch(addr, "stuck.test", "GET", "/", "", b"").await;
+    assert_eq!(code, 503, "{body}");
+    assert!(head.contains("retry-after: 1") && body.contains("too many requests"), "{head} {body}");
+    assert_eq!(stuck.inflight(), MAX_IN_FLIGHT, "a refused request is not counted");
+    assert_eq!(snap_of(&proxy, 2).s5xx, 1, "but it is recorded");
+    assert_eq!(fetch(addr, "app.test", "GET", "/", "", b"").await.0, 200, "the other app is fine");
+
+    // Visitors who give up make room again.
+    drop(waiting);
+    assert!(stuck.wait_drained(Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn websockets_and_event_streams_outlive_the_timeouts_and_are_not_requests_in_flight() {
+    let (proxy, addr, _) = limited_proxy(limits(1_000, 200, 200)).await;
+    let events = Router::new().route("/", get(|| async { ([(CONTENT_TYPE, "text/event-stream")], Body::new(Endless)) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse = Upstream::new(3, listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, events).await.unwrap() });
+    let ws = Upstream::new(2, spawn_echo_upgrade().await);
+    proxy.set_hosts(hosts(&[("ws.test", 2), ("sse.test", 3)]));
+    proxy.set_upstream(2, Some(ws.clone()), None);
+    proxy.set_upstream(3, Some(sse.clone()), None);
+
+    // More of each than there may be requests in flight.
+    let mut tunnels = Vec::new();
+    let mut streams = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT + 5 {
+        tunnels.push(open_tunnel(addr, "ws.test").await);
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: sse.test\r\n\r\n").await.unwrap();
+        let mut start = [0u8; 12];
+        s.read_exact(&mut start).await.unwrap();
+        assert_eq!(&start, b"HTTP/1.1 200");
+        streams.push(s);
+    }
+    assert_eq!((ws.inflight(), sse.inflight()), (MAX_IN_FLIGHT + 5, MAX_IN_FLIGHT + 5), "a drain still waits for them");
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(echoes(&mut tunnels[0]).await, "a quiet WebSocket is left alone");
+    let still_open = tokio::time::timeout(Duration::from_millis(100), closed_after(&mut streams[0])).await.is_err();
+    assert!(still_open, "so is a quiet event stream");
+
+    drop((tunnels, streams));
+    assert!(ws.wait_drained(Duration::from_secs(2)).await && sse.wait_drained(Duration::from_secs(2)).await);
+    assert_eq!(ws.streams.load(Ordering::Relaxed) + sse.streams.load(Ordering::Relaxed), 0);
+}
+
+/// A body that says nothing and never ends.
+struct Endless;
+
+impl HttpBody for Endless {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_websocket_counts_as_a_connection_until_it_closes() {
+    let proxy = Proxy::with_limits("http", limits(1, 60_000, 60_000));
+    let addr = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("ws.test", 1), ("app.test", 2)]));
+    proxy.set_upstream(1, Some(Upstream::new(1, spawn_echo_upgrade().await)), None);
+    proxy.set_upstream(2, Some(Upstream::new(2, spawn_app("one").await)), None);
+    let mut ws = open_tunnel(addr, "ws.test").await;
+    let visitor = tokio::spawn(async move { fetch(addr, "app.test", "GET", "/", "", b"").await.0 });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!visitor.is_finished(), "the only connection is taken");
+    assert!(echoes(&mut ws).await, "and an open WebSocket is never closed to make room");
+    drop(ws);
+    assert_eq!(visitor.await.unwrap(), 200);
+}
+
+#[tokio::test]
+async fn shutting_down_finishes_requests_and_closes_idle_connections() {
+    let proxy = Proxy::new("http");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(proxy.clone().serve(listener, async { stopped.await.unwrap() }));
+    let other = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("app.test", 1)]));
+    proxy.set_upstream(1, Some(Upstream::new(1, spawn_app("one").await)), None);
+
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    let mut elsewhere = TcpStream::connect(other).await.unwrap();
+    let slow = tokio::spawn(async move { fetch(addr, "app.test", "GET", "/slow", "", b"").await.2 });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stop.send(()).unwrap();
+    assert!(closed_after(&mut idle).await < Duration::from_millis(300));
+    assert!(TcpStream::connect(addr).await.is_err(), "no new connections");
+    assert!(!server.is_finished(), "a request is still being served");
+    assert_eq!(slow.await.unwrap(), "slow one");
+    tokio::time::timeout(Duration::from_secs(2), server).await.expect("done once the last request is").unwrap().unwrap();
+    // Another listener's connections are not affected.
+    elsewhere.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut answer = String::new();
+    elsewhere.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.ends_with("app one"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_request_head_far_over_64_kb_is_refused() {
+    let (_proxy, addr, _) = limited_proxy(Limits::default()).await;
+    let padding = |n: usize| format!("X-Big: {}\r\n", "a".repeat(n));
+    assert_eq!(fetch(addr, "app.test", "GET", "/", &padding(60_000), b"").await.0, 200);
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    // The server may answer and close before all of this is sent.
+    let _ = s.write_all(format!("GET / HTTP/1.1\r\nHost: app.test\r\n{}\r\n", padding(200_000)).as_bytes()).await;
+    let mut answer = Vec::new();
+    let _ = s.read_to_end(&mut answer).await;
+    assert!(answer.is_empty() || answer.starts_with(b"HTTP/1.1 431"), "{}", String::from_utf8_lossy(&answer));
+}
+
+#[tokio::test]
+async fn the_dashboard_is_served_under_the_same_limits_and_sees_who_is_asking() {
+    use axum::extract::ConnectInfo;
+    let (proxy, _, _) = limited_proxy(limits(100, 300, 300)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/", get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() }))
+        .route("/login", post(|body: String| async move { body }));
+    tokio::spawn(proxy.serve_router(listener, router, std::future::pending()));
+    assert_eq!(fetch(addr, "x", "GET", "/", "", b"").await.2, "127.0.0.1");
+    assert_eq!(fetch(addr, "x", "POST", "/login", "", b"hello").await.2, "hello");
+
+    // Sign-ins whose body never comes cannot keep everybody else out.
+    let (proxy, _, _) = limited_proxy(Limits::default()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(proxy.serve_router(listener, Router::new().route("/login", post(|body: String| async move { body })), std::future::pending()));
+    let mut stuck = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n").await.unwrap();
+        stuck.push(s);
+    }
+    let refused = async {
+        while fetch(addr, "x", "POST", "/login", "", b"").await.0 != 503 {}
+    };
+    tokio::time::timeout(Duration::from_secs(5), refused).await.expect("the excess is refused at once");
 }

@@ -4,27 +4,30 @@
 //! [`Proxy::set_upstream`] swaps the upstream atomically; the old [`Upstream`] counts its
 //! in-flight requests so the deploy pipeline can wait for them to finish before stopping it.
 //!
-//! Status codes: 404 unknown host, 503 project has no live release, 502 upstream refused or
-//! failed, 504 upstream sent no response headers in time, 429 over the rate limit.
+//! Status codes: 404 unknown host, 503 project has no live release or too many requests in flight,
+//! 502 upstream refused or failed, 504 upstream sent no response headers in time, 429 over the
+//! rate limit.
 
 pub mod routes;
+mod server;
 pub mod stats;
 
-use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::Request;
 use axum::http::header::{
     CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, UPGRADE,
 };
 use axum::http::uri::{Authority, Parts as UriParts, PathAndQuery, Scheme};
 use axum::http::{StatusCode, Uri, Version};
 use routes::RouteStats;
+use server::{Connections, Limits};
 use axum::response::{IntoResponse, Response};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use pin_project_lite::pin_project;
+pub use server::raise_open_files_limit;
 pub use stats::{ProjectStats, Snapshot};
 use rhinoserve_core::models::RateLimit;
 use std::collections::HashMap;
@@ -88,10 +91,10 @@ impl Hasher for FxHasher {
 
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
-/// Requests for `<CHECK_PATH><token>` are answered by the proxy itself while that token is registered.
 /// The dashboard's sign-in cookie. Defined here because the proxy must never pass it to an app.
 pub const SESSION_COOKIE: &str = "rhinoserve_session";
 
+/// Requests for `<CHECK_PATH><token>` are answered by the proxy itself while that token is registered.
 pub const CHECK_PATH: &str = "/.well-known/rhinoserve-check/";
 
 /// Pseudo project id for the dashboard itself, so it can be reached on its own hostname.
@@ -99,6 +102,16 @@ pub const DASHBOARD: i64 = 0;
 
 /// How long an upstream may take to send response headers.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Requests one release may have in flight. An app that stops answering fills this up and then
+/// gets 503s, instead of taking every connection and socket the other apps need.
+const MAX_IN_FLIGHT: usize = 200;
+/// Open WebSockets and event streams one release may have (half of all connections) before more of
+/// them count as requests in flight.
+const MAX_STREAMS: usize = 1_000;
+/// Idle connections kept per app, and for how long. Shorter than our own servers keep an idle
+/// connection (the dashboard is an upstream too), so they never close one we are about to use.
+const MAX_IDLE: usize = 64;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const BUCKET_EVICT_ABOVE: usize = 10_000;
 const BUCKET_IDLE: Duration = Duration::from_secs(120);
 
@@ -107,7 +120,11 @@ pub struct Upstream {
     /// The deploy id.
     pub instance: i64,
     pub port: u16,
+    /// Everything using this upstream, `streams` included.
     inflight: AtomicUsize,
+    /// WebSockets and event streams. They stay open for hours by design, so they are not held
+    /// against [`MAX_IN_FLIGHT`].
+    streams: AtomicUsize,
     /// `127.0.0.1:<port>`, parsed once here instead of building and parsing a URL per request.
     authority: Authority,
 }
@@ -115,7 +132,7 @@ pub struct Upstream {
 impl Upstream {
     pub fn new(instance: i64, port: u16) -> Arc<Self> {
         let authority = format!("127.0.0.1:{port}").parse().expect("a loopback address is a valid authority");
-        Arc::new(Self { instance, port, inflight: AtomicUsize::new(0), authority })
+        Arc::new(Self { instance, port, inflight: AtomicUsize::new(0), streams: AtomicUsize::new(0), authority })
     }
 
     pub fn inflight(&self) -> usize {
@@ -138,18 +155,34 @@ impl Upstream {
 
 /// Held for as long as a request is being served from an upstream: through the response body,
 /// or for the whole life of an upgraded (WebSocket) connection.
-struct InflightGuard(Arc<Upstream>);
+struct InflightGuard {
+    up: Arc<Upstream>,
+    stream: bool,
+}
 
 impl InflightGuard {
-    fn new(up: &Arc<Upstream>) -> Self {
-        up.inflight.fetch_add(1, Ordering::Relaxed);
-        Self(up.clone())
+    /// `None` if the upstream already has as much to do as it may have.
+    fn new(up: &Arc<Upstream>) -> Option<Self> {
+        let before = up.inflight.fetch_add(1, Ordering::Relaxed);
+        let guard = Self { up: up.clone(), stream: false };
+        (before.saturating_sub(up.streams.load(Ordering::Relaxed)) < MAX_IN_FLIGHT).then_some(guard)
+    }
+
+    /// The response turned out to be a WebSocket or an event stream.
+    fn mark_stream(&mut self) {
+        if self.up.streams.load(Ordering::Relaxed) < MAX_STREAMS {
+            self.up.streams.fetch_add(1, Ordering::Relaxed);
+            self.stream = true;
+        }
     }
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::Relaxed);
+        self.up.inflight.fetch_sub(1, Ordering::Relaxed);
+        if self.stream {
+            self.up.streams.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -260,6 +293,7 @@ fn shard_of(project: i64, ip: IpAddr) -> usize {
 }
 
 pub struct Proxy {
+    connections: Connections,
     table: RwLock<Table>,
     buckets: [Mutex<HashMap<(i64, IpAddr), Bucket>>; SHARDS],
     client: Client<HttpConnector, Body>,
@@ -278,13 +312,21 @@ impl Proxy {
     /// `forwarded_proto` is what apps are told about the public scheme (`http` until the
     /// proxy terminates TLS).
     pub fn new(forwarded_proto: &'static str) -> Arc<Self> {
+        Self::with_limits(forwarded_proto, Limits::default())
+    }
+
+    fn with_limits(forwarded_proto: &'static str, limits: Limits) -> Arc<Self> {
         let mut http = HttpConnector::new();
         http.set_connect_timeout(Some(Duration::from_secs(5)));
         http.set_nodelay(true);
         let client = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(30))
+            // Without a timer, idle connections are only closed when the same app is asked again.
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(IDLE_TIMEOUT)
+            .pool_max_idle_per_host(MAX_IDLE)
             .build(http);
         Arc::new(Self {
+            connections: Connections::new(limits),
             table: RwLock::default(),
             buckets: std::array::from_fn(|_| Mutex::default()),
             client,
@@ -413,10 +455,6 @@ impl Proxy {
         self.unrouted.load(Ordering::Relaxed)
     }
 
-    pub fn router(self: &Arc<Self>) -> Router {
-        Router::new().fallback(handle).with_state(self.clone())
-    }
-
     /// Make sure `project` has a route (and so counters) even before it has a domain or a release,
     /// so a fixed public port can answer 503 for it and count what it serves.
     pub fn ensure_route(&self, project: i64) {
@@ -429,14 +467,11 @@ impl Proxy {
     pub async fn serve_project(
         self: Arc<Self>,
         project: i64,
-        listener: TcpListener,
+        listener: impl Into<Arc<TcpListener>>,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         self.ensure_route(project);
-        let router = Router::new().fallback(handle_fixed).with_state(Fixed { proxy: self, project });
-        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(shutdown)
-            .await
+        self.serve_as(listener.into(), shutdown, Some(project)).await
     }
 
     /// Serve on `listener` until `shutdown` resolves.
@@ -445,12 +480,17 @@ impl Proxy {
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        axum::serve(
-            listener,
-            self.router().into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown)
-        .await
+        self.serve_as(listener.into(), shutdown, None).await
+    }
+
+    async fn serve_as(self: Arc<Self>, listener: Arc<TcpListener>, shutdown: impl Future<Output = ()>, fixed: Option<i64>) -> std::io::Result<()> {
+        let proxy = self.clone();
+        let handler = move |peer, req| {
+            let proxy = proxy.clone();
+            async move { proxy.forward(peer, req, fixed).await }
+        };
+        self.serve_with(listener, shutdown, handler).await;
+        Ok(())
     }
 
     /// Token bucket per (project, client IP). `Err` carries how long until a token is free.
@@ -560,7 +600,10 @@ impl Proxy {
                 return res;
             }
 
-        let guard = InflightGuard::new(&upstream);
+        let Some(mut guard) = InflightGuard::new(&upstream) else {
+            stats.record(503, micros(started));
+            return busy("this app is handling too many requests; try again in a moment");
+        };
         let upgrade = is_upgrade(req.headers());
         let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
 
@@ -594,7 +637,7 @@ impl Proxy {
         *out.version_mut() = Version::HTTP_11;
         *out.headers_mut() = headers;
 
-        let response = match tokio::time::timeout(RESPONSE_TIMEOUT, self.client.request(out)).await
+        let mut response = match tokio::time::timeout(RESPONSE_TIMEOUT, self.client.request(out)).await
         {
             Err(_) => {
                 stats.record(504, micros(started));
@@ -615,7 +658,7 @@ impl Proxy {
 
         if let Some(client_upgrade) = client_upgrade
             && response.status() == StatusCode::SWITCHING_PROTOCOLS {
-                let mut response = response;
+                guard.mark_stream();
                 let upstream_upgrade = hyper::upgrade::on(&mut response);
                 let (parts, _) = response.into_parts();
                 tokio::spawn(async move {
@@ -633,31 +676,22 @@ impl Proxy {
 
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers, false);
+        if parts.headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream")) {
+            guard.mark_stream();
+        }
         Response::from_parts(parts, Body::new(GuardedBody { inner: body, _guard: guard, stats }))
     }
 }
 
-async fn handle(
-    State(proxy): State<Arc<Proxy>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    req: Request,
-) -> Response {
-    proxy.forward(peer, req, None).await
-}
-
-/// State of a listener that belongs to one project (a fixed public port).
-#[derive(Clone)]
-struct Fixed {
-    proxy: Arc<Proxy>,
-    project: i64,
-}
-
-async fn handle_fixed(State(f): State<Fixed>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
-    f.proxy.forward(peer, req, Some(f.project)).await
-}
-
 fn text(code: StatusCode, msg: &str) -> Response {
     (code, [(CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{msg}\n")).into_response()
+}
+
+/// 503: it exists, but has too much to do right now.
+fn busy(msg: &str) -> Response {
+    let mut res = text(StatusCode::SERVICE_UNAVAILABLE, msg);
+    res.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    res
 }
 
 fn header_value(s: &str) -> HeaderValue {
