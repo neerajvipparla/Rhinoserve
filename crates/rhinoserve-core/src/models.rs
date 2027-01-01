@@ -105,6 +105,8 @@ pub struct Project {
     /// The most memory the app may use. `None`: what `rhinoserve.toml` says, or no limit. A preview
     /// has none of its own and uses its parent's.
     pub memory_limit_mb: Option<u32>,
+    /// Kept folders, workers and so on, as set on the project page. A preview uses its parent's.
+    pub background: crate::background::BackgroundSettings,
     /// Why one of the secrets above could not be decrypted, if so. They are then left out, which is
     /// not the same as being empty: see [`secrets_ok`](Self::secrets_ok).
     #[serde(skip)]
@@ -257,6 +259,26 @@ pub struct Plan {
     /// `app.memory`, in MB. The project's own setting wins.
     #[serde(default)]
     pub memory_mb: Option<u32>,
+}
+
+/// One run of a scheduled job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct JobRun {
+    pub id: i64,
+    pub project_id: i64,
+    /// The release it ran in.
+    pub deploy_id: i64,
+    pub job: String,
+    /// When its schedule asked for it. `None`: someone pressed "Run now".
+    pub due: Option<i64>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    /// `None` while it runs.
+    pub ok: Option<bool>,
+    /// Why it failed.
+    pub detail: Option<String>,
+    /// How often it was due again while it was still running.
+    pub skipped: i64,
 }
 
 /// What one route of a project did in one sampling interval.

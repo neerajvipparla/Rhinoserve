@@ -17,7 +17,7 @@ pub const TABLES: &[(&str, &[&str], &str)] = &[
         &[
             "id", "name", "repo_url", "branch", "auto_deploy", "env", "current_deploy_id", "created_at", "webhook_secret",
             "parent_id", "previews_enabled", "preview_domain", "max_previews", "preview_env", "preview_inherit_env",
-            "doppler_token", "doppler_preview_token", "install_command", "build_commands", "start_command", "health_path", "public_port", "memory_limit_mb",
+            "doppler_token", "doppler_preview_token", "install_command", "build_commands", "start_command", "health_path", "public_port", "memory_limit_mb", "background",
         ],
         "id",
     ),
@@ -31,6 +31,7 @@ pub const TABLES: &[(&str, &[&str], &str)] = &[
         &["id", "project_id", "branch", "commit_sha", "status", "port", "pid", "error", "plan", "source", "created_at", "started_at", "finished_at"],
         "id",
     ),
+    ("job_runs", &["id", "project_id", "deploy_id", "job", "due", "started_at", "finished_at", "ok", "detail", "skipped"], "id"),
     ("domains", &["domain", "project_id"], "domain"),
     (
         "route_metrics",
@@ -118,6 +119,9 @@ mod tests {
         let d = db.create_deploy(p, "main", "manual").unwrap();
         db.set_deploy_plan(d, "{\"a\":1}").unwrap();
         db.promote_deploy(p, d).unwrap();
+        db.set_background(p, &crate::background::BackgroundSettings { previews: true, ..Default::default() }).unwrap();
+        let run = db.start_job_run(p, d, "nightly", Some(60)).unwrap().unwrap();
+        db.finish_job_run(run, Some("exited with code 1")).unwrap();
         db.set_project_domains(p, &["api.example.com".into()]).unwrap();
         db.set_webhook_secret(p, "s3cret").unwrap();
         db.set_setting("alert_webhook_url", "https://hooks.example/x").unwrap();

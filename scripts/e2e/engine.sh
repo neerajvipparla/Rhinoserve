@@ -16,6 +16,7 @@ WORK=$(mktemp -d)
 DATA=/srv/rhinoserve-e2e-engine
 FULL=/srv/rhinoserve-e2e-full
 VICTIM=/srv/rhinoserve-e2e-victim
+NO_DBUS=/srv/rhinoserve-e2e-no-dbus
 PORT="${PORT:-18380}"
 PPORT="${PPORT:-19380}"
 DPORT="${DPORT:-18880}" # the stand-in for api.doppler.com
@@ -52,7 +53,7 @@ clean_machine() {
     userdel "$user" 2>/dev/null || true
   done
   umount "$FULL" 2>/dev/null || true
-  rm -rf "$DATA" "$FULL" "$VICTIM" /srv/rhinoserve-e2e-attack.py
+  rm -rf "$DATA" "$FULL" "$VICTIM" "$NO_DBUS" /srv/rhinoserve-e2e-attack.py
 }
 cleanup() {
   for pid in $SERVER_PID $DOP_PID $ATTACK_PID $LOOP_PID $SSHD_PID $PAGE_PID; do kill "$pid" 2>/dev/null || true; done
@@ -223,7 +224,6 @@ check "(precondition) systemd-run cannot wait for a unit there" has 'Failed to c
 mkdir "$WORK/no-dbus-app" && git -C "$WORK/no-dbus-app" init -q -b main
 printf '[app]\nstart = "sleep 1"\n[build]\ncommands = ["true"]\n' >"$WORK/no-dbus-app/rhinoserve.toml"
 git -C "$WORK/no-dbus-app" add -A && git -C "$WORK/no-dbus-app" -c user.name=t -c user.email=t@t commit -q -m x
-NO_DBUS=/srv/rhinoserve-e2e-no-dbus; rm -rf "$NO_DBUS"
 printf 'password123' | "$BIN" --data-dir "$NO_DBUS" init --username admin --password-stdin >/dev/null
 unshare --mount sh -c 'mount -t tmpfs none /run/dbus && exec "$@"' sh \
   "$BIN" --data-dir "$NO_DBUS" serve --bind "127.0.0.1:$PORT" --poll-interval 0 --no-repos-dir >"$WORK/no-dbus.log" 2>&1 &
@@ -232,9 +232,8 @@ for _ in $(seq 1 100); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && break; sle
 check "the server starts there, with a warning" has 'the D-Bus system bus is not running' <"$WORK/no-dbus.log"
 curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/login"
 curl -s -b "$JAR" -o /dev/null -d "name=app&repo_url=$WORK/no-dbus-app&branch=main" "$BASE/projects"
-post "$BASE/projects/1/deploy" >/dev/null
-for _ in $(seq 1 100); do [ "$(api /api/v1/deploys/1 | json 'd["status"]')" != failed ] || break; sleep 0.1; done
-check "a build there fails, and says what to install" has 'Install and start it (on Debian and Ubuntu: the `dbus` package), then deploy again' <<<"$(api /api/v1/deploys/1)"
+N=$(deploy 1); wait_status "$N" live failed
+says "a build there fails, and says what to install" "$N" 'Install and start it (on Debian and Ubuntu: the `dbus` package), then deploy again'
 post "$BASE/projects/1/delete" >/dev/null
 stop_server TERM
 rm -rf "$NO_DBUS"
