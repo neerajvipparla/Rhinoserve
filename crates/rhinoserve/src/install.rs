@@ -1,0 +1,522 @@
+//! `rhinoserve install`: turn a fresh server into one that runs Rhino Serve as a service. Safe to
+//! run again: it repairs what is missing and leaves settings, data and a healthy service alone.
+
+use crate::service::{self, Release};
+use crate::sys::{self, BIN, CONFIG_DIR, ENV_FILE, OPT_DIR, SERVICE, Settings, Sys, UNIT, make_dir, same_contents, say, write_file};
+use crate::{serveit, swap};
+use anyhow::{Context, Result, bail};
+use rhinoserve_core::db::Db;
+use std::net::SocketAddr;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(clap::Args, Default)]
+pub struct Args {
+    /// Where the dashboard listens [default: 127.0.0.1:8080, which only this server can reach].
+    #[arg(long)]
+    pub bind: Option<SocketAddr>,
+    /// Where visitors reach your apps [default: 0.0.0.0:80].
+    #[arg(long)]
+    pub proxy_bind: Option<SocketAddr>,
+    /// Also serve the dashboard to visitors of this domain.
+    #[arg(long)]
+    pub dashboard_host: Option<String>,
+    /// Add a swap file of this size, e.g. 2G, if the server has no swap.
+    #[arg(long, value_parser = swap::parse_size)]
+    pub swap: Option<u64>,
+    /// Do not add or offer a swap file.
+    #[arg(long, conflicts_with = "swap")]
+    pub no_swap: bool,
+    /// Move an existing serveit server (the old name) over: data, settings, HTTPS and running apps.
+    #[arg(long)]
+    pub from_serveit: bool,
+    /// Do not ask; answer yes to every question (for scripts).
+    #[arg(long, short)]
+    pub yes: bool,
+}
+
+/// What the global options say about where the data is.
+#[derive(Default)]
+pub struct Data {
+    pub dir: Option<PathBuf>,
+    pub url: Option<String>,
+    pub url_file: Option<PathBuf>,
+}
+
+impl Data {
+    pub fn given(&self) -> bool {
+        self.dir.is_some() || self.url.is_some() || self.url_file.is_some()
+    }
+}
+
+/// `program` is the binary to install: the running one.
+pub fn run(sys: &Sys, args: &Args, data: &Data, program: &Path) -> Result<()> {
+    need_server(sys)?;
+    let _lock = sys::lock(sys)?;
+    let existing = Settings::load(sys)?;
+    if args.from_serveit {
+        check_machine(sys)?;
+        return serveit::move_over(sys, args, program);
+    }
+    let settings = match &existing {
+        Some(s) => s.clone(),
+        None => new_settings(args, data)?,
+    };
+    if serveit::left_behind(sys, &settings.data_dir()) {
+        bail!("this server runs serveit, the old name of Rhino Serve, and has data in {}. Run `rhinoserve install --from-serveit` to move it over with its apps.", serveit::DATA_DIR);
+    }
+    check_data_dir(&settings.data_dir())?;
+    check_machine(sys)?;
+    check_ports(sys, &settings, false)?;
+    swap::offer(sys, args.swap, args.no_swap, args.yes)?;
+    prepare(sys, &settings)?;
+    if existing.is_some() {
+        say(format!("Kept your settings in {ENV_FILE}"));
+        if args.bind.is_some() || args.proxy_bind.is_some() || args.dashboard_host.is_some() || data.given() {
+            say(format!("The addresses, folder or database you just gave were not applied. To change them, edit {ENV_FILE} and run `systemctl restart rhinoserve`."));
+        }
+    }
+    place(sys, &settings, program, args.yes)?;
+    say(summary(sys, &settings)?);
+    Ok(())
+}
+
+/// The commands that change a server need one: root, Linux, systemd.
+pub fn need_server(sys: &Sys) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    if !cfg!(target_os = "linux") {
+        bail!("this command sets up a Linux server; on this computer, try `rhinoserve --dev serve`");
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("this needs root: run it again with sudo");
+    }
+    if !sys.path("/run/systemd/system").is_dir() {
+        bail!("systemd is not running this machine, and Rhino Serve needs it to run your apps (containers usually do not have it)");
+    }
+    Ok(())
+}
+
+// ---- checks ----
+
+/// Stop on what cannot work, warn about what nobody has tried.
+fn check_machine(sys: &Sys) -> Result<()> {
+    let missing: Vec<&str> = ["git", "curl", "tar", "useradd", "systemd-run", "ss"].into_iter().filter(|t| !sys.has(t)).collect();
+    if !missing.is_empty() {
+        bail!("missing on this server: {}. Install with `apt-get update && apt-get install -y git curl tar passwd systemd iproute2`, then run this again", missing.join(", "));
+    }
+    // Apps are locked down with options that older versions ignore without a word.
+    let version = sys.run("systemctl", &["--version"])?;
+    let version: u32 = version.split_whitespace().nth(1).and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0);
+    if version < 247 {
+        bail!("systemd {version} is too old to keep your apps apart from each other; 247 or newer is needed (Debian 12, Ubuntu 24.04 and later have it)");
+    }
+    let os = Settings::parse(&std::fs::read_to_string(sys.path("/etc/os-release")).unwrap_or_default());
+    let (id, release) = (os.get("ID").unwrap_or("unknown"), os.get("VERSION_ID").unwrap_or(""));
+    if !matches!((id, release), ("ubuntu", "24.04" | "26.04") | ("debian", "12" | "13")) {
+        say(format!("Note: {} is not tested. Ubuntu 24.04 and 26.04 and Debian 12 and 13 are. Continuing.", os.get("PRETTY_NAME").unwrap_or(id)));
+    }
+    Ok(())
+}
+
+pub fn check_data_dir(dir: &Path) -> Result<()> {
+    let text = dir.to_str().context("the data directory must be valid UTF-8")?;
+    if !dir.is_absolute() || text.contains(char::is_whitespace) || text.contains(['%', '"', '\\']) || dir.components().any(|c| c == std::path::Component::ParentDir) {
+        bail!("the data directory must be a full path without spaces or special characters, not {text}");
+    }
+    if dir.components().count() < 3 || ["/tmp", "/var/tmp", "/home", "/root", "/run"].iter().any(|p| dir.starts_with(p)) {
+        bail!("the data directory cannot be {text}: apps run sealed off from /tmp, /home, /root and /run. Use {} or a folder of its own on another disk", sys::DEFAULT_DATA_DIR);
+    }
+    Ok(())
+}
+
+/// (port, program) for everything that listens, from `ss -ltnpH`.
+fn listeners(text: &str) -> Vec<(u16, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let port = l.split_whitespace().nth(3)?.rsplit_once(':')?.1.parse().ok()?;
+            let name = l.split_once("((\"").and_then(|(_, r)| r.split('"').next()).unwrap_or("another program");
+            Some((port, name.to_string()))
+        })
+        .collect()
+}
+
+/// Are the ports we need free, or held by ourselves? While moving from serveit, its ports count as ours.
+pub fn check_ports(sys: &Sys, settings: &Settings, moving: bool) -> Result<()> {
+    let listening = listeners(&sys.run("ss", &["-ltnpH"])?);
+    let mut allowed: Vec<&str> = Vec::new();
+    if moving {
+        allowed.push("serveit");
+    }
+    if service::is_active(sys, SERVICE) {
+        allowed.push("rhinoserve");
+    }
+    if service::is_active(sys, "rhinoserve-caddy.service") || (moving && service::is_active(sys, "serveit-caddy.service")) {
+        allowed.push("caddy");
+    }
+    let taken = |port: u16| listening.iter().find(|(p, name)| *p == port && !allowed.contains(&name.as_str())).map(|(_, name)| name.clone());
+    let mut problems = Vec::new();
+    let mut needed = vec![(settings.bind()?.port(), "for its dashboard", "--bind 127.0.0.1:9000")];
+    if let Some(proxy) = settings.proxy_bind()? {
+        needed.push((proxy.port(), "to receive your apps' visitors", "--proxy-bind 0.0.0.0:8000"));
+    }
+    for (port, why, option) in needed {
+        match taken(port).as_deref() {
+            None => {}
+            Some("rhinoserve") => problems.push(format!("Port {port} is used by a rhinoserve that was started by hand. Stop it first; the service takes over its data.")),
+            Some(name) => problems.push(format!("Port {port} is used by {name}, and Rhino Serve needs it {why}. Stop it (for a service: `systemctl disable --now {name}`), or choose another port, for example {option}.")),
+        }
+    }
+    if !problems.is_empty() {
+        bail!("nothing was changed, because:\n  {}", problems.join("\n  "));
+    }
+    if let Some(name) = taken(443) {
+        say(format!("Note: port 443 is used by {name}. That is fine for now, but turning on HTTPS will need it."));
+    }
+    Ok(())
+}
+
+// ---- settings and folders ----
+
+pub fn new_settings(args: &Args, data: &Data) -> Result<Settings> {
+    let mut vars = Vec::new();
+    let mut set = |key: &str, value: Option<String>| vars.extend(value.map(|v| (key.to_string(), v)));
+    set("RHINOSERVE_BIND", Some(args.bind.map_or("127.0.0.1:8080".into(), |a| a.to_string())));
+    set("RHINOSERVE_PROXY_BIND", Some(args.proxy_bind.map_or("0.0.0.0:80".into(), |a| a.to_string())));
+    let host = args.dashboard_host.as_deref().map(rhinoserve_core::util::normalize_domain).transpose().map_err(anyhow::Error::msg)?;
+    set("RHINOSERVE_DASHBOARD_HOST", host);
+    set("RHINOSERVE_DATA_DIR", data.dir.as_ref().map(|d| d.display().to_string()));
+    set("RHINOSERVE_DATABASE_URL", data.url.clone());
+    // The service runs in another folder, so a relative path would not be found.
+    let url_file = data.url_file.as_ref().map(|f| f.canonicalize().with_context(|| format!("reading {}", f.display()))).transpose()?;
+    set("RHINOSERVE_DATABASE_URL_FILE", url_file.map(|f| f.display().to_string()));
+    Ok(Settings(vars))
+}
+
+/// The folders, the settings file and the users of projects that are already there.
+pub fn prepare(sys: &Sys, settings: &Settings) -> Result<()> {
+    // Caddy and the apps run as other users and pass through these; the secrets inside are 0600.
+    make_dir(&sys.path(CONFIG_DIR), 0o755)?;
+    make_dir(&sys.path(OPT_DIR), 0o755)?;
+    write_settings(sys, settings)?;
+    let data = sys.path(settings.data_dir());
+    // An existing one keeps its permissions: running apps go through it, and the server sets them
+    // when it starts.
+    if !data.exists() {
+        make_dir(&data, 0o711)?;
+        say(format!("Created {}", settings.data_dir().display()));
+    }
+    restore_project_users(sys, &settings.data_dir())
+}
+
+/// Write the settings file if there is none. It can hold a database password.
+pub fn write_settings(sys: &Sys, settings: &Settings) -> Result<()> {
+    let file = sys.path(ENV_FILE);
+    if file.exists() {
+        return Ok(std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?);
+    }
+    if settings.0.iter().any(|(k, v)| k.contains(char::is_whitespace) || v.contains(['\n', '\r', '\0'])) {
+        bail!("a setting contains a line break, which the settings file cannot hold");
+    }
+    let text = format!(
+        "# Settings of Rhino Serve. After a change: systemctl restart rhinoserve\n\
+         # `rhinoserve serve --help` lists them all, each with its name for this file.\n{}",
+        settings.lines()
+    );
+    write_file(&file, &text, 0o600)?;
+    say(format!("Wrote the settings to {ENV_FILE}"));
+    Ok(())
+}
+
+/// Projects whose files were kept when Rhino Serve was uninstalled need their users back, and the
+/// same numeric ids, or they could not read their own files. If an id has gone to someone else in
+/// the meantime, the project gets a new one and its files are handed over.
+fn restore_project_users(sys: &Sys, data_dir: &Path) -> Result<()> {
+    let passwd = std::fs::read_to_string(sys.path("/etc/passwd"))?;
+    let group = std::fs::read_to_string(sys.path("/etc/group"))?;
+    let id_taken = |text: &str, id: u32| text.lines().any(|l| l.split(':').nth(2) == Some(&id.to_string()));
+    let Ok(projects) = std::fs::read_dir(sys.path(data_dir).join("projects")) else { return Ok(()) };
+    for entry in projects {
+        let entry = entry?;
+        let Some(id) = entry.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else { continue };
+        let user = rhinoserve_run::systemd::project_user(id);
+        let Ok(owner) = std::fs::symlink_metadata(entry.path().join("home")) else { continue };
+        if rhinoserve_run::systemd::parse_passwd(&passwd, &user).is_some() {
+            continue;
+        }
+        let (uid, gid) = (owner.uid(), owner.gid());
+        let home = data_dir.join("projects").join(id.to_string()).join("home");
+        let home = home.to_string_lossy();
+        let mut args = vec!["--system", "--no-create-home", "--home-dir", &home, "--shell", "/usr/sbin/nologin"];
+        let (uid_text, gid_text) = (uid.to_string(), gid.to_string());
+        if uid == 0 || id_taken(&passwd, uid) || id_taken(&group, gid) {
+            args.extend(["--user-group", &user]);
+            sys.run("useradd", &args)?;
+            // `-h` changes links themselves, and -R does not follow them. Closing the data directory
+            // keeps whoever has the old id now out while this runs; the server opens it again.
+            make_dir(&sys.path(data_dir), 0o700)?;
+            let owners = format!("{user}:{user}");
+            let from = format!("--from={uid}:{gid}");
+            if uid != 0 {
+                sys.run("chown", &["-Rh", &from, &owners, &entry.path().to_string_lossy()])?;
+            } else {
+                sys.run("chown", &["-h", &owners, &entry.path().join("home").to_string_lossy()])?;
+            }
+        } else {
+            sys.run("groupadd", &["--system", "--gid", &gid_text, &user])?;
+            args.extend(["--uid", &uid_text, "--gid", &gid_text, &user]);
+            sys.run("useradd", &args)?;
+        }
+        say(format!("Brought back {user}, the user of project {id}"));
+    }
+    Ok(())
+}
+
+// ---- the program ----
+
+/// Put this program in place and make sure the service runs it.
+fn place(sys: &Sys, settings: &Settings, me: &Path, yes: bool) -> Result<()> {
+    let this = Release::of(sys, me)?;
+    let (bin, unit) = (sys.path(BIN), sys.path(UNIT));
+    let unit_text = std::fs::read_to_string(&unit).ok();
+    if unit_text.is_some() && same_contents(me, &bin) {
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        if unit_text.as_deref() != Some(&this.unit) {
+            write_file(&unit, &this.unit, 0o644)?;
+            sys.run("systemctl", &["daemon-reload"])?;
+            say("Updated the service's unit file");
+        } else if service::is_active(sys, SERVICE) {
+            sys.run("systemctl", &["enable", "--quiet", SERVICE])?;
+            say(format!("Rhino Serve {} is already installed and running; it was not restarted.", this.version));
+            return Ok(());
+        }
+        return service::start(sys, &service::local_url(settings)?).context("Rhino Serve did not start");
+    }
+    service::check_schema(sys, settings, &this, yes)?;
+    service::put_in_place(sys, settings, me, &this, None)
+}
+
+// ---- what to do next ----
+
+/// How the owner gets their first account. The web setup will print its one-time link here instead.
+fn first_sign_in(_settings: &Settings) -> String {
+    "Create your account:\n  sudo rhinoserve init --username admin".to_string()
+}
+
+fn has_user(sys: &Sys, settings: &Settings) -> bool {
+    let db = match (settings.get("RHINOSERVE_DATABASE_URL"), settings.get("RHINOSERVE_DATABASE_URL_FILE")) {
+        (Some(url), _) => Db::connect(url),
+        (None, Some(file)) => crate::database_url(None, Some(Path::new(file))).and_then(|url| Db::connect(&url.unwrap_or_default())),
+        (None, None) => Db::open(&sys.path(settings.data_dir()).join("rhinoserve.db")),
+    };
+    db.and_then(|db| db.user_count()).is_ok_and(|n| n > 0)
+}
+
+/// This server's address as other machines see it, as far as it knows. Sends nothing.
+fn own_address() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("192.0.2.1:9")?;
+            s.local_addr()
+        })
+        .map_or_else(|_| "your-server".into(), |a| a.ip().to_string())
+}
+
+pub fn summary(sys: &Sys, settings: &Settings) -> Result<String> {
+    let bind = settings.bind()?;
+    let port = bind.port();
+    let address = own_address();
+    let dashboard = if bind.ip().is_loopback() {
+        format!(
+            "Dashboard: only this server can open it, because it has no HTTPS yet. From your computer, run\n  ssh -L {port}:127.0.0.1:{port} root@{address}\nand open http://127.0.0.1:{port}"
+        )
+    } else {
+        let host = if bind.ip().is_unspecified() { address } else { bind.ip().to_string() };
+        format!("Dashboard: http://{host}:{port}\nThis address has no HTTPS yet: what you type there, including your password, can be read on the way.")
+    };
+    let first = if has_user(sys, settings) { String::new() } else { format!("\n\n{}", first_sign_in(settings)) };
+    let mut ports: Vec<u16> = settings.proxy_bind()?.map(|a| a.port()).into_iter().chain([443]).collect();
+    if !bind.ip().is_loopback() {
+        ports.push(port);
+    }
+    let rules: String = ports.iter().map(|p| format!("\n  ufw allow {p}/tcp")).collect();
+    Ok(format!(
+        "\nRhino Serve {} is running.\n\n{dashboard}{first}\n\nFirewall: nothing was changed. Visitors need these ports; with ufw:{rules}\nIf your provider has a firewall or security group of its own, open them there too.",
+        env!("CARGO_PKG_VERSION")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Server;
+    use crate::uninstall;
+    use rhinoserve_core::db;
+
+    const DB: &str = "/srv/rhinoserve/rhinoserve.db";
+
+    fn args() -> Args {
+        Args { no_swap: true, ..Default::default() }
+    }
+
+    /// Version 1, whose server creates its database when it starts.
+    fn version_1(s: &Server) -> PathBuf {
+        if !s.exists("/empty.db") {
+            Db::open(&s.path("/empty.db")).unwrap();
+        }
+        s.program("1.0.0", db::schema_versions(), "[ -e $R/srv/rhinoserve/rhinoserve.db ] || cp $R/empty.db $R/srv/rhinoserve/rhinoserve.db")
+    }
+
+    fn restarts(s: &Server) -> usize {
+        s.calls("systemctl").iter().filter(|c| c.starts_with("restart")).count()
+    }
+
+    #[test]
+    fn a_fresh_server_gets_a_running_service_and_running_it_again_changes_nothing() {
+        let s = Server::new();
+        let v1 = version_1(&s);
+        run(&s.sys, &args(), &Data::default(), &v1).unwrap();
+        assert!(s.active(SERVICE) && s.exists("/enabled/rhinoserve.service"));
+        let modes = [BIN, UNIT, CONFIG_DIR, ENV_FILE, OPT_DIR, "/srv/rhinoserve"].map(|p| s.mode(p));
+        assert_eq!(modes, [0o755, 0o644, 0o755, 0o600, 0o755, 0o711]);
+        let settings = Settings::load(&s.sys).unwrap().unwrap();
+        assert_eq!((settings.bind().unwrap().to_string(), settings.proxy_bind().unwrap().unwrap().to_string()), ("127.0.0.1:8080".into(), "0.0.0.0:80".into()));
+
+        // The owner's settings win over options given later, and a healthy service is left alone.
+        s.write(ENV_FILE, "RHINOSERVE_BIND=127.0.0.1:9000\n");
+        s.write("/ss", "LISTEN 0 4096 127.0.0.1:9000 0.0.0.0:* users:((\"rhinoserve\",pid=42,fd=9))\n");
+        let other = Args { bind: Some("0.0.0.0:1234".parse().unwrap()), ..args() };
+        run(&s.sys, &other, &Data::default(), &v1).unwrap();
+        assert_eq!(s.read(ENV_FILE), "RHINOSERVE_BIND=127.0.0.1:9000\n");
+        assert_eq!(s.mode(ENV_FILE), 0o600, "closed again if it was open");
+        assert_eq!(restarts(&s), 1);
+
+        // A stopped service is started, and a changed unit is put right.
+        std::fs::remove_file(s.path("/active/rhinoserve.service")).unwrap();
+        s.write("/ss", "");
+        run(&s.sys, &args(), &Data::default(), &v1).unwrap();
+        s.write(UNIT, "something else");
+        run(&s.sys, &args(), &Data::default(), &v1).unwrap();
+        assert_eq!(restarts(&s), 3);
+        assert!(s.read(UNIT).contains("1.0.0"));
+    }
+
+    #[test]
+    fn a_busy_port_is_explained_before_anything_is_changed() {
+        let s = Server::new();
+        s.write("/ss", "LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"nginx\",pid=7,fd=6),(\"nginx\",pid=8,fd=6))\nLISTEN 0 1 [::]:8080 [::]:* users:((\"rhinoserve\",pid=9,fd=6))\n");
+        let err = run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap_err().to_string();
+        assert!(err.contains("Port 80 is used by nginx") && err.contains("disable --now nginx") && err.contains("--proxy-bind"), "{err}");
+        assert!(err.contains("Port 8080 is used by a rhinoserve that was started by hand"), "{err}");
+        assert!(!s.exists(BIN) && !s.exists(ENV_FILE) && !s.exists("/srv/rhinoserve"));
+        // Another address avoids it.
+        let elsewhere = Args { proxy_bind: Some("0.0.0.0:8000".parse().unwrap()), bind: Some("127.0.0.1:9000".parse().unwrap()), ..args() };
+        run(&s.sys, &elsewhere, &Data::default(), &version_1(&s)).unwrap();
+    }
+
+    #[test]
+    fn a_first_start_that_fails_says_why_and_can_be_repeated() {
+        let s = Server::new();
+        let err = run(&s.sys, &args(), &Data::default(), &s.program("1.0.0", db::schema_versions(), "exit 1")).unwrap_err().to_string();
+        assert!(err.contains("the last thing it logged") && err.contains("run the same command again"), "{err}");
+        assert!(!s.active(SERVICE));
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        assert!(s.active(SERVICE));
+    }
+
+    #[test]
+    fn data_goes_only_where_apps_can_reach_it() {
+        for good in ["/srv/rhinoserve", "/data/apps/rhinoserve", "/mnt/disk"] {
+            assert!(check_data_dir(Path::new(good)).is_ok(), "{good}");
+        }
+        for bad in ["relative/dir", "/srv", "/", "/home/me/data", "/tmp/x", "/root/data", "/srv/has space", "/srv/../etc/x", "/srv/50%"] {
+            assert!(check_data_dir(Path::new(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn serveits_data_is_pointed_out_instead_of_starting_empty() {
+        let s = Server::new();
+        s.write("/srv/serveit/serveit.db", "");
+        let err = run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap_err().to_string();
+        assert!(err.contains("--from-serveit"), "{err}");
+        assert!(!s.exists("/srv/rhinoserve") && !s.exists(ENV_FILE));
+    }
+
+    /// Installed, with an app of project 1 running, Caddy, and its certificates.
+    fn in_use() -> Server {
+        let s = Server::new();
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        Db::open(&s.path(DB)).unwrap().create_user("owner", "hash").unwrap();
+        for file in ["/active/rhinoserve-7.service", "/active/rhinoserve-caddy.service", "/etc/systemd/system/rhinoserve-caddy.service", "/opt/rhinoserve/caddy", "/var/lib/private/rhinoserve-caddy/key", "/srv/rhinoserve/projects/1/home/file", "/srv/rhinoserve/previous/rhinoserve"] {
+            s.write(file, "");
+        }
+        s.write("/etc/passwd", "root:x:0:0::/root:/bin/sh\nsv-1:x:990:990::/srv/rhinoserve/projects/1/home:/x\nsv-2:x:991:991::/home/sv-2:/bin/sh\n");
+        s
+    }
+
+    #[test]
+    fn uninstalling_leaves_only_the_data_and_installing_again_brings_everything_back() {
+        let s = in_use();
+        uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap();
+        for gone in [BIN, UNIT, "/etc/systemd/system/rhinoserve-caddy.service", OPT_DIR, "/srv/rhinoserve/previous", "/active/rhinoserve.service", "/active/rhinoserve-7.service", "/active/rhinoserve-caddy.service"] {
+            assert!(!s.exists(gone), "{gone}");
+        }
+        assert_eq!(s.calls("userdel"), ["sv-1"], "sv-2 has nothing to do with us");
+        assert!(s.exists(DB) && s.exists(ENV_FILE) && s.exists("/var/lib/private/rhinoserve-caddy/key"));
+        assert_eq!(s.mode("/srv/rhinoserve"), 0o700, "the ids of the removed users may go to someone else");
+
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        let me = std::fs::metadata(s.path(DB)).unwrap();
+        assert_eq!(s.calls("groupadd"), [format!("--system --gid {} sv-1", me.gid())], "with the ids its files have");
+        assert!(s.calls("useradd").last().unwrap().ends_with(&format!("--home-dir /srv/rhinoserve/projects/1/home --shell /usr/sbin/nologin --uid {} --gid {} sv-1", me.uid(), me.gid())));
+        assert_eq!(Db::open(&s.path(DB)).unwrap().user_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_project_whose_old_id_was_given_away_gets_a_new_one_and_its_files() {
+        let s = in_use();
+        uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap();
+        let me = std::fs::metadata(s.path(DB)).unwrap();
+        s.write("/etc/passwd", &format!("postgres:x:{}:5::/var/lib/postgresql:/x\n", me.uid()));
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        assert!(s.calls("useradd").last().unwrap().ends_with("--user-group sv-1"));
+        let chown = s.calls("chown");
+        assert!(chown.len() == 1 && chown[0].starts_with(&format!("-Rh --from={}:{} sv-1:sv-1 ", me.uid(), me.gid())), "{chown:?}");
+    }
+
+    #[test]
+    fn deleting_the_data_needs_a_yes_and_only_deletes_what_is_ours() {
+        let s = in_use();
+        let all = uninstall::Args { delete_data: true, yes: false };
+        let err = uninstall::run(&s.sys, &all).unwrap_err().to_string();
+        assert!(err.contains("--yes") && s.exists(DB) && s.active(SERVICE), "{err}");
+        // A settings file that names somebody else's folder.
+        s.write("/var/important/file", "x");
+        s.write(ENV_FILE, "RHINOSERVE_DATA_DIR=/var/important\n");
+        let yes = uninstall::Args { delete_data: true, yes: true };
+        assert!(uninstall::run(&s.sys, &yes).unwrap_err().to_string().contains("does not look like"));
+        assert!(s.exists("/var/important/file") && s.active(SERVICE));
+
+        s.write(ENV_FILE, "");
+        uninstall::run(&s.sys, &yes).unwrap();
+        for gone in ["/srv/rhinoserve", CONFIG_DIR, OPT_DIR, BIN, UNIT, "/var/lib/private/rhinoserve-caddy"] {
+            assert!(!s.exists(gone), "{gone}");
+        }
+        assert!(s.exists("/var/important/file"));
+    }
+
+    #[test]
+    fn what_could_not_be_removed_is_named_and_the_command_stays() {
+        let s = in_use();
+        s.write("/fail/userdel", "");
+        let err = uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap_err().to_string();
+        assert!(err.contains("sv-1") && err.contains("again"), "{err}");
+        assert!(s.exists(BIN) && !s.active("rhinoserve-7.service"));
+        std::fs::remove_file(s.path("/fail/userdel")).unwrap();
+        uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap();
+        assert!(!s.exists(BIN));
+    }
+}

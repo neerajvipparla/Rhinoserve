@@ -367,6 +367,9 @@ pub fn command_overrides(state: &AppState, project: &Project) -> Result<config::
 fn read_config(release: &Path, log: &Path) -> Result<ProjectConfig> {
     let path = release.join("rhinoserve.toml");
     if !path.is_file() {
+        if release.join("serveit.toml").is_file() {
+            append_log(log, "WARNING: this repo has a serveit.toml, which is no longer read, so its settings are NOT applied. Rename it to rhinoserve.toml and deploy again");
+        }
         return Ok(ProjectConfig::default());
     }
     let text = rhinoserve_core::util::read_regular(&path)?;
@@ -606,6 +609,21 @@ mod tests {
         state.db.promote_deploy(project, deploy).unwrap();
         state.proxy.set_upstream(project, Some(Upstream::new(deploy, 1)), None);
         (project, deploy)
+    }
+
+    #[test]
+    fn a_repo_that_still_has_serveit_toml_is_told_to_rename_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(dir.path().join("serveit.toml"), "[app]\nstart = \"./old\"\n").unwrap();
+        assert!(read_config(dir.path(), &log).unwrap().app.start.is_none());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("Rename it to rhinoserve.toml"), "{text}");
+
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(dir.path().join("rhinoserve.toml"), "[app]\nstart = \"./new\"\n").unwrap();
+        assert_eq!(read_config(dir.path(), &log).unwrap().app.start.as_deref(), Some("./new"));
+        assert!(!log.exists(), "nothing to say once it is there");
     }
 
     #[tokio::test]

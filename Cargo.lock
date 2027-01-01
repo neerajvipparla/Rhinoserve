@@ -1171,6 +1171,8 @@ dependencies = [
  "rhinoserve-run",
  "rhinoserve-web",
  "rpassword",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
