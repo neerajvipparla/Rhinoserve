@@ -345,9 +345,11 @@ fn settings(v: &View) -> Markup {
     };
     html! {
         (card(Some("Folders to keep"), Some("Folders inside the project that survive every deploy and rollback, such as uploads or a SQLite database."), form("keep", html! {
-            @for what in &v.left_behind { (alert("", what)) }
-            @if let (Some(release), true) = (&v.release, v.left_behind.is_empty()) {
-                (alert("", &format!("Does the app store files in such a folder already? They are not copied into the kept one. They stay with the current release, in {release}, and are deleted with it once {KEEP_RELEASES} newer ones have gone live. Copy what you need before that")))
+            div style="overflow-wrap:anywhere" { // long paths
+                @for what in &v.left_behind { (alert("", what)) }
+                @if let (Some(release), true) = (&v.release, v.left_behind.is_empty()) {
+                    (alert("", &format!("Does the app store files in such a folder already? They are not copied into the kept one. They stay with the current release, in {release}, and are deleted with it once {KEEP_RELEASES} newer ones have gone live. Copy what you need before that")))
+                }
             }
             div.field { label for="bk" { "Folders, one per line" }
                 textarea #bk name="keep" rows="3" spellcheck="false" placeholder="uploads" { (set.keep.join("\n")) }
