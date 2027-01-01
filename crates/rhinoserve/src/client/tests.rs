@@ -1,0 +1,79 @@
+use super::output::{clean, json_line, line};
+use super::*;
+
+#[test]
+fn nothing_from_a_server_can_steer_the_terminal_but_colours_can_stay() {
+    let hostile = "a\u{1b}[31mred\u{1b}[0m\u{1b}[2J\u{1b}]0;title\u{7}b\u{9b}2Jc\u{8}\u{202e}d\r\ne\rf\u{1b}";
+    assert_eq!(clean(hostile, false), "aredb2Jcd\ne\nf");
+    assert_eq!(clean(hostile, true), "a\u{1b}[31mred\u{1b}[0mb2Jcd\ne\nf");
+    assert_eq!(line("x\ny\tz\u{1b}[?25l"), "x y z");
+    let json = json_line(&serde_json::json!({ "e": "\u{1b}\u{9b}\u{7f}\u{202e}é" }));
+    assert_eq!(json, "{\"e\":\"\\u001b\\u009b\\u007f\\u202eé\"}\n");
+}
+
+#[test]
+fn the_token_is_saved_for_its_owner_only_and_a_loose_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("deep/cli.json");
+    let saved = Saved { url: "https://a.example".into(), token: "rhs_secret".into(), allow_http: false };
+    save(&file, &saved).unwrap();
+    save(&file, &saved).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "nothing left beside it");
+    assert_eq!(load(&file).unwrap().unwrap().token, "rhs_secret");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(load(&file).err().unwrap().message.contains("chmod 600"));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&file, r#"{"token": "rhs_secret""#).unwrap();
+    assert!(!load(&file).err().unwrap().message.contains("rhs_secret"));
+}
+
+#[test]
+fn a_token_among_the_arguments_is_noticed() {
+    assert!(has_token(&format!("rhs_{}", "a1".repeat(32))));
+    assert!(has_token(&format!("--token=rhs_{}", "f".repeat(64))));
+    assert!(!has_token("rhs_folder/file"));
+    assert!(!has_token("my-project"));
+}
+
+#[test]
+fn addresses_are_https_unless_said_otherwise_and_carry_no_login() {
+    let a = Address::parse("Deploy.Example.com/").unwrap();
+    assert_eq!((a.tls, a.port, a.url.as_str()), (true, 443, "https://deploy.example.com"));
+    let b = Address::parse("http://[::1]:8080").unwrap();
+    assert_eq!((b.tls, b.host.as_str(), b.port), (false, "::1", 8080));
+    for bad in ["ftp://x", "https://user:pass@x", "https://x/path", "https://x?q=1", "https://", ""] {
+        assert!(Address::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn plain_http_goes_only_to_this_computer_unless_allowed() {
+    // 192.0.2.1 is reserved for documentation: nothing is sent anywhere.
+    let mut server = Server::new(Address::parse("http://192.0.2.1:9").unwrap(), "rhs_x", false).unwrap();
+    let refused = server.get("/api/v1/projects").await.unwrap_err();
+    assert!(refused.message.contains("plain HTTP") && refused.exit == USAGE, "{}", refused.message);
+    assert!(Server::new(Address::parse("https://a").unwrap(), "hunter2", false).is_err());
+}
+
+#[test]
+fn only_live_counts_as_a_deploy_that_worked() {
+    let of = |status: &str, error: Option<&str>| outcome(&json!({ "project_id": 1, "status": status, "error": error }), 1, 9, "p").map_err(|f| f.exit);
+    assert_eq!(of("live", None), Ok(()));
+    assert_eq!(of("failed", Some("x")), Err(DEPLOY_FAILED));
+    assert_eq!(of("stopped", Some("x")), Err(DEPLOY_FAILED));
+    assert_eq!(of("stopped", None), Err(REPLACED));
+    assert_eq!(of("cancelled", None), Err(REPLACED));
+    assert_eq!(of("superseded", None), Err(REPLACED));
+    assert_eq!(of("building", None), Err(UNKNOWN));
+    // The number was given to another project's deploy.
+    assert_eq!(outcome(&json!({ "project_id": 2, "status": "live" }), 1, 9, "p").map_err(|f| f.exit), Err(UNKNOWN));
+}
+
+#[test]
+fn the_same_repository_is_recognised_however_its_address_is_written() {
+    for url in ["git@github.com:me/app.git", "https://github.com/me/app", "ssh://git@github.com/me/app.git/", "https://x:y@github.com/me/app.git"] {
+        assert_eq!(repository(url), "github.com/me/app", "{url}");
+    }
+    assert_ne!(repository("/srv/a"), repository("/srv/b"));
+}

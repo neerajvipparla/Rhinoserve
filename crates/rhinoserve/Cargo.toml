@@ -8,16 +8,25 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive", "env"] }
+futures-util = "0.3.34"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 libc = "0.2.191"
 rpassword = "7.5.4"
 rhinoserve-core = { version = "0.1.0", path = "../rhinoserve-core" }
 rhinoserve-proxy = { version = "0.1.0", path = "../rhinoserve-proxy" }
 rhinoserve-run = { version = "0.1.0", path = "../rhinoserve-run" }
 rhinoserve-web = { version = "0.1.0", path = "../rhinoserve-web" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.158"
 sha2 = "0.10"
+tar = { version = "0.4.47", default-features = false }
 tokio = { version = "1.54.0", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
