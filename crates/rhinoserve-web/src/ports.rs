@@ -101,15 +101,23 @@ fn start(state: &AppState, project: i64, addr: SocketAddr, socket: Arc<TcpListen
 /// This and [`change`] run in a task of their own, so they are finished even if whoever asked has
 /// closed the page: half a change could leave a wanted port closed, or a failed setting saved.
 pub async fn sync(state: &AppState) -> Vec<(i64, String)> {
-    let state = state.clone();
+    let ours = state.clone();
     let work = async move {
-        let _one_at_a_time = state.public_ports.changing.lock().await;
-        sync_locked(&state).await.unwrap_or_else(|e| {
+        let _one_at_a_time = ours.public_ports.changing.lock().await;
+        sync_locked(&ours).await.unwrap_or_else(|e| {
             tracing::error!("reading public ports: {e:#}");
             Vec::new()
         })
     };
-    tokio::spawn(work).await.unwrap_or_default()
+    tokio::spawn(work).await.unwrap_or_else(|crash| after_crash(state, &crash))
+}
+
+/// What [`sync`] says if it crashed half way: every wanted port that did not get opened.
+fn after_crash(state: &AppState, crash: &tokio::task::JoinError) -> Vec<(i64, String)> {
+    tracing::error!("opening and closing public ports: {crash}");
+    let wanted = state.db.public_ports().unwrap_or_default();
+    let missing = wanted.into_iter().filter(|(project, port)| !state.public_ports.is_open(*port, *project));
+    missing.map(|(project, port)| (project, format!("port {port} was not opened: {crash}"))).collect()
 }
 
 /// Give a project this public port, or none, and open or close it. If that fails the old setting
@@ -398,6 +406,20 @@ mod tests {
         assert_eq!(state.db.get_project(a).unwrap().unwrap().public_port, Some(two));
         assert!(state.public_ports.is_open(two, a) && !state.public_ports.is_open(two, b));
         assert_eq!(state.public_ports.open(), vec![two]);
+    }
+
+    #[tokio::test]
+    async fn a_crash_while_opening_ports_is_not_called_a_success() {
+        let state = state_with_proxy().await;
+        let (a, b) = (state.db.create_project("a", "/r", "main").unwrap(), state.db.create_project("b", "/r", "main").unwrap());
+        let (open, missing) = (test_port(), test_port());
+        change(&state, a, Some(open)).await.unwrap();
+        state.db.set_public_port(b, Some(missing)).unwrap();
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let errors = after_crash(&state, &task.await.unwrap_err());
+        assert_eq!(errors.len(), 1, "a's port is open: {errors:?}");
+        assert!(errors[0].0 == b && errors[0].1.contains(&format!("port {missing} was not opened")), "{errors:?}");
     }
 
     #[tokio::test]
