@@ -152,7 +152,7 @@ async fn sync_locked(state: &AppState) -> anyhow::Result<Vec<(i64, String)>> {
     ports.failed().retain(|project, _| wanted.iter().any(|(p, _)| p == project));
 
     let Some(proxy_bind) = state.opts.proxy_bind else {
-        let msg = "the proxy is off; start rhinoserve with --proxy-bind to use public ports".to_string();
+        let msg = "the proxy is off; start Rhino Serve with --proxy-bind to use public ports".to_string();
         let errors: Vec<_> = wanted.iter().map(|(project, _)| (*project, msg.clone())).collect();
         ports.failed().extend(errors.iter().cloned());
         return Ok(errors);

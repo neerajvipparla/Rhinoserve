@@ -107,6 +107,37 @@ pub async fn public_ip() -> Option<IpAddr> {
     body.lines().find_map(|l| l.strip_prefix("ip=")).and_then(|ip| ip.trim().parse().ok())
 }
 
+/// Address ranges that are not out on the internet: private networks, this machine, cloud services
+/// such as `169.254.169.254`, multicast, and ranges kept for examples and tests.
+const NOT_PUBLIC: &[&str] = &[
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
+    // Azure's own services, on an address that looks public.
+    "168.63.129.16/32",
+    // In IPv6 everything outside 2000::/3 is refused as well. These are inside it: documentation, and
+    // two ways of wrapping an IPv4 address.
+    "2001::/32", "2001:db8::/32", "2002::/16", "3fff::/20",
+];
+
+/// Whether an address is another machine out on the internet.
+pub fn is_public(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let in_range = |range: &str| Cidr::parse(range).is_ok_and(|c| c.contains(ip));
+    (ip.is_ipv4() || in_range("2000::/3"))
+        && !NOT_PUBLIC.iter().any(|range| in_range(range))
+        // Only an address of this machine's own can be bound.
+        && std::net::UdpSocket::bind((ip, 0)).is_err()
+}
+
+/// The address this machine reaches the internet from, if it is a public one. Sends nothing. Behind
+/// a cloud provider's address translation it is not, and then nobody here knows the public one.
+pub fn own_public_address() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!NOT_PUBLIC.iter().any(|range| Cidr::parse(range).is_ok_and(|c| c.contains(ip)))).then_some(ip)
+}
+
 // ---- DNS ----
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,6 +362,21 @@ pub fn diagnose(domain: &str, dns: &Dns, https: &Probe, http: &Probe, https_on: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_other_machines_on_the_internet_are_public() {
+        for ip in ["1.1.1.1", "172.15.0.1", "172.32.0.1", "100.63.0.1", "2606:4700::1111", "2a05:d018::1"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1", "127.9.9.9", "0.0.0.0", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.100.100.200",
+            "192.0.0.192", "168.63.129.16", "198.18.0.1", "203.0.113.9", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+            "::", "::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "fd00:ec2::254", "fe80::1", "ff02::1", "64:ff9b::a9fe:a9fe", "2002:7f00:1::", "2001:db8::1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(NOT_PUBLIC.iter().all(|range| Cidr::parse(range).is_ok()));
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()

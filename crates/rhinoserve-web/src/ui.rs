@@ -4,6 +4,7 @@
 
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use rhinoserve_core::auth::sha256_hex;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 pub const CSS: &str = include_str!("ui.css");
@@ -13,6 +14,49 @@ pub const CSS: &str = include_str!("ui.css");
 pub fn css_version() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
     V.get_or_init(|| sha256_hex(CSS)[..10].to_string())
+}
+
+/// How the browser that gets this page is connected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Https,
+    /// To its own machine: through an SSH tunnel, or because it runs here.
+    Local,
+    /// Over plain HTTP from elsewhere. Anyone on the way can read and change what is sent. With where
+    /// the dashboard listens, to say how to reach it through SSH.
+    Open(SocketAddr),
+}
+
+tokio::task_local! {
+    /// Set for every request, so that no page that asks for a secret can forget the warning.
+    pub static LINK: Link;
+}
+
+/// The command that carries the dashboard over SSH to the same port on the owner's computer.
+pub fn ssh_tunnel(bind: SocketAddr, server: &str) -> String {
+    let ip = if bind.ip().is_unspecified() { IpAddr::from([127, 0, 0, 1]) } else { bind.ip() };
+    format!("ssh -L {0}:{1} root@{server}", bind.port(), SocketAddr::new(ip, bind.port()))
+}
+
+pub fn link() -> Link {
+    LINK.try_with(|l| *l).unwrap_or(Link::Local)
+}
+
+/// On a page where something secret is typed, if it would travel in the open.
+fn open_link_warning(body: &str) -> Markup {
+    let asks = body.contains("type=\"password\"") || body.contains("data-secret");
+    html! {
+        @if let (true, Link::Open(bind)) = (asks, link()) {
+            div.container style="margin-bottom:16px" { div.alert.destructive role="alert" {
+                (icon("alert"))
+                div.alert-body {
+                    strong { "This connection is not encrypted." }
+                    " Anyone between you and the server can read what you type here, passwords included. Safer: open the dashboard through SSH. On your own computer run "
+                    code { (ssh_tunnel(bind, "<this server>")) } " and open " code { "http://localhost:" (bind.port()) } "."
+                }
+            } }
+        }
+    }
 }
 
 /// Which top-bar link is highlighted.
@@ -60,7 +104,7 @@ pub fn icon(name: &str) -> Markup {
 pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: Markup) -> Markup {
     let link = |href: &'static str, label: &'static str, ic: &'static str, nav: Nav| {
         html! {
-            a href=(href) aria-current=[(active == nav).then_some("page")] { (icon(ic)) span { (label) } }
+            a href=(href) aria-current=[(active == nav).then_some("page")] title=(label) { (icon(ic)) span.label { (label) } }
         }
     };
     html! {
@@ -78,9 +122,9 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
             body {
                 header.topbar {
                     div.container {
-                        a.brand href="/" { (icon("logo")) "Rhino Serve" }
+                        a.brand href="/" { (icon("logo")) span.label { "Rhino Serve" } }
                         @if user.is_some() {
-                            nav.nav {
+                            nav.nav aria-label="Main" {
                                 (link("/", "Projects", "box", Nav::Projects))
                                 (link("/alerts", "Alerts", "bell", Nav::Alerts))
                                 (link("/system", "System", "activity", Nav::System))
@@ -91,15 +135,15 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
                         span.grow {}
                         @if let Some(user) = user {
                             div.user {
-                                a.btn.ghost.sm href="/account" title="Your account" { (user) }
+                                a.btn.ghost.sm.name href="/account" title="Your account" { (user) }
                                 form method="post" action="/logout" {
-                                    button.btn.ghost.sm type="submit" { (icon("out")) "Sign out" }
+                                    button.btn.ghost.sm type="submit" { (icon("out")) span.label { "Sign out" } }
                                 }
                             }
                         }
                     }
                 }
-                main { div.container { (body) } }
+                main { (open_link_warning(&body.0)) div.container { (body) } }
             }
         }
     }
@@ -175,12 +219,27 @@ pub fn status_badge(status: &str) -> Markup {
     }
 }
 
+/// A message as a sentence. Many of them are also printed after "error: " on the command line, so
+/// they start in lower case there. Something that is a name or an output is left as it is.
+pub(crate) fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let first = text.split(' ').next().unwrap_or("");
+    let mut out = text.to_string();
+    if !first.is_empty() && first.chars().all(|c| c.is_ascii_lowercase() || matches!(c, ',' | '\'')) {
+        out[..1].make_ascii_uppercase();
+    }
+    if !text.ends_with(['.', '!', '?', ':', '…', ')', '`', '"']) {
+        out.push('.');
+    }
+    out
+}
+
 /// `kind`: `destructive`, `success` or `` (neutral).
 pub fn alert(kind: &str, text: &str) -> Markup {
     html! {
         div class=(format!("alert {kind}")) role="alert" {
             (icon(if kind == "success" { "check" } else { "alert" }))
-            div.alert-body { (text) }
+            div.alert-body { (sentence(text)) }
         }
     }
 }
@@ -302,6 +361,20 @@ mod tests {
         assert!(html.contains(r#"rel="icon""#) && html.contains("<title>Alerts · Rhino Serve</title>"));
         let signed_out = page("Sign in", None, Nav::None, false, html! {}).into_string();
         assert!(!signed_out.contains("Sign out") && !signed_out.contains(r#"class="nav""#));
+    }
+
+    #[test]
+    fn messages_read_as_sentences_and_names_stay_as_they_are() {
+        for (text, shown) in [
+            ("the port is taken", "The port is taken."),
+            ("`a.b` is taken. Pick another", "`a.b` is taken. Pick another."),
+            ("npm: command not found", "npm: command not found."),
+            ("my-app is down", "my-app is down."),
+            ("Done.", "Done."),
+            ("", "."),
+        ] {
+            assert_eq!(sentence(text), shown);
+        }
     }
 
     #[test]

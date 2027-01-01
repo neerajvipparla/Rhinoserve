@@ -11,14 +11,14 @@ use rhinoserve_core::{auth, util};
 use std::net::SocketAddr;
 use tower::ServiceExt;
 
-const PASSWORD: &str = "correct horse";
+pub(crate) const PASSWORD: &str = "correct horse";
 
 /// A request to the dashboard. Comes straight from `ip`, unless that is an X-Forwarded-For.
 #[derive(Clone)]
 pub(crate) struct Client {
-    state: AppState,
-    peer: String,
-    headers: Vec<(String, String)>,
+    pub(crate) state: AppState,
+    pub(crate) peer: String,
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 impl Client {
@@ -26,12 +26,12 @@ impl Client {
         Self { state: state.clone(), peer: peer.into(), headers: vec![("host".into(), "box.example".into())] }
     }
 
-    fn with(mut self, name: &str, value: &str) -> Self {
+    pub(crate) fn with(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.into(), value.into()));
         self
     }
 
-    async fn send(&self, method: &str, path: &str, form: &str) -> Response {
+    pub(crate) async fn send(&self, method: &str, path: &str, form: &str) -> Response {
         let mut req = Request::builder().method(method).uri(path).header("content-type", "application/x-www-form-urlencoded");
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -50,7 +50,7 @@ impl Client {
         self.send("POST", path, form).await
     }
 
-    async fn sign_in(&self, name: &str, password: &str) -> Response {
+    pub(crate) async fn sign_in(&self, name: &str, password: &str) -> Response {
         self.post("/login", &format!("username={name}&password={}", password.replace(' ', "+"))).await
     }
 
@@ -63,7 +63,7 @@ impl Client {
 }
 
 /// `rhinoserve_session=...` from a response, if it set one.
-fn session(res: &Response) -> Option<String> {
+pub(crate) fn session(res: &Response) -> Option<String> {
     let cookie = res.headers().get("set-cookie")?.to_str().unwrap();
     Some(cookie.split(';').next().unwrap().to_string())
 }
@@ -72,7 +72,7 @@ pub(crate) async fn text(res: Response) -> String {
     String::from_utf8(to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
 }
 
-fn location(res: &Response) -> &str {
+pub(crate) fn location(res: &Response) -> &str {
     res.headers().get("location").map_or("", |l| l.to_str().unwrap())
 }
 
@@ -106,7 +106,7 @@ impl App {
 }
 
 /// The lines of the page's `pre`: recovery codes, or a token.
-fn shown_once(page: &str) -> Vec<String> {
+pub(crate) fn shown_once(page: &str) -> Vec<String> {
     let (_, rest) = page.split_once("<pre class=\"log\">").expect("something to copy");
     rest.split("</pre>").next().unwrap().lines().map(str::to_string).filter(|l| !l.is_empty()).collect()
 }
@@ -142,6 +142,7 @@ const PUBLIC: &[&str] = &[
     "/healthz",               // says "ok"
     "/login",                 // the way in
     "/login/code",            // the way in, with proof that the password was right
+    "/setup",                 // makes the first account, for whoever has the one-time link; see setup_tests.rs
     "/logout",                // ends the session it is sent with, if any
     "/static/app.css",        // the stylesheet
     "/hooks/github/{id}",     // signed with the project's webhook secret

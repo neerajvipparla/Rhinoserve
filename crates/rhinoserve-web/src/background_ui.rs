@@ -90,7 +90,7 @@ pub async fn save(
     match checked {
         Ok(set) => settings.set = set,
         // With what was typed, so that it can be corrected.
-        Err(why) => return Ok(html_status(StatusCode::BAD_REQUEST, render(&state, &user, &p, &settings, Some(&format!("Not saved. {why}.")), None).await?)),
+        Err(why) => return Ok(html_status(StatusCode::BAD_REQUEST, render(&state, &user, &p, &settings, Some(&format!("Not saved. {why}")), None).await?)),
     }
     state.db.set_background(id, &settings)?;
     // Names, never commands: those can hold a token.
@@ -169,7 +169,7 @@ pub async fn run_job(State(state): State<AppState>, AuthUser(user): AuthUser, Cl
 async fn done(state: &AppState, user: &User, p: &Project, result: anyhow::Result<()>) -> Res {
     match result {
         Ok(()) => Ok(Redirect::to(&format!("/projects/{}/background", p.id)).into_response()),
-        Err(e) => Ok(html_status(StatusCode::BAD_REQUEST, render(state, user, p, &p.background, Some(&format!("{e:#}.")), None).await?)),
+        Err(e) => Ok(html_status(StatusCode::BAD_REQUEST, render(state, user, p, &p.background, Some(&format!("{e:#}")), None).await?)),
     }
 }
 
@@ -319,7 +319,7 @@ fn folders(v: &View) -> Markup {
                 td { @if folder.in_use { "yes" } @else { "no" } }
                 td.num { @if !folder.in_use {
                     form method="post" action=(format!("/projects/{}/folders/delete", v.project.id))
-                        onsubmit="return confirm('Delete this folder and every file in it? This cannot be undone. If you go back to a release that used it, it will be empty.')" {
+                        data-confirm=(format!("Delete {} and every file in it? This cannot be undone. If you go back to a version that used it, it will be empty.", folder.path)) onsubmit="return confirm(this.dataset.confirm)" {
                         input type="hidden" name="name" value=(folder.path);
                         button.btn.destructive.sm type="submit" { (icon("trash")) "Delete files" }
                     }

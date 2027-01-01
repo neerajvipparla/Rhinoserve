@@ -60,6 +60,11 @@ impl Db {
         self.1.as_deref()
     }
 
+    /// The secret key as text to keep somewhere safe. `None` before [`Db::unlock`].
+    pub fn recovery_key(&self) -> Option<String> {
+        self.key().map(SecretKey::to_recovery_key)
+    }
+
     /// Where the data lives, for display: never includes a password.
     pub fn describe(&self) -> String {
         match &*self.0 {
