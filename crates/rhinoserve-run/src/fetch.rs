@@ -20,7 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// What to do, as JSON.
@@ -48,7 +48,7 @@ pub enum Task {
     Unpack,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Repo {
     pub url: String,
     pub branch: String,
@@ -117,6 +117,27 @@ pub fn read_report(dir: &Path) -> Result<Report> {
 pub fn main(dir: &Path) -> Result<()> {
     let key = std::env::var_os("CREDENTIALS_DIRECTORY").map(|d| PathBuf::from(d).join("key")).filter(|k| k.exists());
     work(dir, key.as_deref(), &mut std::io::stdout(), &AtomicBool::new(false))
+}
+
+/// [`work`] on a thread of this process. Dropping it ends the work soon after.
+pub async fn on_a_thread(step: crate::FetchStep) -> Result<()> {
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = StopOnDrop(Arc::default());
+    let stopped = stop.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut log = OpenOptions::new().create(true).append(true).open(&step.log)?;
+        let key = step.key.map(|key| (step.dir.join("key"), key));
+        if let Some((path, key)) = &key {
+            crate::exec::write_private(path, key.as_bytes())?;
+        }
+        work(&step.dir, key.as_ref().map(|(path, _)| path.as_path()), &mut log, &stopped)
+    })
+    .await?
 }
 
 /// Do the job in `dir`. An error means that there is no report. Setting `stop` ends it early.
@@ -305,7 +326,7 @@ impl Worker<'_> {
             &path,
             format!(
                 "BatchMode yes\nConnectTimeout 20\nServerAliveInterval 15\nServerAliveCountMax 4\n\
-                 StrictHostKeyChecking {strict}\nUserKnownHostsFile {hosts}\nHashKnownHosts no\nUpdateHostKeys no\n\
+                 StrictHostKeyChecking {strict}\nUserKnownHostsFile {hosts}\nHashKnownHosts no\nUpdateHostKeys no\nCheckHostIP no\n\
                  ForwardAgent no\nForwardX11 no\nPermitLocalCommand no\nControlMaster no\nControlPath none\n{rest}"
             ),
         )?;

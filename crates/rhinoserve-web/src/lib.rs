@@ -18,9 +18,11 @@ pub mod poller;
 pub mod ports;
 pub mod previews;
 pub mod routes;
+pub mod sources;
 pub mod state;
 pub mod tokens;
 pub mod ui;
+pub mod uploads;
 pub mod views;
 
 use anyhow::{Context, Result};

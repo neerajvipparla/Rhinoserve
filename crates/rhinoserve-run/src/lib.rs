@@ -153,8 +153,13 @@ pub trait Runner: Send + Sync {
     /// Dropping the future does not stop the command there: call [`stop_build`](Self::stop_build).
     async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd>;
 
-    /// Run `rhinoserve fetch-worker` and wait for it, like [`run_build_step`](Self::run_build_step).
-    async fn run_fetch(&self, step: FetchStep) -> Result<StepEnd>;
+    /// Fetch or unpack something (see [`fetch`]) and wait for it. This does it on a thread, with our
+    /// own rights, for dev mode, where there is nobody to keep anything from. Under systemd it is a
+    /// unit like a build step, and has to be stopped like one.
+    async fn run_fetch(&self, step: FetchStep) -> Result<StepEnd> {
+        fetch::on_a_thread(step).await?;
+        Ok(StepEnd::Success)
+    }
 
     /// Stop a deploy's fetch or build step, if one is running, with everything it started. An error
     /// means that it may still be running.

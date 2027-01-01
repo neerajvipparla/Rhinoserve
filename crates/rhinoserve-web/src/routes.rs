@@ -82,6 +82,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/projects", get(api_projects))
         .route("/api/v1/projects/{id}", get(api_project))
         .route("/api/v1/projects/{id}/deploy", post(api_trigger))
+        // It counts for itself, and never holds more than a piece in memory.
+        .route("/api/v1/projects/{id}/upload", post(crate::uploads::upload).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/deploys/{id}", get(api_deploy))
         .route("/projects/{id}/logs", get(app_log_page))
         .route("/projects/{id}/logs/stream", get(app_log_stream))
