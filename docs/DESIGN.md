@@ -818,4 +818,4 @@ Where the code differs from, or narrows, the design above:
 4. **Triggers (done):** GitHub webhook + polling, branch auto-deploy, previews.
 5. **Observability (done):** log streaming, metrics, uptime, alerts, audit log.
 6. **TLS + hardening:** ACME, encrypted variables, rate limits, `rhinoserve install` (unit + user + dirs).
-7. **Later:** workers/cron, Python stack, multi-server agent mode, services.
+7. **Later:** Python stack, multi-server agent mode, services.

@@ -887,6 +887,8 @@ pub async fn reconcile(state: &AppState) {
                 Ok(port) => {
                     tracing::info!("relaunched {} (deploy {deploy_id}) on port {port}", project.name);
                     background::sync_workers(&state, project.id, deploy_id).await;
+                    // A deploy that was cut short may have left room for two.
+                    state.runner.fit_memory(project.id).await;
                 }
                 Err(e) => {
                     tracing::error!("relaunching {}: {e:#}", project.name);
@@ -1208,6 +1210,8 @@ pub(crate) mod tests {
         pub processes: std::sync::Mutex<Vec<String>>,
         pub processes_stay: std::sync::Mutex<bool>,
         pub apps_are_fine: std::sync::Mutex<bool>,
+        /// Projects whose memory limit was worked out again.
+        pub fitted: std::sync::Mutex<Vec<i64>>,
     }
 
     #[async_trait::async_trait]
@@ -1251,6 +1255,9 @@ pub(crate) mod tests {
             }
             self.processes.lock().unwrap().extend(names.iter().map(|n| format!("stop {n}")));
             self.dev.stop_processes(names).await
+        }
+        async fn fit_memory(&self, project: i64) {
+            self.fitted.lock().unwrap().push(project);
         }
         async fn stop_other_processes(&self, keep: &[String]) -> Result<()> {
             self.processes.lock().unwrap().push(format!("keep {}", keep.join(" ")));

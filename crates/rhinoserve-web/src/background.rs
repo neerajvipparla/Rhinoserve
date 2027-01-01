@@ -348,6 +348,7 @@ mod tests {
         assert_eq!(runner.processes.lock().unwrap()[0], format!("keep job-{a}-{run}-nightly worker-{a}-{d}-queue"));
         until("its worker runs", || runner.processes.lock().unwrap().contains(&format!("start worker-{a}-{d}-queue"))).await;
         assert!(!runner.processes.lock().unwrap().iter().any(|e| e.contains(&format!("start worker-{stopped}"))));
+        until("a limit from a deploy that was cut short is put right", || *runner.fitted.lock().unwrap() == [a]).await;
         runner.stop_all().await;
     }
 
