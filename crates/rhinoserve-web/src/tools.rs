@@ -427,8 +427,9 @@ impl Job<'_> {
         }
         append_log(self.log, &format!("Node.js {version} needs the system library libatomic1; installing it with apt-get"));
         // In a unit of its own: a deploy that is cancelled must not end a package installation halfway.
-        // Another one may be going on, such as the updates a new server starts with.
-        let script = "apt-get -q -o DPkg::Lock::Timeout=300 update && apt-get -q -y -o DPkg::Lock::Timeout=300 install --no-install-recommends libatomic1";
+        // Another one may be going on, such as the updates a new server starts with. One broken package
+        // source makes `update` fail, and this package rarely comes from that one.
+        let script = "apt-get -q -o DPkg::Lock::Timeout=300 update; apt-get -q -y -o DPkg::Lock::Timeout=300 install --no-install-recommends libatomic1";
         let mut apt = Command::new("systemd-run");
         apt.args(["--quiet", "--wait", "--collect", "--unit=rhinoserve-apt-libatomic1", "-p", "Environment=DEBIAN_FRONTEND=noninteractive", "-p"])
             .arg(format!("StandardOutput=append:{}", self.log.display()))

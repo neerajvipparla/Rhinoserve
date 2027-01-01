@@ -532,7 +532,7 @@ async fn output_of(mut cmd: Command, program: &str) -> Result<Output> {
 
 async fn run_build_unit(deploy: i64, args: &[String], env_file: &Path, timeout: Duration) -> Result<StepEnd> {
     let end = run_to_end(&build_unit_name(deploy), args, timeout).await;
-    let _ = std::fs::remove_file(&env_file);
+    let _ = std::fs::remove_file(env_file);
     if !matches!(end, Ok(StepEnd::Success)) && machine_is_stopping().await {
         // Not the build's fault, and the next one would end the same way. Rhino Serve is about to be
         // told to stop as well; the next start sorts it out.
