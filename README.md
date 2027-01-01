@@ -1,8 +1,8 @@
-# serveit
+# Rhino Serve
 
 **Docker-free deploys and a dashboard for your backends, in one Rust binary.**
 
-Point serveit at a git repo, push, and the app is built on your server, health-checked, and swapped
+Point Rhino Serve at a git repo, push, and the app is built on your server, health-checked, and swapped
 in with zero downtime. No containers, no Kubernetes, no external services: just `git`, systemd and
 a SQLite file (or your own PostgreSQL).
 
@@ -16,8 +16,8 @@ a SQLite file (or your own PostgreSQL).
 
 > **Status: pre-1.0, milestones 1 to 5 of [the roadmap](#roadmap) are done.** Read this before exposing it to the internet:
 >
-> - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of serveit, and only then pass `--secure-cookies`.
-> - **Secrets are stored in plaintext** in serveit's database (project variables, webhook secrets, Doppler tokens). Encryption at rest is milestone 6.
+> - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of Rhino Serve, and only then pass `--secure-cookies`.
+> - **Secrets are stored in plaintext** in Rhino Serve's database (project variables, webhook secrets, Doppler tokens). Encryption at rest is milestone 6.
 > - **Apps may bind `0.0.0.0`**, so block their ports at your firewall; only the proxy's ports need to be public.
 > - Only public repos and repos reachable with an SSH key in the agent work. There are no per-project deploy keys yet.
 
@@ -51,19 +51,19 @@ swap with no rebuild.
 ## Quickstart (local, dev mode)
 
 ```sh
-git clone https://github.com/neerajvipparla/serveit.git
-cd serveit
+git clone https://github.com/neerajvipparla/rhinoserve.git
+cd rhinoserve
 cargo build --release
 
-# Create the admin user (password: 8+ characters). Data lives in ./.serveit in dev mode.
-printf 'correct-horse\n' | target/release/serveit --dev init --username admin --password-stdin
+# Create the admin user (password: 8+ characters). Data lives in ./.rhinoserve in dev mode.
+printf 'correct-horse\n' | target/release/rhinoserve --dev init --username admin --password-stdin
 
 # Run the dashboard on :8080 and the app proxy on :8081
-target/release/serveit --dev serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:8081
+target/release/rhinoserve --dev serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:8081
 ```
 
 Open <http://127.0.0.1:8080>, sign in, and choose **New project**. Give it a repo URL or a local git
-folder (the form suggests repos found under your home directory) and a production branch. serveit
+folder (the form suggests repos found under your home directory) and a production branch. Rhino Serve
 detects the stack, builds, and routes the project's hostname through the proxy.
 
 Omit the password flags to be prompted interactively. `curl 127.0.0.1:8080/healthz` answers `ok`.
@@ -71,26 +71,26 @@ Omit the password flags to be prompted interactively. `curl 127.0.0.1:8080/healt
 ## Running on a server
 
 ```sh
-sudo ./serveit init --username admin
-sudo ./serveit serve \
+sudo ./rhinoserve init --username admin
+sudo ./rhinoserve serve \
   --bind 127.0.0.1:8080 \
   --proxy-bind 0.0.0.0:80 \
-  --dashboard-host serveit.example.com
+  --dashboard-host rhinoserve.example.com
 ```
 
-- Data goes in `/srv/serveit` unless you set `--data-dir`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`.
+- Data goes in `/srv/rhinoserve` unless you set `--data-dir`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`.
 - `--dashboard-host` serves the dashboard through the proxy on that hostname.
 - For previews, point a wildcard DNS record at the server. Add each project's domains in the dashboard.
-- For HTTPS, use the dashboard's *HTTPS* page instead of putting anything in front of serveit yourself (see Features). It moves serveit's proxy off ports 80 and 443 on its own.
-- There is no `serveit install` command yet. Run `serve` under whatever supervises your processes. An unshipped, example-only systemd unit:
+- For HTTPS, use the dashboard's *HTTPS* page instead of putting anything in front of Rhino Serve yourself (see Features). It moves Rhino Serve's proxy off ports 80 and 443 on its own.
+- There is no `rhinoserve install` command yet. Run `serve` under whatever supervises your processes. An unshipped, example-only systemd unit:
 
   ```ini
   [Unit]
-  Description=serveit
+  Description=rhinoserve
   After=network-online.target
 
   [Service]
-  ExecStart=/usr/local/bin/serveit serve --bind 127.0.0.1:8080 --proxy-bind 0.0.0.0:80 --dashboard-host serveit.example.com
+  ExecStart=/usr/local/bin/rhinoserve serve --bind 127.0.0.1:8080 --proxy-bind 0.0.0.0:80 --dashboard-host rhinoserve.example.com
   Restart=on-failure
   KillMode=process
 
@@ -98,25 +98,25 @@ sudo ./serveit serve \
   WantedBy=multi-user.target
   ```
 
-  Apps run in their own transient units, so they keep running while serveit restarts. On startup serveit adopts the ones that are still healthy.
+  Apps run in their own transient units, so they keep running while Rhino Serve restarts. On startup Rhino Serve adopts the ones that are still healthy.
 
 ## Deploying an app
 
-serveit picks the first match, in this order:
+Rhino Serve picks the first match, in this order:
 
 | Found in repo | Stack | Default build | Default start |
 |---|---|---|---|
 | `Cargo.toml` | Rust | `cargo build --release` | `./target/release/<package name>` |
 | `go.mod` | Go | `go build -o app .` | `./app` |
 | `package.json` | Node | `pnpm`, `yarn` or `npm ci` by lockfile (else `npm install`), then the `build` script if there is one | the `start` script, else `main`, else `index.js` |
-| `index.html` | Static site | none | served by serveit |
+| `index.html` | Static site | none | served by Rhino Serve |
 
-Your app must listen on **`$PORT`**. serveit assigns a fresh port per release, so a redeploy never
+Your app must listen on **`$PORT`**. Rhino Serve assigns a fresh port per release, so a redeploy never
 changes what the proxy exposes.
 
-Nothing detected, or the guess is wrong? Either add a `serveit.toml` to the repo, or fill in the
+Nothing detected, or the guess is wrong? Either add a `rhinoserve.toml` to the repo, or fill in the
 **Build and start commands** card on the project page (dashboard values replace anything from
-`serveit.toml` or detection; blank fields leave detection in charge).
+`rhinoserve.toml` or detection; blank fields leave detection in charge).
 
 ```toml
 [app]
@@ -137,7 +137,7 @@ spa = true                        # fall back to index.html for unknown paths
 ```
 
 These are the only supported keys. Unknown or not-yet-built keys log a warning in the build log.
-Domains are managed in the dashboard, not in `serveit.toml`.
+Domains are managed in the dashboard, not in `rhinoserve.toml`.
 
 ## Features
 
@@ -161,16 +161,16 @@ before the setting is saved, so a busy port is refused and the old one stays ope
 
 **HTTPS, from the dashboard.** The *HTTPS* page installs and runs Caddy for you, so nobody has to
 SSH in: pick how visitors reach the server (straight to it, behind Cloudflare, or a private CA for
-testing), click *Turn on HTTPS*, and serveit downloads Caddy (checked against its published
+testing), click *Turn on HTTPS*, and Rhino Serve downloads Caddy (checked against its published
 SHA-512), moves its own proxy to `127.0.0.1:8081`, starts Caddy on ports 80 and 443 as its own
 systemd service, and gets a certificate the first time each domain is visited, but only for names
-serveit serves. If anything fails it puts everything back and says why; the choice survives
-restarts. It needs a Linux server with systemd and serveit running as root, and ports 80 and 443
+Rhino Serve serves. If anything fails it puts everything back and says why; the choice survives
+restarts. It needs a Linux server with systemd and Rhino Serve running as root, and ports 80 and 443
 free. A *Check* button per domain looks up its DNS, makes a real request to it and explains what
 it found, for example a Cloudflare setting that answers before the request reaches your server.
-Already run your own Caddy? `serveit caddy-config [--cloudflare]` prints a ready-to-use Caddyfile.
+Already run your own Caddy? `rhinoserve caddy-config [--cloudflare]` prints a ready-to-use Caddyfile.
 
-**Doppler.** Paste a Doppler service token on the project page and serveit fetches that config's
+**Doppler.** Paste a Doppler service token on the project page and Rhino Serve fetches that config's
 secrets on every deploy. If Doppler is down, a *new deploy fails* rather than shipping stale
 secrets, while restarts and rollbacks fall back to the last good copy.
 
@@ -180,7 +180,7 @@ per project and per route pattern (`GET /orders/:id`) without locking. Uptime is
 minute through the same path the proxy uses.
 
 **Alerts.** Down, high CPU, high memory, high disk and failed deploys, delivered as an
-HMAC-SHA256-signed JSON POST (`X-Serveit-Signature-256`) whose body works for both Slack and
+HMAC-SHA256-signed JSON POST (`X-Rhinoserve-Signature-256`) whose body works for both Slack and
 Discord. There is no email yet.
 
 **Audit log.** Logins, deploys, rollbacks, settings and automatic actions are recorded with who and
@@ -198,58 +198,58 @@ Global options go before or after the subcommand. Every one can be set with an e
 
 | Flag | Environment variable | Default | What it does |
 |---|---|---|---|
-| `--dev` | | off | Plain child processes instead of systemd; data in `./.serveit` |
-| `--data-dir` | `SERVEIT_DATA_DIR` | `./.serveit` with `--dev`, else `/srv/serveit` | Database, repos, releases, logs |
-| `--database-url` | `SERVEIT_DATABASE_URL` | SQLite file | Keep serveit's data in PostgreSQL |
-| `--database-url-file` | `SERVEIT_DATABASE_URL_FILE` | | Read the URL from the first line of a file |
+| `--dev` | | off | Plain child processes instead of systemd; data in `./.rhinoserve` |
+| `--data-dir` | `RHINOSERVE_DATA_DIR` | `./.rhinoserve` with `--dev`, else `/srv/rhinoserve` | Database, repos, releases, logs |
+| `--database-url` | `RHINOSERVE_DATABASE_URL` | SQLite file | Keep Rhino Serve's data in PostgreSQL |
+| `--database-url-file` | `RHINOSERVE_DATABASE_URL_FILE` | | Read the URL from the first line of a file |
 
-`serveit serve` also takes:
+`rhinoserve serve` also takes:
 
 | Flag | Environment variable | Default | What it does |
 |---|---|---|---|
-| `--bind` | `SERVEIT_BIND` | `127.0.0.1:8080` | Dashboard address |
-| `--proxy-bind` | `SERVEIT_PROXY_BIND` | off | Run the app proxy here, e.g. `0.0.0.0:80` |
-| `--dashboard-host` | `SERVEIT_DASHBOARD_HOST` | | Also serve the dashboard through the proxy on this host (needs `--proxy-bind`) |
+| `--bind` | `RHINOSERVE_BIND` | `127.0.0.1:8080` | Dashboard address |
+| `--proxy-bind` | `RHINOSERVE_PROXY_BIND` | off | Run the app proxy here, e.g. `0.0.0.0:80` |
+| `--dashboard-host` | `RHINOSERVE_DASHBOARD_HOST` | | Also serve the dashboard through the proxy on this host (needs `--proxy-bind`) |
 | `--secure-cookies` | | off | Mark the session cookie `Secure` (HTTPS only) |
-| `--poll-interval` | `SERVEIT_POLL_INTERVAL` | `60` | Seconds between `git ls-remote` checks of auto-deploy projects (0 = never) |
-| `--check-interval` | `SERVEIT_CHECK_INTERVAL` | `60` | Seconds between uptime checks (0 = never) |
-| `--monitor-interval` | `SERVEIT_MONITOR_INTERVAL` | `60` | Seconds between housekeeping and metric samples |
-| `--log-max-mb` | `SERVEIT_LOG_MAX_MB` | `10` | Rotate an app's log past this size |
-| `--repos-dir` | `SERVEIT_REPOS_DIR` | your home directory | Where the new-project form looks for git repos |
+| `--poll-interval` | `RHINOSERVE_POLL_INTERVAL` | `60` | Seconds between `git ls-remote` checks of auto-deploy projects (0 = never) |
+| `--check-interval` | `RHINOSERVE_CHECK_INTERVAL` | `60` | Seconds between uptime checks (0 = never) |
+| `--monitor-interval` | `RHINOSERVE_MONITOR_INTERVAL` | `60` | Seconds between housekeeping and metric samples |
+| `--log-max-mb` | `RHINOSERVE_LOG_MAX_MB` | `10` | Rotate an app's log past this size |
+| `--repos-dir` | `RHINOSERVE_REPOS_DIR` | your home directory | Where the new-project form looks for git repos |
 | `--no-repos-dir` | | off | Don't suggest local repos |
 
-`SERVEIT_DOPPLER_API` overrides the Doppler API URL (for tests and gateways).
+`RHINOSERVE_DOPPLER_API` overrides the Doppler API URL (for tests and gateways).
 
 ## Database
 
-serveit keeps its own state (users, projects, deploys, metrics, audit) in **SQLite** by default.
+Rhino Serve keeps its own state (users, projects, deploys, metrics, audit) in **SQLite** by default.
 Repositories, releases and logs always stay on the server's disk. To use **PostgreSQL** (Supabase,
 Neon, RDS, or your own), set the URL:
 
 ```sh
-printf 'postgresql://user:password@host:5432/postgres\n' > /etc/serveit/db-url && chmod 600 /etc/serveit/db-url
-serveit --database-url-file /etc/serveit/db-url db check
-serveit --database-url-file /etc/serveit/db-url db import-sqlite   # copy an existing SQLite database in
+printf 'postgresql://user:password@host:5432/postgres\n' > /etc/rhinoserve/db-url && chmod 600 /etc/rhinoserve/db-url
+rhinoserve --database-url-file /etc/rhinoserve/db-url db check
+rhinoserve --database-url-file /etc/rhinoserve/db-url db import-sqlite   # copy an existing SQLite database in
 ```
 
 - Prefer the file or the environment variable over `--database-url`: arguments are visible in `ps`.
 - Remote hosts default to `sslmode=require` (encrypted, certificate not verified). For a verified connection use `?sslmode=verify-full`, plus `&sslrootcert=/path/ca.crt` for a private CA.
-- **Supabase:** use the direct connection or the session pooler (port 5432). The transaction pooler (6543) does not work, because serveit relies on prepared statements and a session-level lock.
-- One serveit per database (or per schema). A second `serve` refuses to start.
-- Keep serveit and the database in the same region: every dashboard page runs queries.
+- **Supabase:** use the direct connection or the session pooler (port 5432). The transaction pooler (6543) does not work, because Rhino Serve relies on prepared statements and a session-level lock.
+- One Rhino Serve per database (or per schema). A second `serve` refuses to start.
+- Keep Rhino Serve and the database in the same region: every dashboard page runs queries.
 - `db import-sqlite` needs an empty destination, runs in one transaction and leaves the SQLite file untouched.
 
 Schema changes are numbered SQL files applied automatically at startup. See
-[`crates/serveit-core/migrations/README.md`](crates/serveit-core/migrations/README.md).
+[`crates/rhinoserve-core/migrations/README.md`](crates/rhinoserve-core/migrations/README.md).
 
 ## Security model
 
-Under systemd, serveit creates one system user per project (`sv-<project id>`). Builds and the app
+Under systemd, Rhino Serve creates one system user per project (`sv-<project id>`). Builds and the app
 both run as it, from a cleared environment, in a transient unit with `NoNewPrivileges`,
 `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, kernel and cgroup
 protections, a syscall filter, `TasksMax`, and the cloud metadata address (`169.254.169.254`)
 blocked. Variables reach the app through a root-owned `0600` env file, never a command line.
-Repository files like `serveit.toml` are read without following symlinks.
+Repository files like `rhinoserve.toml` are read without following symlinks.
 
 The dashboard uses argon2id passwords, `HttpOnly; SameSite=Lax` sessions (only a hash is stored),
 an `Origin` check on every non-GET request, and a lockout after five failed logins per user.
@@ -261,13 +261,13 @@ OS firewall. Dev mode has none of the isolation: apps run as you.
 
 | Crate | Job |
 |---|---|
-| [`serveit`](crates/serveit) | The binary: CLI and server entry point |
-| [`serveit-core`](crates/serveit-core) | Config, models, the store (SQLite and PostgreSQL), migrations |
-| [`serveit-build`](crates/serveit-build) | Stack detection and build plans |
-| [`serveit-run`](crates/serveit-run) | The systemd runner, the dev supervisor, health checks, static sites |
-| [`serveit-proxy`](crates/serveit-proxy) | Host router, rate limiting, request metrics |
-| [`serveit-web`](crates/serveit-web) | Dashboard, JSON API, webhooks, deploy engine, monitor, alerts |
-| [`serveit-bench`](crates/serveit-bench) | HTTP load generator and stand-in app used by the benchmark scripts |
+| [`rhinoserve`](crates/rhinoserve) | The binary: CLI and server entry point |
+| [`rhinoserve-core`](crates/rhinoserve-core) | Config, models, the store (SQLite and PostgreSQL), migrations |
+| [`rhinoserve-build`](crates/rhinoserve-build) | Stack detection and build plans |
+| [`rhinoserve-run`](crates/rhinoserve-run) | The systemd runner, the dev supervisor, health checks, static sites |
+| [`rhinoserve-proxy`](crates/rhinoserve-proxy) | Host router, rate limiting, request metrics |
+| [`rhinoserve-web`](crates/rhinoserve-web) | Dashboard, JSON API, webhooks, deploy engine, monitor, alerts |
+| [`rhinoserve-bench`](crates/rhinoserve-bench) | HTTP load generator and stand-in app used by the benchmark scripts |
 
 ```sh
 cargo test --workspace           # unit tests; runs on SQLite
@@ -278,7 +278,7 @@ scripts/test-systemd.sh          # the smoke test against real systemd, in a thr
 scripts/test-postgres.sh         # the whole suite against PostgreSQL, in throwaway Docker containers
 ```
 
-Docker is used only by the last two test scripts. serveit itself never uses it.
+Docker is used only by the last two test scripts. Rhino Serve itself never uses it.
 
 The dashboard is server-rendered ([maud](https://maud.lambda.xyz)) with one embedded stylesheet and
 no JavaScript beyond the live log streams, so there is no Node build step.
@@ -293,7 +293,7 @@ Its "As built" section records where the code differs from the original design.
 3. ✅ Serve: proxy, health-gated swap, drain, rollback, domains, rate limiting, systemd runner
 4. ✅ Triggers: webhooks, polling, auto-deploy, branch previews
 5. ✅ Observability: logs, metrics, uptime, alerts, audit log
-6. **Next:** TLS (ACME), encrypted variables, `serveit install`, API tokens, TOTP
+6. **Next:** TLS (ACME), encrypted variables, `rhinoserve install`, API tokens, TOTP
 7. Later: workers and cron, Python stack, multi-server agent mode, managed services
 
-serveit is modeled on [Ox](https://deploywithox.com) and Coolify.
+Rhino Serve is modeled on [Ox](https://deploywithox.com) and Coolify.

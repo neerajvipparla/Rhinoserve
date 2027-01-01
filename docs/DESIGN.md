@@ -1,4 +1,4 @@
-# serveit design
+# Rhino Serve design
 
 A single-binary, Docker-free deploy and observability server for backends. Modeled on
 deploywithox.com (ox) and Coolify, built in Rust.
@@ -21,7 +21,7 @@ operate/leaving). Sections marked **Ours** are our own design, because ox does n
 
 ## Topology (Ours, chosen)
 
-One `serveit` binary on the server, running as root under a systemd unit `serveit.service`.
+One `rhinoserve` binary on the server, running as root under a systemd unit `rhinoserve.service`.
 It contains:
 
 | Component | Job |
@@ -33,7 +33,7 @@ It contains:
 | `runner` | Writes and controls one systemd unit per app release |
 | `proxy` | Hostname router + TLS (ACME), zero-downtime upstream swap |
 | `monitor` | Uptime checks, cgroup/proc metrics, alert rules |
-| `store` | SQLite (WAL) for state; files under `/srv/serveit` |
+| `store` | SQLite (WAL) for state; files under `/srv/rhinoserve` |
 
 ## Deploy pipeline
 
@@ -42,13 +42,13 @@ the live release running; the last 3 releases are kept for instant rollback.
 
 **Ours:**
 
-1. Trigger: webhook push, poll tick, manual button, or `serveit deploy`.
+1. Trigger: webhook push, poll tick, manual button, or `rhinoserve deploy`.
 2. Resolve the commit for the branch and create a `deploy` row (`queued`).
 3. `git remote update` on a bare mirror at `<data-dir>/projects/<id>/repo.git`, then
    `git archive <sha> | tar -x` into `<data-dir>/projects/<id>/releases/<deploy-id>`.
 4. Detect the stack (see below) and run install and build as the project user, in a transient
    sandboxed systemd scope, streaming output to the build log.
-5. Allocate a free port and write `serveit-<project>-<id>.service` (see Runtime).
+5. Allocate a free port and write `rhinoserve-<project>-<id>.service` (see Runtime).
 6. Start the unit and poll the health path until healthy or timeout.
 7. On healthy: atomically switch the proxy route to the new port, then stop the old unit after a
    drain period. On failure: stop the new unit, mark `failed`, keep the old release live.
@@ -69,7 +69,7 @@ Per-project deploy lock: one deploy at a time, newer pushes supersede queued one
 build, workers, cron, services, tools, storage and limits tables; the detected plan is shown before
 running.
 
-**Ours:** `serveit.toml` in the repo, a subset of ox's schema for v1:
+**Ours:** `rhinoserve.toml` in the repo, a subset of ox's schema for v1:
 
 ```toml
 domains = ["api.example.com"]
@@ -111,8 +111,8 @@ and CPU limits per project slice; ports reachable only by the project and the pr
 ```ini
 [Service]
 User=sv-<project>
-WorkingDirectory=/srv/serveit/<project>/releases/<id>
-EnvironmentFile=/srv/serveit/<project>/env/<environment>.env   # root-owned, group-readable
+WorkingDirectory=/srv/rhinoserve/<project>/releases/<id>
+EnvironmentFile=/srv/rhinoserve/<project>/env/<environment>.env   # root-owned, group-readable
 Environment=PORT=<port>
 ExecStart=<start>
 Restart=on-failure
@@ -120,7 +120,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/srv/serveit/<project>/data
+ReadWritePaths=/srv/rhinoserve/<project>/data
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
@@ -130,7 +130,7 @@ MemoryMax=<memory>
 IPAddressDeny=169.254.169.254      # block cloud metadata
 ```
 
-`Dev mode` (`serveit --dev`) replaces systemd with a plain child-process supervisor so the whole
+`Dev mode` (`rhinoserve --dev`) replaces systemd with a plain child-process supervisor so the whole
 flow can be tested on macOS.
 
 ## Proxy and TLS
@@ -164,14 +164,14 @@ overlap, and the per-project deploy lock still allows only one rollout at a time
 
 ## API gateway and rate limiting
 
-serveit exposes two kinds of API:
+Rhino Serve exposes two kinds of API:
 
 - **Management API** (`/api/v1/...` on the dashboard hostname): drives the UI and CLI. Session
   cookie or API token auth, CSRF on browser calls, login throttling.
 - **Front door for your backends:** the proxy is the entry point for every app, so it applies
   policy before a request reaches the app.
 
-Per-route proxy policy, set in the dashboard or in `serveit.toml`:
+Per-route proxy policy, set in the dashboard or in `rhinoserve.toml`:
 
 ```toml
 [app.rate_limit]
@@ -206,10 +206,10 @@ processes, unresponsive sites, high CPU/memory, nearly full disk; email and sign
 - Username + password (argon2id), optional TOTP, session cookie (`HttpOnly`, `Secure`,
   `SameSite=Lax`), CSRF token on mutating requests, login rate limiting.
 - API tokens (hashed in DB) for the CLI.
-- First run: `serveit init` creates the admin user and prints a one-time setup URL.
-- Variables are encrypted with a key stored in `/etc/serveit/master.key` (mode 0600).
+- First run: `rhinoserve init` creates the admin user and prints a one-time setup URL.
+- Variables are encrypted with a key stored in `/etc/rhinoserve/master.key` (mode 0600).
 - Webhooks are verified with `X-Hub-Signature-256`.
-- Private repos: deploy key per project (generated by serveit, shown once in the UI).
+- Private repos: deploy key per project (generated by Rhino Serve, shown once in the UI).
 
 ## Data model (SQLite)
 
@@ -221,23 +221,23 @@ processes, unresponsive sites, high CPU/memory, nearly full disk; email and sign
 
 ```
 Cargo.toml                 # workspace
-crates/serveit-core        # config, models, store (rusqlite)
-crates/serveit-build       # detection, builder
-crates/serveit-run         # systemd + dev supervisor
-crates/serveit-proxy       # router + ACME
-crates/serveit-monitor     # metrics, checks, alerts
-crates/serveit-web         # axum API, SSE, templates, assets
-crates/serveit             # binary: server + CLI (clap)
+crates/rhinoserve-core        # config, models, store (rusqlite)
+crates/rhinoserve-build       # detection, builder
+crates/rhinoserve-run         # systemd + dev supervisor
+crates/rhinoserve-proxy       # router + ACME
+crates/rhinoserve-monitor     # metrics, checks, alerts
+crates/rhinoserve-web         # axum API, SSE, templates, assets
+crates/rhinoserve             # binary: server + CLI (clap)
 ```
 
 ## As built: milestones 1 to 5
 
 Where the code differs from, or narrows, the design above:
 
-- **Crates:** `serveit-core`, `serveit-build`, `serveit-run`, `serveit-proxy`, `serveit-web` and
-  the `serveit` binary. `monitor` does not exist yet.
-- **Data dir:** `--data-dir` (or `SERVEIT_DATA_DIR`) is the only path setting. Default is
-  `./.serveit` with `--dev`, else `/srv/serveit`. Per project: `repo.git`, `releases/<deploy-id>`,
+- **Crates:** `rhinoserve-core`, `rhinoserve-build`, `rhinoserve-run`, `rhinoserve-proxy`, `rhinoserve-web` and
+  the `rhinoserve` binary. `monitor` does not exist yet.
+- **Data dir:** `--data-dir` (or `RHINOSERVE_DATA_DIR`) is the only path setting. Default is
+  `./.rhinoserve` with `--dev`, else `/srv/rhinoserve`. Per project: `repo.git`, `releases/<deploy-id>`,
   `logs/build-<id>.log`, `logs/app-<id>.log`. Paths use ids, never names.
 - **Runner:** a `Runner` trait with two implementations. `DevRunner` (`--dev`): plain child
   processes, each in its own process group so stopping `npm start` also stops its `node`; runs on
@@ -253,9 +253,9 @@ Where the code differs from, or narrows, the design above:
   answer to `GET /` except 502-504, a custom `app.health` path must answer 2xx/3xx. After the gate:
   promote in the database, swap the proxy route, drain the old release (up to 30s), stop it.
   The live release is always kept on disk, plus the 2 newest other live/superseded ones.
-- **Restart:** apps die with serveit in dev mode, so on startup serveit fails interrupted deploys
+- **Restart:** apps die with Rhino Serve in dev mode, so on startup Rhino Serve fails interrupted deploys
   and relaunches each project's live release from its stored plan on a fresh port.
-- **`serveit.toml`:** only `app.start`, `app.health`, `build.install`, `build.commands`,
+- **`rhinoserve.toml`:** only `app.start`, `app.health`, `build.install`, `build.commands`,
   `static.dir`, `static.spa`. Designed-but-unbuilt keys log a warning in the build log; unknown
   keys warn too. Toolchains must already be on `PATH` (no `mise` yet).
 - **Auth:** argon2id passwords; session token is 32 random bytes in an `HttpOnly; SameSite=Lax`
@@ -263,14 +263,14 @@ Where the code differs from, or narrows, the design above:
   Secure cookies on plain-http localhost). CSRF is an `Origin`-vs-`Host` check on every
   non-GET. Five failed logins per username lock it for five minutes (in memory).
   TOTP and API tokens are not built; the JSON API uses the session cookie.
-- **Not built yet:** TLS, `serveit install` (unit file, firewall, directories), private-repo
+- **Not built yet:** TLS, `rhinoserve install` (unit file, firewall, directories), private-repo
   credentials (deploy keys, tokens), pull-request previews, email alerts (needs TLS, so it
   arrives with ACME), per-app memory and CPU limits, TOTP, API tokens, webhooks and auto-deploy,
   encrypted variables (project variables are plaintext `KEY=VALUE` text until milestone 6),
   stop/start buttons, `max_body` / `max_connections` limits.
 - **Known limits:** each release builds from scratch (no build cache), `git submodules` are not
   checked out, and project deletion waits for any in-flight deploy to finish.
-- **Proxy (`serveit-proxy`):** enabled with `serve --proxy-bind ADDR`; `--dashboard-host H` also
+- **Proxy (`rhinoserve-proxy`):** enabled with `serve --proxy-bind ADDR`; `--dashboard-host H` also
   serves the dashboard on `H`. Built on axum + the hyper-util client. Routes `Host` (lowercased,
   port and trailing dot dropped) to a project; request and response bodies are streamed with no
   size limit; hop-by-hop headers are stripped; `X-Forwarded-For/Host/Proto` are set by the proxy
@@ -284,15 +284,15 @@ Where the code differs from, or narrows, the design above:
   plan still exist. Same health gate, swap and drain as a deploy, no rebuild. It reuses the
   target deploy's row and log rather than creating a new deploy.
 - **Domains:** managed in the dashboard (table `domains`, unique across projects, DNS-label
-  validated, no wildcards), not in `serveit.toml`; the `domains` key there still warns.
+  validated, no wildcards), not in `rhinoserve.toml`; the `domains` key there still warns.
 - **Rate limiting:** `[app.rate_limit] requests_per_second`, `burst` (default 2x) in
-  `serveit.toml`; a per-client-IP token bucket per project, in memory, so it resets on restart.
+  `rhinoserve.toml`; a per-client-IP token bucket per project, in memory, so it resets on restart.
   The key is always the IP; header-keyed limits are not built.
 - **Shutdown:** SIGTERM/Ctrl-C stops accepting, gives open connections 5s (SSE streams and
   WebSockets would otherwise block forever), then stops the apps.
-- **Systemd runner (`serveit-run/src/systemd.rs`):**
-  - One transient unit per release, `serveit-<deploy-id>.service`, created with `systemd-run
-    --collect`. Apps outlive serveit: shutdown leaves them running and startup *adopts* a unit that
+- **Systemd runner (`rhinoserve-run/src/systemd.rs`):**
+  - One transient unit per release, `rhinoserve-<deploy-id>.service`, created with `systemd-run
+    --collect`. Apps outlive rhinoserve: shutdown leaves them running and startup *adopts* a unit that
     is active and answering (same pid, same port), restarts one that is active but not answering,
     and stops units no project points at (orphans from a crash). `Restart=on-failure` makes systemd
     revive a crashed app on the same port.
@@ -309,15 +309,15 @@ Where the code differs from, or narrows, the design above:
     `MemoryDenyWriteExecute` (breaks JIT runtimes). No memory limit yet (`app.memory` is not built).
   - Secrets: variables go in `<data-dir>/env/<deploy-id>.env` (root, mode 0600, read by systemd
     itself), never on a command line or in `systemctl show`.
-  - Static sites run `serveit static-server` (hidden subcommand) as a unit under the project user,
+  - Static sites run `rhinoserve static-server` (hidden subcommand) as a unit under the project user,
     so a symlink in a repo cannot make root serve `/etc/shadow`.
-  - Untrusted repo content: `package.json`, `Cargo.toml` and `serveit.toml` are read through
+  - Untrusted repo content: `package.json`, `Cargo.toml` and `rhinoserve.toml` are read through
     `read_regular`, which refuses symlinks (a TOML error would otherwise echo the target file);
     release trees are handed to the project user with a symlink-safe `lchown` walk.
   - Filesystem: `umask 077` in non-dev mode; data root `0711`, `projects/<id>` `0711`, everything
     else private to root, database files forced to `0600`.
   - Known gaps: apps may bind `0.0.0.0` (the firewall that hides direct ports is part of
-    `serveit install`, milestone 6); the data directory must not contain whitespace and must not be
+    `rhinoserve install`, milestone 6); the data directory must not contain whitespace and must not be
     under `/tmp`, `/home` or `/run`; no per-app memory or CPU limits yet.
 - **Auto-deploy (webhooks and polling):**
   - `POST /hooks/github/{project id}` accepts GitHub (and GitHub-compatible, e.g. Gitea) `push`
@@ -357,7 +357,7 @@ Where the code differs from, or narrows, the design above:
     preview. Deleting a project first deletes its previews through the normal path, so their
     processes, units, users and files go too (the database cascade alone would orphan them).
 - **Observability (milestone 5).** The crate layout differs from the design: housekeeping,
-  checks, sampling and alert evaluation live in `serveit-web` (`monitor.rs`, `alerts.rs`,
+  checks, sampling and alert evaluation live in `rhinoserve-web` (`monitor.rs`, `alerts.rs`,
   `logs.rs`, `charts.rs`) rather than a separate `monitor` crate.
   - **Audit log:** who did what, from where (`/audit`, `/api/v1/audit`). Recorded: logins (and
     failures, lockouts), logout, project create/delete, deploys with their trigger, rollbacks,
@@ -385,7 +385,7 @@ Where the code differs from, or narrows, the design above:
     CPUs), `memory_high` (Linux only) and `disk_high`: fire after 3 samples in a row over the
     threshold, resolve 5 points below it, and an unmeasurable value never fires or resolves.
     Deploy failures are always announced; successes only if enabled.
-  - **Delivery:** one HMAC-SHA256-signed JSON POST (`X-Serveit-Signature-256`, `X-Serveit-Event`) to a
+  - **Delivery:** one HMAC-SHA256-signed JSON POST (`X-Rhinoserve-Signature-256`, `X-Rhinoserve-Event`) to a
     webhook URL; the body carries both `text` (Slack) and `content` (Discord). Sent by spawning
     `curl` (needs it installed). The URL is a secret and build scripts can read other processes'
     command lines, so it is never in argv: curl reads it and the signature header from a
@@ -408,10 +408,10 @@ Where the code differs from, or narrows, the design above:
     (4 buckets per octave, so a reported p95 is within 25% of the truth). Counters are keyed by
     project, so they survive redeploys and swaps. Requests that match no route are counted
     separately ("unrouted"). The sampler reads the counters every tick, stores the delta (with the
-    interval's length, so rates are exact) as `p:<id>`, `host` and `serveit` rows, and rolls them up
+    interval's length, so rates are exact) as `p:<id>`, `host` and `rhinoserve` rows, and rolls them up
     with SUM for counts and MAX for p95. The dashboard shows totals and a traffic chart; the project
     page shows requests/min, error rate, rate-limited count, p50/p95 and throughput;
-    `/system` shows serveit's own CPU and memory. JSON: `/api/v1/proxy/stats`.
+    `/system` shows rhinoserve's own CPU and memory. JSON: `/api/v1/proxy/stats`.
   - **Per-route metrics:** inside each project the proxy also counts by route. A path is collapsed
     into a pattern (`/orders/42` and `/orders/97` are both `GET /orders/:id`: numbers, UUIDs, hex
     hashes, hashes inside file names and long opaque tokens become `:id`; at most 8 segments are
@@ -440,15 +440,15 @@ Where the code differs from, or narrows, the design above:
     the cache disappears with it.
   - **Measured** (`scripts/bench.sh`, 64 connections, a laptop, release build; compare runs only on
     the same machine): idle 5 MB RSS and 0.0% CPU with two apps deployed (27.8 MB / 0.0% before
-    this work). Proxying to a very fast app: 94k req/s, p50 0.67 ms, 46 µs of serveit CPU per
+    this work). Proxying to a very fast app: 94k req/s, p50 0.67 ms, 46 µs of rhinoserve CPU per
     request (the app alone does 189k req/s; this is the proxy's cost). Static site through the proxy:
     90k req/s at 58 µs/request (was 39k at 175). Dashboard: 20k renders/s (was 10k). The project page
     got slower to render (99 to 125 µs of CPU) because it now draws request charts; it still does
     13k/s.
-- **Database backends:** serveit's own data (users, sessions, projects, deploys, domains, audit,
+- **Database backends:** Rhino Serve's own data (users, sessions, projects, deploys, domains, audit,
   uptime checks, alerts, settings, metrics) lives in SQLite by default and in PostgreSQL when a URL
   is given. Repositories, releases and logs always stay on the machine's disk; only the metadata
-  moves. Choose with `SERVEIT_DATABASE_URL`, `--database-url`, or `--database-url-file` (a file
+  moves. Choose with `RHINOSERVE_DATABASE_URL`, `--database-url`, or `--database-url-file` (a file
   whose first line is the URL, for systemd; keeps the password out of the environment and `ps`).
   Any PostgreSQL works (Supabase, Neon, RDS, a container); the SQLite file is not created then.
   - **One body of SQL.** `store.rs` is written once in the SQL both databases share (`?1`
@@ -459,7 +459,7 @@ Where the code differs from, or narrows, the design above:
     so a query costs one network round trip. Each backend has its own schema because the types
     differ (SQLite's INTEGER is 64-bit, PostgreSQL's 32-bit, so every integer there is BIGINT;
     usernames are matched with `lower()` on both). **A schema change is a new file in each of
-    `crates/serveit-core/migrations/sqlite/` and `.../postgres/`** (`NNNN_what_it_does.sql`,
+    `crates/rhinoserve-core/migrations/sqlite/` and `.../postgres/`** (`NNNN_what_it_does.sql`,
     embedded into the binary by `build.rs` and applied automatically at startup, never by hand; see
     `migrations/README.md`). The build rejects gaps and misnamed files, a test pins every file's
     SHA-256 in `migrations/CHECKSUMS` so a released migration cannot be edited, and a test compares
@@ -475,37 +475,37 @@ Where the code differs from, or narrows, the design above:
     `?sslmode=verify-full` (public CAs built in) and, for a private CA such as Supabase's,
     `&sslrootcert=/path/ca.crt`. `disable` is available. The password never appears in logs,
     errors or the System page (which shows `host:port/database`).
-  - **One server per database.** `serveit serve` takes a session-level advisory lock (per schema)
-    and refuses to start if another serveit holds it, since two servers would fight over deploys
+  - **One server per database.** `rhinoserve serve` takes a session-level advisory lock (per schema)
+    and refuses to start if another rhinoserve holds it, since two servers would fight over deploys
     and ports. To run two on one PostgreSQL, give each its own schema
-    (`?options=-c%20search_path%3Dserveit_a`). The lock is released when the connection ends, so a
+    (`?options=-c%20search_path%3Drhinoserve_a`). The lock is released when the connection ends, so a
     crash never leaves it held.
   - **Supabase.** Use the connection string from Project Settings > Database. The direct
     connection (`db.<ref>.supabase.co:5432`) or the session pooler (port 5432) work; the
-    transaction pooler (port 6543) does not, because serveit relies on prepared statements and a
+    transaction pooler (port 6543) does not, because rhinoserve relies on prepared statements and a
     session-level lock. If the server has no IPv6, use the session pooler. Tested against
     PostgreSQL 15 (Supabase's version) and 16, including TLS with a private CA; not against a live
     Supabase project.
-  - **Moving.** `serveit db import-sqlite` copies a SQLite database into an empty PostgreSQL one in
+  - **Moving.** `rhinoserve db import-sqlite` copies a SQLite database into an empty PostgreSQL one in
     a single transaction (ids kept, sequences advanced; it refuses a non-empty destination and
-    leaves the SQLite file untouched). `serveit db check` shows where the data lives.
+    leaves the SQLite file untouched). `rhinoserve db check` shows where the data lives.
   - **Cost.** Every dashboard page and the sampler issue queries, so a database far from the
-    server adds its round-trip time to each (about ten queries for the dashboard). Keep serveit
+    server adds its round-trip time to each (about ten queries for the dashboard). Keep rhinoserve
     and the database in the same region. Not yet optimised: sessions are checked on every request
     and the sampler writes one statement per project per tick.
   - **Tests.** `scripts/test-postgres.sh` runs the whole suite on SQLite and then on PostgreSQL in
     throwaway containers (a plain server and a TLS server with a private CA); `PG_VERSION=15` picks
     the version. The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184
-    end-to-end checks with `SERVEIT_DATABASE_URL` set.
+    end-to-end checks with `RHINOSERVE_DATABASE_URL` set.
 - **Doppler:** a project's environment variables can come from Doppler instead of the settings form.
   The owner pastes a Doppler *service token* (`dp.st.…`, which names one project and config by
-  itself) on the project page; serveit verifies it against Doppler before saving it, and from then
+  itself) on the project page; Rhino Serve verifies it against Doppler before saving it, and from then
   on downloads that config's secrets at every deploy. They are merged over the manually entered
   variables (**Doppler wins** on a clash; manual-only variables survive) and are what the build,
   the running app, restarts and rollbacks all see. The fetch happens before anything is cloned or
   built, so a Doppler problem stops a deploy early.
   - **No stale secrets.** If Doppler cannot be reached, a *new deploy fails* (the live release keeps
-    serving) rather than shipping without, or with old, secrets. Restarting an app after serveit
+    serving) rather than shipping without, or with old, secrets. Restarting an app after rhinoserve
     restarts, and rolling back, fall back to the last successful fetch, kept in
     `<data dir>/doppler/<project>.json` (directory 0700, file 0600, root only), so an outage never
     blocks recovery. The copy is removed with the project or when its token is removed.
@@ -521,7 +521,7 @@ Where the code differs from, or narrows, the design above:
     with PostgreSQL that means they sit in the hosted database.
   - **Pieces.** `doppler.rs` (fetch, parse, merge, cache), `deploy::runtime_env`, the Doppler card
     and `POST /projects/{id}/doppler` (`save` verifies and stores, `test` lists variable names,
-    `remove`), migration 10 (SQLite) / 3 (PostgreSQL). `SERVEIT_DOPPLER_API` overrides the API URL
+    `remove`), migration 10 (SQLite) / 3 (PostgreSQL). `RHINOSERVE_DOPPLER_API` overrides the API URL
     (tests, gateways). Not built: Doppler webhooks to redeploy when a secret changes (redeploy by
     hand for now) and encrypting the stored token.
   - **Tests.** Unit tests for token validation, response parsing, precedence, the cache, previews
@@ -531,8 +531,8 @@ Where the code differs from, or narrows, the design above:
     mode 600. Not run under real systemd, or against PostgreSQL, for this change.
 - **Custom commands:** the project page has a "Build and start commands" card for an install
   command, build commands (one per line), a start command and a health path. A field that is set
-  replaces what `serveit.toml` or stack detection would use; a blank one leaves detection in
-  charge. This covers stacks serveit does not know, wrong guesses, and toolchains installed off
+  replaces what `rhinoserve.toml` or stack detection would use; a blank one leaves detection in
+  charge. This covers stacks Rhino Serve does not know, wrong guesses, and toolchains installed off
   the default PATH (a missing tool shows as `go: not found` in the deploy log; install it on the
   server or put its full path in the command). The commands run exactly as detected ones do: in the
   release directory, as the project's own unprivileged user under systemd, with the project's
@@ -542,7 +542,7 @@ Where the code differs from, or narrows, the design above:
   which *fields* changed but never their text (a command line can carry a token). Input is limited
   to single-line commands, at most 20 build lines and 2000 characters each. A command is a shell
   string supplied by someone already logged in as an admin: this widens nothing the repository's
-  own `serveit.toml` could not already do.
+  own `rhinoserve.toml` could not already do.
 - **Public ports:** a project can ask the proxy to also listen on a fixed port (project page >
   "Public port"), so a cloud firewall or security group can name one stable port and the project is
   reachable by IP with no hostname. A request on it goes to that project whatever its Host header
@@ -558,7 +558,7 @@ Where the code differs from, or narrows, the design above:
     listener and waits for the socket to be released, so the number can be reused at once;
     connections already in flight finish. Deleting a project closes its port. After a restart,
     ports are reopened before serving; a failure is logged and shown on the page, and never stops
-    serveit from starting.
+    rhinoserve from starting.
   - **Pieces.** `Proxy::serve_project` (+ `forward(.., fixed)`), `ports.rs` (`sync` makes open
     listeners match the database), `POST /projects/{id}/public-port`, migration 12 (SQLite) / 5
     (PostgreSQL), `db import-sqlite` copies the column. Previews have no public port (they use
@@ -570,31 +570,31 @@ Where the code differs from, or narrows, the design above:
     revert on failure, audit. `scripts/smoke.sh` (19 checks): reached by IP and port, redeploy under
     load with no failed request, restored after a restart, closed on delete. Not run on PostgreSQL
     for this change.
-- **HTTPS with Caddy:** serveit does not terminate TLS itself. Caddy does, in front of it, and
-  serveit makes that safe and hands-off. Caddy owns ports 80 and 443, requests a Let's Encrypt
+- **HTTPS with Caddy:** Rhino Serve does not terminate TLS itself. Caddy does, in front of it, and
+  Rhino Serve makes that safe and hands-off. Caddy owns ports 80 and 443, requests a Let's Encrypt
   certificate the first time a visitor reaches a domain (on-demand TLS), renews it, and forwards
-  decrypted requests to serveit's proxy on loopback.
-  - **One static Caddyfile.** `serveit caddy-config [--email you@x.com] [--dashboard 127.0.0.1:8080]
+  decrypted requests to Rhino Serve's proxy on loopback.
+  - **One static Caddyfile.** `Rhino Serve caddy-config [--email you@x.com] [--dashboard 127.0.0.1:8080]
     [--upstream 127.0.0.1:8081]` prints it (`--internal` uses Caddy's private CA, for tests and private
     networks; `--http-port/--https-port` for non-standard ports). Because certificates are on demand
     there is nothing to regenerate or reload when a project's domains change.
   - **Permission check.** Before requesting any certificate Caddy calls
-    `GET /api/v1/caddy/ask?domain=...` on the dashboard listener. serveit answers 200 only for a
+    `GET /api/v1/caddy/ask?domain=...` on the dashboard listener. rhinoserve answers 200 only for a
     host name its proxy actually serves (a project domain, a preview host, or `--dashboard-host`)
     and only to a caller on this machine (decided with the same loopback rule the dashboard uses
     for client addresses); everything else is a bare 404. So nobody can make Caddy burn Let's Encrypt
     rate limits by pointing random domains at your IP, and a removed domain stops being approved.
-  - **Real visitor and real scheme.** `serveit serve --trust-local-proxy` makes the proxy believe
+  - **Real visitor and real scheme.** `rhinoserve serve --trust-local-proxy` makes the proxy believe
     `X-Forwarded-For` (the last entry, the one Caddy added) and `X-Forwarded-Proto`, but only on
     connections that come from loopback; from any other address, and when the flag is off, they are
     ignored exactly as before. Without it every visitor looks like 127.0.0.1, which collapses
     per-client rate limits into one shared bucket and tells apps the request was plain HTTP. Caddy
     overwrites both headers from what it observed, so a visitor cannot forge them (tested).
-  - **Deployment shape.** `serveit serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:8081
+  - **Deployment shape.** `Rhino Serve serve --bind 127.0.0.1:8080 --proxy-bind 127.0.0.1:8081
     --trust-local-proxy --dashboard-host dash.example.com [--secure-cookies]`, Caddy on 80 and 443
     with the printed Caddyfile (`caddy run --config Caddyfile`, or the packaged systemd service).
-    Only 80 and 443 need to be open in the cloud firewall; serveit's own ports stay on loopback.
-    DNS for each domain must point at the machine (Let's Encrypt's HTTP/TLS challenge), and serveit
+    Only 80 and 443 need to be open in the cloud firewall; rhinoserve's own ports stay on loopback.
+    DNS for each domain must point at the machine (Let's Encrypt's HTTP/TLS challenge), and rhinoserve
     must be reachable by Caddy at the addresses in the Caddyfile.
   - **Public ports** (`Public port` card) are plain HTTP on the proxy's IP and are not covered by
     Caddy's certificates; reach a project over HTTPS by its domain instead.
@@ -602,24 +602,24 @@ Where the code differs from, or narrows, the design above:
     rate limits, off by default) and `knows_host`; web unit tests for the Caddyfile (options, refuses
     values that could rewrite the file) and the permission check. `scripts/test-caddy.sh` runs a
     **real Caddy** (`CADDY_BIN=...`, certificates from Caddy's private CA, high ports, own data
-    directory, never touching the system trust store) in front of a real serveit and a deployed
+    directory, never touching the system trust store) in front of a real rhinoserve and a deployed
     app: 22 checks including HTTPS to the app, X-Forwarded-Proto/For correct and unforgeable, an
     on-demand certificate, HTTP-to-HTTPS redirect keeping path and query, no certificate for an
-    unserved name, a domain added or removed in serveit with no change to Caddy, and the dashboard
+    unserved name, a domain added or removed in rhinoserve with no change to Caddy, and the dashboard
     over HTTPS with a Secure cookie. Not tested against Let's Encrypt itself (needs a public domain);
     the only differences are the issuer and the challenge, which Caddy handles.
-  - **Not built:** serveit installing or supervising Caddy, wildcard certificates (need DNS-01 and a
+  - **Not built:** Rhino Serve installing or supervising Caddy, wildcard certificates (need DNS-01 and a
     DNS provider), and built-in ACME (see the TLS section above).
 - **HTTPS from the dashboard:** the *HTTPS* page (`/https`) turns the Caddy integration above into
   one click, so a customer never has to SSH in. "Turn on HTTPS" runs these steps in a background job
   whose log the page shows: (1) get Caddy: on a server, download `caddy_<version>_linux_<arch>.tar.gz`
   from Caddy's GitHub release, verify its SHA-512 against the release's published checksum file (a
-  mismatch is refused), unpack to `/opt/serveit/caddy`; version pinned in `CADDY_VERSION` (the one the
-  tests run against); (2) build the Caddyfile (`caddy.rs`, same generator as `serveit caddy-config`) and
-  have Caddy validate it; (3) **move serveit's own proxy** from `--proxy-bind` to
+  mismatch is refused), unpack to `/opt/rhinoserve/caddy`; version pinned in `CADDY_VERSION` (the one the
+  tests run against); (2) build the Caddyfile (`caddy.rs`, same generator as `rhinoserve caddy-config`) and
+  have Caddy validate it; (3) **move Rhino Serve's own proxy** from `--proxy-bind` to
   `127.0.0.1:8081` *while running* (`ProxyControl`: the listener is closed and the socket confirmed
   released before the new one binds), and believe `X-Forwarded-For`/`-Proto` from loopback; (4) check
-  ports 80 and 443 are free (a program holding one is named), then start Caddy as `serveit-caddy.service`
+  ports 80 and 443 are free (a program holding one is named), then start Caddy as `rhinoserve-caddy.service`
   and wait until it answers; (5) save `https.enabled/mode/email` in the settings table. Any failure
   stops Caddy and puts the proxy back where it was; nothing is remembered. "Turn off" stops Caddy and
   restores the proxy and the previous header trust. On startup, if HTTPS is on, the proxy binds to
@@ -633,19 +633,19 @@ Where the code differs from, or narrows, the design above:
     *Internal* (Caddy's private CA, for tests and private networks).
   - **The service.** `DynamicUser=yes` (no account to manage), `AmbientCapabilities` and bounding set
     limited to `CAP_NET_BIND_SERVICE`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
-    `PrivateTmp`, its own `StateDirectory` for certificates, config in `/etc/serveit/caddy/Caddyfile`
+    `PrivateTmp`, its own `StateDirectory` for certificates, config in `/etc/rhinoserve/caddy/Caddyfile`
     (outside the root-only data directory, which a dynamic user could not read). It reloads rather than
     restarts when only the configuration changed. The unit was accepted by `systemd-analyze verify`
     (systemd 255).
-  - **Not hijacking a hand-made setup.** If a `caddy.service` that serveit did not create is running,
-    the page says so and refuses to continue (and `serveit caddy-config` is the way to feed that Caddy).
+  - **Not hijacking a hand-made setup.** If a `caddy.service` that Rhino Serve did not create is running,
+    the page says so and refuses to continue (and `rhinoserve caddy-config` is the way to feed that Caddy).
     The page also explains why it cannot manage Caddy on a machine that is not Linux, not systemd, or
-    where serveit is not root. In `--dev` mode Caddy is a child process on high ports
-    (`SERVEIT_CADDY_BIN`, `SERVEIT_DEV_CADDY_PORTS=http:https`), so the whole flow runs on a laptop.
-  - **Domain check** (`domaincheck.rs`, the *Check* button; only names serveit serves, so it cannot be
+    where rhinoserve is not root. In `--dev` mode Caddy is a child process on high ports
+    (`RHINOSERVE_CADDY_BIN`, `RHINOSERVE_DEV_CADDY_PORTS=http:https`), so the whole flow runs on a laptop.
+  - **Domain check** (`domaincheck.rs`, the *Check* button; only names Rhino Serve serves, so it cannot be
     used to scan elsewhere). Looks up DNS (this server / Cloudflare / elsewhere / not found, using this
     machine's public address and Cloudflare's ranges), then makes a real HTTP and HTTPS request for
-    `/.well-known/serveit-check/<one-time token>`, which only this serveit's proxy answers (a
+    `/.well-known/rhinoserve-check/<one-time token>`, which only this rhinoserve's proxy answers (a
     prefix compare per request, before routing). The token coming back proves the whole chain; when
     something else answers, its status and headers are turned into plain-language findings: DNS
     pointing elsewhere or missing, ports closed, certificate not ready, Cloudflare 52x errors with
@@ -658,9 +658,9 @@ Where the code differs from, or narrows, the design above:
     the old port staying open under a multi-threaded runtime). `scripts/test-https-ui.sh` drives the real
     forms with a **real Caddy**: 33 checks including turning it on, a certificate issued on demand, the app
     seeing https and the visitor's address, no certificate for an unserved name, the dashboard over HTTPS
-    with a Secure cookie, surviving a serveit restart, turning it off, and a port conflict rolling
+    with a Secure cookie, surviving a rhinoserve restart, turning it off, and a port conflict rolling
     everything back with the proxy still serving.
-  - **Not tested here.** The systemd installer (download to `/opt/serveit`, writing the unit, `systemctl`)
+  - **Not tested here.** The systemd installer (download to `/opt/rhinoserve`, writing the unit, `systemctl`)
     has not run on a real Linux server from this change: it is covered by unit tests of its pieces, the
     real checksum format, and `systemd-analyze verify`, but its first real run is the first real test.
     Let's Encrypt itself was exercised earlier by hand on a live domain; Cloudflare mode's address handling
@@ -680,7 +680,7 @@ Where the code differs from, or narrows, the design above:
 - **Verification:** `cargo test --workspace` (122 unit tests); `scripts/smoke.sh` (184 end-to-end
   checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
   script against the real systemd runner inside a throwaway privileged Debian container (needs
-  Docker on the machine running the test; serveit itself never uses it). Last results: 184 checks in dev mode, 212 under real
+  Docker on the machine running the test; Rhino Serve itself never uses it). Last results: 184 checks in dev mode, 212 under real
   systemd, and the 43-check load test under real systemd (`TESTS="smoke load"`), all passing. The script covers login, static and Node
   deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
   the swap, a failed deploy keeping the old release, rollback, upgrade tunnelling, 429/404/503/400,
@@ -695,11 +695,11 @@ Where the code differs from, or narrows, the design above:
 
 ## Milestones
 
-1. **Skeleton:** workspace, SQLite migrations, config, `serveit init`, login/session, empty dashboard.
+1. **Skeleton:** workspace, SQLite migrations, config, `rhinoserve init`, login/session, empty dashboard.
 2. **Deploy MVP:** project CRUD, clone, detect + build (Rust/Node/Go/static), dev-mode runner, deploy log in UI.
 3. **Serve (done):** proxy with host routing, health-gated swap, drain, rollback, domains, rate
    limiting, and the systemd runner.
 4. **Triggers (done):** GitHub webhook + polling, branch auto-deploy, previews.
 5. **Observability (done):** log streaming, metrics, uptime, alerts, audit log.
-6. **TLS + hardening:** ACME, encrypted variables, rate limits, `serveit install` (unit + user + dirs).
+6. **TLS + hardening:** ACME, encrypted variables, rate limits, `rhinoserve install` (unit + user + dirs).
 7. **Later:** workers/cron, Python stack, multi-server agent mode, services.

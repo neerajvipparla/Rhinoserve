@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# End-to-end test of HTTPS through Caddy in front of serveit, with a real Caddy and real
+# End-to-end test of HTTPS through Caddy in front of rhinoserve, with a real Caddy and real
 # certificates (from Caddy's own private CA, so no internet, domain or Let's Encrypt is needed).
 #
 #   CADDY_BIN=/path/to/caddy scripts/test-caddy.sh      # or have `caddy` on PATH
 #
 # Needs: caddy, git, curl, node, python3. Caddy runs on high ports with its own data directory and
-# never touches the system trust store. serveit runs in dev mode against a temporary directory.
+# never touches the system trust store. rhinoserve runs in dev mode against a temporary directory.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 CADDY="${CADDY_BIN:-$(command -v caddy || true)}"
 [ -x "${CADDY:-/nonexistent}" ] || { echo "caddy not found: put it on PATH or set CADDY_BIN"; exit 2; }
 cargo build -q
-BIN="${SERVEIT_BIN:-$PWD/target/debug/serveit}"
+BIN="${RHINOSERVE_BIN:-$PWD/target/debug/rhinoserve}"
 WORK="${1:-$(mktemp -d)}"
 B="${B:-19100}"; P=$((B + 1)); H=$((B + 2)); S=$((B + 3))   # dashboard, proxy, caddy http, caddy https
 BASE="http://127.0.0.1:$B"; JAR="$WORK/cookies.txt"
 SERVER_PID=""; CADDY_PID=""
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
-fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; echo "--- serveit ---"; tail -20 "$WORK/serveit.log" 2>/dev/null || true; echo "--- caddy ---"; tail -25 "$WORK/caddy.log" 2>/dev/null || true; exit 1; }
+fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; echo "--- rhinoserve ---"; tail -20 "$WORK/rhinoserve.log" 2>/dev/null || true; echo "--- caddy ---"; tail -25 "$WORK/caddy.log" 2>/dev/null || true; exit 1; }
 cleanup() { [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true; [ -n "$CADDY_PID" ] && kill "$CADDY_PID" 2>/dev/null || true; }
 trap cleanup EXIT
 # Counting matches reads all of the input; `grep -q` would kill the producer with SIGPIPE under pipefail.
@@ -41,10 +41,10 @@ require('http').createServer((req, res) => {
 EOF
 git -C "$WORK/app" add -A && git -C "$WORK/app" -c user.name=t -c user.email=t@t commit -q -m v1
 
-# ---- serveit, behind Caddy: proxy on loopback only, forwarding headers trusted ----
+# ---- rhinoserve, behind Caddy: proxy on loopback only, forwarding headers trusted ----
 printf 'password123' | "$BIN" --dev --data-dir "$WORK/data" init --username admin --password-stdin >/dev/null
 "$BIN" --dev --data-dir "$WORK/data" serve --bind "127.0.0.1:$B" --proxy-bind "127.0.0.1:$P" \
-  --dashboard-host dash.localhost --trust-local-proxy --secure-cookies >"$WORK/serveit.log" 2>&1 &
+  --dashboard-host dash.localhost --trust-local-proxy --secure-cookies >"$WORK/rhinoserve.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 50); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
 curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/login"
@@ -69,14 +69,14 @@ for _ in $(seq 1 120); do s=$(api "/api/v1/deploys/$D" | json "d['status']"); ca
 
 echo "permission check"
 ask() { curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/caddy/ask?domain=$1"; }
-[ "$(ask app.localhost)" = 200 ] && pass "serveit approves a certificate for a domain a project uses" || fail "ask refused app.localhost"
+[ "$(ask app.localhost)" = 200 ] && pass "rhinoserve approves a certificate for a domain a project uses" || fail "ask refused app.localhost"
 [ "$(ask dash.localhost)" = 200 ] && pass "and for the dashboard's own host name" || fail "ask refused the dashboard host"
 [ "$(ask evil.localhost)" = 404 ] && pass "but not for a name nothing serves" || fail "ask approved an unknown name"
 [ "$(ask '')" = 404 ] && pass "and not for an empty request" || fail "ask approved an empty name"
 
 echo "https"
 out=$(tls app.localhost /hdrs) || fail "no HTTPS answer from app.localhost"
-echo "$out" | has '"path":"/hdrs"' && pass "HTTPS reaches the app through Caddy and serveit" || fail "unexpected answer: $out"
+echo "$out" | has '"path":"/hdrs"' && pass "HTTPS reaches the app through Caddy and rhinoserve" || fail "unexpected answer: $out"
 echo "$out" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); assert d['xfp']=='https', d" && pass "the app is told the visitor used https (X-Forwarded-Proto)" || fail "app was told http: $out"
 echo "$out" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); assert d['xff']=='127.0.0.1', d" && pass "the app sees the visitor's address, not Caddy's hop" || fail "wrong client address: $out"
 spoofed=$(tls app.localhost /hdrs -H 'X-Forwarded-For: 6.6.6.6' -H 'X-Forwarded-Proto: http')
@@ -88,16 +88,16 @@ echo "http to https"
 read -r code url < <(curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' --max-time 10 --resolve "app.localhost:$H:127.0.0.1" "http://app.localhost:$H/some/path?x=1")
 [ "$code" = 301 ] && [ "$url" = "https://app.localhost:$S/some/path?x=1" ] && pass "plain HTTP is redirected to HTTPS, path and query kept" || fail "redirect was $code $url"
 
-echo "names serveit does not serve"
+echo "names rhinoserve does not serve"
 if curl -sk --max-time 10 -o /dev/null --resolve "evil.localhost:$S:127.0.0.1" "https://evil.localhost:$S/"; then fail "a certificate was issued for a name nothing serves"; else pass "no certificate is issued for it, so the TLS handshake fails"; fi
 tail -50 "$WORK/caddy.log" | has 'evil.localhost' && pass "(Caddy logged the refusal)" || pass "(the refusal is not in Caddy's log, but the handshake failed)"
 
 echo "domains change without touching Caddy"
 curl -s -b "$JAR" -o /dev/null --data-urlencode $'domains=app.localhost\nsecond.localhost' "$BASE/projects/$ID/domains"
-tls second.localhost /hdrs | has '"host":"second.localhost:'"$S"'"' && pass "a domain added in serveit gets HTTPS with no change to Caddy" || fail "new domain not served over HTTPS"
+tls second.localhost /hdrs | has '"host":"second.localhost:'"$S"'"' && pass "a domain added in rhinoserve gets HTTPS with no change to Caddy" || fail "new domain not served over HTTPS"
 curl -s -b "$JAR" -o /dev/null --data-urlencode 'domains=app.localhost' "$BASE/projects/$ID/domains"
 [ "$(ask second.localhost)" = 404 ] && pass "a removed domain is no longer approved" || fail "removed domain still approved"
-[ "$(tls second.localhost /hdrs -o /dev/null -w '%{http_code}')" = 404 ] && pass "and serveit stops serving it (the cached certificate is not enough)" || fail "removed domain still served"
+[ "$(tls second.localhost /hdrs -o /dev/null -w '%{http_code}')" = 404 ] && pass "and rhinoserve stops serving it (the cached certificate is not enough)" || fail "removed domain still served"
 
 echo "dashboard over https"
 code=$(tls dash.localhost /login -o /dev/null -w '%{http_code}')
@@ -109,7 +109,7 @@ awk '/sv_session/ {print $4}' "$WORK/jar2" | has 'TRUE' && pass "(the cookie is 
 [ "$(curl -sk --max-time 10 --resolve "dash.localhost:$S:127.0.0.1" -b "$WORK/jar2" -o /dev/null -w '%{http_code}' "https://dash.localhost:$S/")" = 200 ] && pass "and that session works on the dashboard" || fail "session did not work over HTTPS"
 
 echo "direct access"
-[ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: app.localhost' "http://127.0.0.1:$P/")" = 200 ] && pass "serveit's own proxy still answers on loopback (Caddy is the only way in from outside)" || fail "proxy not answering"
+[ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: app.localhost' "http://127.0.0.1:$P/")" = 200 ] && pass "rhinoserve's own proxy still answers on loopback (Caddy is the only way in from outside)" || fail "proxy not answering"
 
 echo
 echo "all caddy checks passed"

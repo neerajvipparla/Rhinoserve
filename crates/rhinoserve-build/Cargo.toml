@@ -1,0 +1,15 @@
+[package]
+name = "rhinoserve-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+serde = "1.0.229"
+serde_json = "1.0.154"
+rhinoserve-core = { version = "0.1.0", path = "../rhinoserve-core" }
+toml = "1.1.8"
+
+[dev-dependencies]
+tempfile = "3.27.0"

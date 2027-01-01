@@ -1,0 +1,190 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Unix seconds -> `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn fmt_ts(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Project names become hostnames later, so keep them DNS-label shaped.
+pub fn validate_name(name: &str) -> Result<(), &'static str> {
+    let ok = !name.is_empty()
+        && name.len() <= 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err("name must be 1-40 chars of a-z, 0-9 and '-', not starting or ending with '-'")
+    }
+}
+
+pub fn validate_branch(branch: &str) -> Result<(), &'static str> {
+    let ok = !branch.is_empty()
+        && branch.len() <= 200
+        && !branch.starts_with('-')
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    if ok {
+        Ok(())
+    } else {
+        Err("invalid branch name")
+    }
+}
+
+/// Read a file a repository controls, refusing symlinks. Releases are extracted from untrusted
+/// git content, and rhinoserve reads `package.json` etc. with its own privileges: a symlink to
+/// `/etc/shadow` must not be followed (a TOML parse error would even echo the content).
+pub fn read_regular(path: &std::path::Path) -> std::io::Result<String> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::other(format!(
+            "{} must be a regular file (not a symlink)",
+            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+        )));
+    }
+    std::fs::read_to_string(path)
+}
+
+/// Strip `user:password@` from a URL so credentials never reach a log line.
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+    match authority.rsplit_once('@') {
+        Some((_, host)) if path.is_empty() => format!("{scheme}://***@{host}"),
+        Some((_, host)) => format!("{scheme}://***@{host}/{path}"),
+        None => url.to_string(),
+    }
+}
+
+/// Lowercase a hostname and validate it as DNS labels (no wildcards, ports or trailing dot).
+pub fn normalize_domain(input: &str) -> Result<String, String> {
+    let d = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if d.is_empty() || d.len() > 253 || !d.split('.').all(label_ok) {
+        return Err(format!("`{}` is not a valid domain name", input.trim()));
+    }
+    Ok(d)
+}
+
+/// Accepts https/http/ssh/git URLs, scp-style `git@host:path`, `file://` URLs and absolute
+/// local paths. Rejects leading `-` (option injection) and git's `ext::` style transports.
+pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
+    let url = url.trim();
+    if url.is_empty() || url.len() > 500 || url.starts_with('-') || url.contains("::") {
+        return Err("invalid repository URL");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("repository URL must not contain whitespace");
+    }
+    let ok = ["https://", "http://", "ssh://", "git://", "file://", "/"]
+        .iter()
+        .any(|p| url.starts_with(p))
+        || url.starts_with("git@");
+    if ok {
+        Ok(())
+    } else {
+        Err("repository URL must be https://, ssh://, git@host:path, file:// or an absolute path")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_timestamps() {
+        assert_eq!(fmt_ts(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(fmt_ts(1_700_000_000), "2023-11-14 22:13:20 UTC");
+        assert_eq!(fmt_ts(951_782_400), "2000-02-29 00:00:00 UTC");
+    }
+
+    #[test]
+    fn read_regular_refuses_symlinks_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, "hello").unwrap();
+        assert_eq!(read_regular(&real).unwrap(), "hello");
+
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = read_regular(&link).unwrap_err().to_string();
+        assert!(err.contains("regular file"), "{err}");
+        assert!(read_regular(dir.path()).is_err());
+        assert_eq!(read_regular(&dir.path().join("missing")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn redacts_url_credentials() {
+        assert_eq!(redact_url("https://bob:s3cret@github.com/a/b.git"), "https://***@github.com/a/b.git");
+        assert_eq!(redact_url("https://token@github.com"), "https://***@github.com");
+        assert_eq!(redact_url("https://github.com/a/b.git"), "https://github.com/a/b.git");
+        assert_eq!(redact_url("git@github.com:a/b.git"), "git@github.com:a/b.git");
+        assert_eq!(redact_url("/srv/repo"), "/srv/repo");
+        assert!(!redact_url("ssh://u:p@h/x").contains(":p@"));
+    }
+
+    #[test]
+    fn normalizes_domains() {
+        assert_eq!(normalize_domain(" API.Example.com. ").unwrap(), "api.example.com");
+        assert_eq!(normalize_domain("my-app.localhost").unwrap(), "my-app.localhost");
+        for bad in ["", "a b.com", "-a.com", "a..com", "*.example.com", "a.com:80", "a_b.com", "http://a.com"] {
+            assert!(normalize_domain(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn validates_inputs() {
+        assert!(validate_name("my-api").is_ok());
+        assert!(validate_name("My_Api").is_err());
+        assert!(validate_name("-x").is_err());
+        assert!(validate_branch("feature/login-2").is_ok());
+        assert!(validate_branch("--upload-pack=x").is_err());
+        assert!(validate_branch("a..b").is_err());
+        assert!(validate_repo_url("https://github.com/a/b.git").is_ok());
+        assert!(validate_repo_url("git@github.com:a/b.git").is_ok());
+        assert!(validate_repo_url("/tmp/repo").is_ok());
+        assert!(validate_repo_url("ext::sh -c evil").is_err());
+        assert!(validate_repo_url("--upload-pack=evil").is_err());
+    }
+}

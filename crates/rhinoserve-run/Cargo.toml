@@ -1,0 +1,19 @@
+[package]
+name = "rhinoserve-run"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+axum = "0.8.9"
+libc = "0.2.191"
+rhinoserve-core = { version = "0.1.0", path = "../rhinoserve-core" }
+tokio = { version = "1.54.0", features = ["full"] }
+tower-http = { version = "0.7.1", features = ["fs"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tower = "0.5"

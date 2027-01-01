@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Runs serveit's whole test suite against real PostgreSQL servers in throwaway containers (the
-# containers exist only for the test; serveit itself never uses Docker):
+# Runs rhinoserve's whole test suite against real PostgreSQL servers in throwaway containers (the
+# containers exist only for the test; rhinoserve itself never uses Docker):
 #
 #   - a plain server, for every store/web/proxy test (they run on SQLite normally and on
-#     PostgreSQL when SERVEIT_TEST_DATABASE_URL is set), and
+#     PostgreSQL when RHINOSERVE_TEST_DATABASE_URL is set), and
 #   - a TLS server whose certificate is signed by a private CA, the way a hosted database
 #     (Supabase, Neon, RDS) presents itself, for the sslmode / sslrootcert tests.
 #
@@ -15,8 +15,8 @@ cd "$(dirname "$0")/.."
 
 PG_VERSION="${PG_VERSION:-16}"
 IMG="postgres:$PG_VERSION"
-PLAIN=serveit-pg-test
-TLS=serveit-pg-tls
+PLAIN=rhinoserve-pg-test
+TLS=rhinoserve-pg-tls
 OUT=$(mktemp -d)
 cleanup() {
   [ -n "${KEEP:-}" ] || docker rm -f "$PLAIN" "$TLS" >/dev/null 2>&1 || true
@@ -26,7 +26,7 @@ trap cleanup EXIT
 
 ready() { # container
   for _ in $(seq 1 60); do
-    docker exec "$1" pg_isready -U postgres -d serveit >/dev/null 2>&1 && sleep 2 && return 0
+    docker exec "$1" pg_isready -U postgres -d rhinoserve >/dev/null 2>&1 && sleep 2 && return 0
     sleep 1
   done
   echo "$1 did not become ready"; docker logs "$1" | tail -20; exit 1
@@ -34,10 +34,10 @@ ready() { # container
 
 docker rm -f "$PLAIN" "$TLS" >/dev/null 2>&1 || true
 echo "== starting PostgreSQL $PG_VERSION (plain)"
-docker run -d --name "$PLAIN" -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=serveit -p 55432:5432 "$IMG" >/dev/null
+docker run -d --name "$PLAIN" -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=rhinoserve -p 55432:5432 "$IMG" >/dev/null
 
 echo "== starting PostgreSQL $PG_VERSION (TLS, private CA)"
-docker run -d --name "$TLS" -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=serveit -p 55433:5432 "$IMG" sh -c '
+docker run -d --name "$TLS" -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=rhinoserve -p 55433:5432 "$IMG" sh -c '
   set -e
   cd /var/lib/postgresql
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Test CA" -keyout ca.key -out ca.crt 2>/dev/null
@@ -52,8 +52,8 @@ docker cp "$TLS":/var/lib/postgresql/ca.crt "$OUT/ca.crt"
 
 echo "== every test on SQLite, then again on PostgreSQL $PG_VERSION"
 cargo test --workspace -q
-SERVEIT_TEST_DATABASE_URL="postgres://postgres:pw@127.0.0.1:55432/serveit?sslmode=disable" \
-SERVEIT_TEST_TLS_URL="postgres://postgres:pw@localhost:55433/serveit" \
-SERVEIT_TEST_TLS_CA="$OUT/ca.crt" \
+RHINOSERVE_TEST_DATABASE_URL="postgres://postgres:pw@127.0.0.1:55432/rhinoserve?sslmode=disable" \
+RHINOSERVE_TEST_TLS_URL="postgres://postgres:pw@localhost:55433/rhinoserve" \
+RHINOSERVE_TEST_TLS_CA="$OUT/ca.crt" \
   cargo test --workspace -q
 echo "all tests passed on SQLite and PostgreSQL $PG_VERSION"

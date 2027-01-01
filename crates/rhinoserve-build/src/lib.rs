@@ -1,0 +1,320 @@
+//! Stack detection: look at a checked-out release and decide how to build and run it.
+//!
+//! Detection order is Rust, Go, Node, static. `rhinoserve.toml` overrides any detected step.
+//! Toolchains are assumed to be on `PATH`; installing them on demand is a later milestone.
+
+use anyhow::{Result, bail};
+use rhinoserve_core::config::ProjectConfig;
+use rhinoserve_core::models::{Plan, RunKind};
+use std::path::{Component, Path};
+
+pub fn detect(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
+    let mut plan = match detect_stack(dir) {
+        Ok(plan) => plan,
+        // An explicit [app] start or [static] dir is enough to run a repo with no known stack.
+        Err(_) if cfg.app.start.is_some() || cfg.static_site.dir.is_some() => Plan {
+            stack: if cfg.app.start.is_some() { "custom" } else { "static" }.into(),
+            install: None,
+            build: vec![],
+            run: RunKind::Static {
+                dir: ".".into(),
+                spa: false,
+            },
+            health: None,
+            rate_limit: None,
+        },
+        Err(e) => return Err(e),
+    };
+
+    if let Some(install) = &cfg.build.install {
+        plan.install = Some(install.clone());
+    }
+    if let Some(commands) = &cfg.build.commands {
+        plan.build = commands.clone();
+    }
+    if let Some(start) = &cfg.app.start {
+        plan.run = RunKind::Command { cmd: start.clone() };
+    }
+    if let Some(sub) = &cfg.static_site.dir {
+        check_relative(sub)?;
+        // An explicit [static] dir wins unless the app also set a start command.
+        if cfg.app.start.is_none() {
+            plan.run = RunKind::Static {
+                dir: sub.clone(),
+                spa: cfg.static_site.spa,
+            };
+        }
+    } else if let RunKind::Static { spa, .. } = &mut plan.run {
+        *spa = cfg.static_site.spa;
+    }
+    plan.health = cfg.app.health.clone();
+    plan.rate_limit = match &cfg.app.rate_limit {
+        Some(rl) => Some(rl.resolve().map_err(|e| anyhow::anyhow!(e))?),
+        None => None,
+    };
+
+    if let RunKind::Static { dir: sub, .. } = &plan.run {
+        if !dir.join(sub).is_dir() {
+            bail!("static directory `{sub}` does not exist in the repository");
+        }
+    }
+    Ok(plan)
+}
+
+fn check_relative(p: &str) -> Result<()> {
+    let path = Path::new(p);
+    let ok = !path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !ok {
+        bail!("`{p}` must be a relative path inside the repository");
+    }
+    Ok(())
+}
+
+fn detect_stack(dir: &Path) -> Result<Plan> {
+    if dir.join("Cargo.toml").is_file() {
+        return rust(dir);
+    }
+    if dir.join("go.mod").is_file() {
+        return Ok(Plan {
+            stack: "go".into(),
+            install: None,
+            build: vec!["go build -o app .".into()],
+            run: RunKind::Command {
+                cmd: "./app".into(),
+            },
+            health: None,
+            rate_limit: None,
+        });
+    }
+    if dir.join("package.json").is_file() {
+        return node(dir);
+    }
+    if dir.join("index.html").is_file() {
+        return Ok(Plan {
+            stack: "static".into(),
+            install: None,
+            build: vec![],
+            run: RunKind::Static {
+                dir: ".".into(),
+                spa: false,
+            },
+            health: None,
+            rate_limit: None,
+        });
+    }
+    bail!(
+        "could not detect the stack (looked for Cargo.toml, go.mod, package.json, index.html); \
+         add a rhinoserve.toml with [app] start = \"...\""
+    )
+}
+
+fn rust(dir: &Path) -> Result<Plan> {
+    let text = rhinoserve_core::util::read_regular(&dir.join("Cargo.toml"))?;
+    let manifest: toml::Value = toml::from_str(&text)?;
+    let bin = manifest
+        .get("bin")
+        .and_then(|b| b.as_array())
+        .and_then(|b| b.first())
+        .and_then(|b| b.get("name"))
+        .and_then(|n| n.as_str())
+        .or_else(|| {
+            manifest
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(|n| n.as_str())
+        });
+    let Some(bin) = bin else {
+        bail!(
+            "Cargo.toml has no [package] name (workspace root?); \
+             set [app] start = \"./target/release/<bin>\" in rhinoserve.toml"
+        );
+    };
+    if bin.contains(['/', ' ', '\'', '"', '$', ';']) {
+        bail!("unsupported binary name `{bin}`");
+    }
+    Ok(Plan {
+        stack: "rust".into(),
+        install: None,
+        build: vec!["cargo build --release".into()],
+        run: RunKind::Command {
+            cmd: format!("./target/release/{bin}"),
+        },
+        health: None,
+            rate_limit: None,
+    })
+}
+
+fn node(dir: &Path) -> Result<Plan> {
+    let pkg: serde_json::Value = serde_json::from_str(&rhinoserve_core::util::read_regular(
+        &dir.join("package.json"),
+    )?)
+    .map_err(|e| anyhow::anyhow!("package.json: {e}"))?;
+    let scripts = pkg.get("scripts");
+    let has_script = |name: &str| scripts.and_then(|s| s.get(name)).is_some_and(|v| v.is_string());
+
+    let (pm, install) = if dir.join("pnpm-lock.yaml").is_file() {
+        ("pnpm", "pnpm install --frozen-lockfile")
+    } else if dir.join("yarn.lock").is_file() {
+        ("yarn", "yarn install --frozen-lockfile")
+    } else if dir.join("package-lock.json").is_file() || dir.join("npm-shrinkwrap.json").is_file()
+    {
+        ("npm", "npm ci")
+    } else {
+        ("npm", "npm install")
+    };
+
+    let build = if has_script("build") {
+        vec![format!("{pm} run build")]
+    } else {
+        vec![]
+    };
+
+    let cmd = if has_script("start") {
+        format!("{pm} start")
+    } else if let Some(main) = pkg.get("main").and_then(|m| m.as_str()) {
+        check_relative(main)?;
+        format!("node {main}")
+    } else if dir.join("index.js").is_file() {
+        "node index.js".into()
+    } else {
+        bail!("package.json has no `start` script or `main`; set [app] start in rhinoserve.toml");
+    };
+
+    Ok(Plan {
+        stack: "node".into(),
+        install: Some(install.into()),
+        build,
+        run: RunKind::Command { cmd },
+        health: None,
+            rate_limit: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in files {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        dir
+    }
+
+    fn cmd(plan: &Plan) -> &str {
+        match &plan.run {
+            RunKind::Command { cmd } => cmd,
+            other => panic!("expected command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detects_rust_with_package_name_and_bin_override() {
+        let d = repo(&[("Cargo.toml", "[package]\nname = \"api\"\nversion = \"0.1.0\"\n")]);
+        let p = detect(d.path(), &ProjectConfig::default()).unwrap();
+        assert_eq!(p.stack, "rust");
+        assert_eq!(p.build, vec!["cargo build --release"]);
+        assert_eq!(cmd(&p), "./target/release/api");
+
+        let d = repo(&[(
+            "Cargo.toml",
+            "[package]\nname = \"api\"\n[[bin]]\nname = \"server\"\npath = \"src/main.rs\"\n",
+        )]);
+        assert_eq!(cmd(&detect(d.path(), &ProjectConfig::default()).unwrap()), "./target/release/server");
+    }
+
+    #[test]
+    fn rust_workspace_root_needs_config() {
+        let d = repo(&[("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n")]);
+        assert!(detect(d.path(), &ProjectConfig::default()).is_err());
+    }
+
+    #[test]
+    fn detects_go() {
+        let d = repo(&[("go.mod", "module x\n")]);
+        let p = detect(d.path(), &ProjectConfig::default()).unwrap();
+        assert_eq!((p.stack.as_str(), cmd(&p)), ("go", "./app"));
+    }
+
+    #[test]
+    fn node_picks_package_manager_and_scripts() {
+        let d = repo(&[
+            ("package.json", r#"{"scripts":{"build":"tsc","start":"node dist/s.js"}}"#),
+            ("pnpm-lock.yaml", ""),
+        ]);
+        let p = detect(d.path(), &ProjectConfig::default()).unwrap();
+        assert_eq!(p.install.as_deref(), Some("pnpm install --frozen-lockfile"));
+        assert_eq!(p.build, vec!["pnpm run build"]);
+        assert_eq!(cmd(&p), "pnpm start");
+
+        let d = repo(&[("package.json", r#"{"main":"server.js"}"#)]);
+        let p = detect(d.path(), &ProjectConfig::default()).unwrap();
+        assert_eq!(p.install.as_deref(), Some("npm install"));
+        assert!(p.build.is_empty());
+        assert_eq!(cmd(&p), "node server.js");
+
+        let d = repo(&[("package.json", "{}")]);
+        assert!(detect(d.path(), &ProjectConfig::default()).is_err());
+    }
+
+    #[test]
+    fn detects_static_and_spa_flag() {
+        let d = repo(&[("index.html", "<h1>hi</h1>")]);
+        let cfg = rhinoserve_core::config::parse("[static]\nspa = true\n").unwrap().0;
+        let p = detect(d.path(), &cfg).unwrap();
+        assert_eq!(p.run, RunKind::Static { dir: ".".into(), spa: true });
+    }
+
+    #[test]
+    fn config_overrides_detection() {
+        let d = repo(&[("package.json", r#"{"scripts":{"start":"x"}}"#)]);
+        let cfg = rhinoserve_core::config::parse(
+            "[app]\nstart = \"node custom.js\"\nhealth = \"/up\"\n[build]\ninstall = \"true\"\ncommands = [\"echo a\", \"echo b\"]\n",
+        )
+        .unwrap()
+        .0;
+        let p = detect(d.path(), &cfg).unwrap();
+        assert_eq!(p.install.as_deref(), Some("true"));
+        assert_eq!(p.build, vec!["echo a", "echo b"]);
+        assert_eq!(cmd(&p), "node custom.js");
+        assert_eq!(p.health.as_deref(), Some("/up"));
+    }
+
+    #[test]
+    fn static_dir_must_exist_and_stay_inside() {
+        let d = repo(&[("public/index.html", "x")]);
+        let ok = rhinoserve_core::config::parse("[static]\ndir = \"public\"\n").unwrap().0;
+        assert!(matches!(detect(d.path(), &ok).unwrap().run, RunKind::Static { .. }));
+
+        let missing = rhinoserve_core::config::parse("[static]\ndir = \"nope\"\n").unwrap().0;
+        assert!(detect(d.path(), &missing).is_err());
+
+        let escape = rhinoserve_core::config::parse("[static]\ndir = \"../etc\"\n").unwrap().0;
+        assert!(detect(d.path(), &escape).is_err());
+    }
+
+    #[test]
+    fn symlinked_manifests_are_not_followed() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "root:x:0:0\n").unwrap();
+        let d = repo(&[]);
+        std::os::unix::fs::symlink(outside.path().join("secret"), d.path().join("Cargo.toml")).unwrap();
+        let err = detect(d.path(), &ProjectConfig::default()).unwrap_err().to_string();
+        assert!(err.contains("regular file"), "{err}");
+        assert!(!err.contains("root:x"), "file content must not leak into the error: {err}");
+    }
+
+    #[test]
+    fn unknown_stack_errors() {
+        let d = repo(&[("README.md", "hi")]);
+        let err = detect(d.path(), &ProjectConfig::default()).unwrap_err().to_string();
+        assert!(err.contains("could not detect"));
+    }
+}

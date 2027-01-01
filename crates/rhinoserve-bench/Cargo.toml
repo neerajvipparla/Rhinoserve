@@ -1,0 +1,10 @@
+[package]
+name = "rhinoserve-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Load generator used by scripts/loadtest.sh. A dev tool; not part of the rhinoserve binary."
+
+[dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "time", "io-util", "macros", "sync"] }

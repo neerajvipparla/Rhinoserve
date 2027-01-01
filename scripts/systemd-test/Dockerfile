@@ -1,5 +1,5 @@
-# A throwaway Linux box with systemd as PID 1, used only to test serveit's systemd runner.
-# serveit itself never uses Docker.
+# A throwaway Linux box with systemd as PID 1, used only to test rhinoserve's systemd runner.
+# rhinoserve itself never uses Docker.
 FROM debian:bookworm
 ENV container=docker DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \

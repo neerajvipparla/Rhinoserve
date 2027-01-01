@@ -1,0 +1,82 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # The oldest Rust the README promises.
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.89 --profile minimal && rustup default 1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --locked
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
+  # The same tests with the data in PostgreSQL instead of SQLite (the runner ships a server).
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'pw'" -c 'CREATE DATABASE rhinoserve'
+      - run: cargo test --workspace --locked -- --test-threads 4
+        env:
+          RHINOSERVE_TEST_DATABASE_URL: postgresql://postgres:pw@127.0.0.1:5432/rhinoserve?sslmode=disable
+
+  # The end-to-end tests, once as plain processes and once with real systemd units, users and sandbox.
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [dev, system]
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p rhinoserve
+      - if: matrix.mode == 'dev'
+        run: RHINOSERVE_BIN="$PWD/target/debug/rhinoserve" scripts/smoke.sh
+      - if: matrix.mode == 'system'
+        run: |
+          sudo install -m 0755 target/debug/rhinoserve /usr/local/bin/rhinoserve
+          # Builds run as an unprivileged user with a plain system PATH, so the tools must be there.
+          sudo ln -sf "$(command -v node)" /usr/local/bin/node
+          sudo ln -sf "$(command -v npm)" /usr/local/bin/npm
+          sudo mkdir -p /root/rhinoserve-smoke
+          sudo env RHINOSERVE_MODE=system RHINOSERVE_BIN=/usr/local/bin/rhinoserve scripts/smoke.sh /root/rhinoserve-smoke

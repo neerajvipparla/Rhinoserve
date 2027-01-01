@@ -2,7 +2,7 @@
 # Load and behaviour tests for the proxy, rate limiting, request metrics and resource use.
 #
 #   scripts/loadtest.sh             dev mode, against a release build
-#   SERVEIT_MODE=system ...         the real systemd runner (run it with TESTS="load" scripts/test-systemd.sh)
+#   RHINOSERVE_MODE=system ...         the real systemd runner (run it with TESTS="load" scripts/test-systemd.sh)
 #
 # Every check states its pass criterion. Throughput figures are printed but not asserted, since
 # they depend on the machine; what is asserted is behaviour that must hold on any machine:
@@ -11,18 +11,18 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-MODE="${SERVEIT_MODE:-dev}"
-if [ -z "${SERVEIT_BIN:-}" ] || [ -z "${BENCH_BIN:-}" ]; then
-  cargo build --release -q -p serveit -p serveit-bench
+MODE="${RHINOSERVE_MODE:-dev}"
+if [ -z "${RHINOSERVE_BIN:-}" ] || [ -z "${BENCH_BIN:-}" ]; then
+  cargo build --release -q -p rhinoserve -p rhinoserve-bench
 fi
-SERVEIT="${SERVEIT_BIN:-$PWD/target/release/serveit}"
-BENCH="${BENCH_BIN:-$PWD/target/release/serveit-bench}"
+RHINOSERVE="${RHINOSERVE_BIN:-$PWD/target/release/rhinoserve}"
+BENCH="${BENCH_BIN:-$PWD/target/release/rhinoserve-bench}"
 WORK="${1:-$(mktemp -d)}"
 PORT="${PORT:-19400}"
 PPORT=$((PORT + 1000))
 BASE="http://127.0.0.1:$PORT"
 JAR="$WORK/jar"
-if [ "$MODE" = system ]; then DATA=/srv/serveit-load; DEVARG=(); else DATA="$WORK/data"; DEVARG=(--dev); fi
+if [ "$MODE" = system ]; then DATA=/srv/rhinoserve-load; DEVARG=(); else DATA="$WORK/data"; DEVARG=(--dev); fi
 SPID=""
 trap '[ -n "$SPID" ] && kill "$SPID" 2>/dev/null || true; wait 2>/dev/null || true' EXIT
 ulimit -n 8192 2>/dev/null || true
@@ -39,11 +39,11 @@ check() { # description, python expression (true = pass)
 }
 live() { api /api/v1/proxy/stats | j "[p for p in d['projects'] if p['name']=='$1'][0]['$2']"; }
 
-echo "mode: $MODE   release binaries: $(ls -la "$SERVEIT" | awk '{printf "%.1f MB", $5/1048576}') serveit"
+echo "mode: $MODE   release binaries: $(ls -la "$RHINOSERVE" | awk '{printf "%.1f MB", $5/1048576}') rhinoserve"
 mkdir -p "$WORK/app" "$WORK/open" "$WORK/site"
-mkrepo() { # dir, extra serveit.toml lines
+mkrepo() { # dir, extra rhinoserve.toml lines
   git -C "$1" init -q -b main
-  printf '[app]\nstart = "%s serve --port $PORT --body %s"\nhealth = "/"\n%s' "$BENCH" "${3:-v1}" "$2" >"$1/serveit.toml"
+  printf '[app]\nstart = "%s serve --port $PORT --body %s"\nhealth = "/"\n%s' "$BENCH" "${3:-v1}" "$2" >"$1/rhinoserve.toml"
   git -C "$1" add -A && git -C "$1" -c user.name=t -c user.email=t@t commit -q -m init
 }
 mkrepo "$WORK/app" $'[app.rate_limit]\nrequests_per_second = 100\nburst = 200\n'
@@ -51,8 +51,8 @@ mkrepo "$WORK/open" ""
 git -C "$WORK/site" init -q -b main && echo "<h1>site</h1>" >"$WORK/site/index.html"
 git -C "$WORK/site" add -A && git -C "$WORK/site" -c user.name=t -c user.email=t@t commit -q -m site
 
-printf 'load-password' | "$SERVEIT" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" init --username admin --password-stdin >/dev/null
-"$SERVEIT" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" serve --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" \
+printf 'load-password' | "$RHINOSERVE" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" init --username admin --password-stdin >/dev/null
+"$RHINOSERVE" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" serve --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" \
   --monitor-interval 2 --check-interval 2 --poll-interval 0 </dev/null >"$WORK/server.log" 2>&1 &
 SPID=$!
 for _ in $(seq 1 50); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
@@ -143,7 +143,7 @@ echo "zero-downtime redeploy under load (32 connections, 1500 req/s)"
 bench --addr "127.0.0.1:$PPORT" --host open.localhost -c 32 -d 18 -r 1500 >"$WORK/redeploy.json" &
 LOAD=$!
 sleep 4
-sed -i.bak 's/--body v1/--body v2/' "$WORK/open/serveit.toml" && rm "$WORK/open/serveit.toml.bak"
+sed -i.bak 's/--body v1/--body v2/' "$WORK/open/rhinoserve.toml" && rm "$WORK/open/rhinoserve.toml.bak"
 git -C "$WORK/open" -c user.name=t -c user.email=t@t commit -q -am v2
 OLD_PORT=$(api "/api/v1/deploys/$D_OPEN" | j "d['port']")
 D_OPEN2=$(deploy "$OPEN")
@@ -168,7 +168,7 @@ check "800 simultaneous connections: no errors, nothing dropped" "$(field "$R" e
 
 # =====================================================================================
 echo "an upstream that dies"
-if [ "$MODE" = system ]; then systemctl stop "serveit-$D_OPEN2.service"
+if [ "$MODE" = system ]; then systemctl stop "rhinoserve-$D_OPEN2.service"
 else kill -9 -- "-$(api "/api/v1/deploys/$D_OPEN2" | j "d['pid']")"; fi
 sleep 1
 U0=$(live open upstream_errors)
@@ -249,5 +249,5 @@ out=$(curl -s -b "$JAR" "$BASE/projects/$OPEN_ID"); echo "$out" | has 'Routes' &
   && pass "the project page lists the routes" || fail "project page lacks the routes table"
 
 echo
-echo "serveit at the end:$(( $(rss_kb) / 1024 )) MB RSS after ~2.6 million requests"
+echo "rhinoserve at the end:$(( $(rss_kb) / 1024 )) MB RSS after ~2.6 million requests"
 echo "all load checks passed"
