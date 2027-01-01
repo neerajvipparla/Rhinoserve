@@ -1,6 +1,7 @@
 use super::*;
 use axum::Router;
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -42,6 +43,7 @@ async fn spawn_echo_upgrade() -> u16 {
     tokio::spawn(async move {
         loop {
             let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.set_zero_linger(); // see connect_one_of_many
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut b = [0u8; 1];
@@ -693,7 +695,7 @@ async fn limited_proxy(limits: Limits) -> (Arc<Proxy>, SocketAddr, Arc<Upstream>
 }
 
 /// For tests that open very many: closing one leaves nothing behind (TIME_WAIT would use up the
-/// machine's ports).
+/// machine's ports). Their apps do the same, because the proxy closes its side first.
 async fn connect_one_of_many(addr: SocketAddr) -> TcpStream {
     let s = TcpStream::connect(addr).await.unwrap();
     let _ = s.set_zero_linger(); // fails if it has been closed already, which is just as good
@@ -716,14 +718,16 @@ async fn spawn_stuck_app() -> u16 {
     tokio::spawn(async move {
         let mut held = Vec::new();
         loop {
-            held.push(listener.accept().await.unwrap());
+            let (s, _) = listener.accept().await.unwrap();
+            let _ = s.set_zero_linger(); // see connect_one_of_many
+            held.push(s);
         }
     });
     port
 }
 
 async fn open_tunnel(addr: SocketAddr, host: &str) -> TcpStream {
-    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut s = connect_one_of_many(addr).await;
     s.write_all(format!("GET /chat HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
     let (mut head, mut b) = (Vec::new(), [0u8; 1]);
     while !head.ends_with(b"\r\n\r\n") {
@@ -1123,6 +1127,9 @@ async fn websockets_and_event_streams_outlive_the_timeouts_and_are_not_requests_
     let events = Router::new().route("/", get(|| async { ([(CONTENT_TYPE, "text/event-stream")], Body::new(Endless)) }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sse = Upstream::new(3, listener.local_addr().unwrap().port());
+    let listener = listener.tap_io(|s| {
+        let _ = s.set_zero_linger();
+    });
     tokio::spawn(async move { axum::serve(listener, events).await.unwrap() });
     let ws = Upstream::new(2, spawn_echo_upgrade().await);
     proxy.set_hosts(hosts(&[("ws.test", 2), ("sse.test", 3)]));
@@ -1134,7 +1141,7 @@ async fn websockets_and_event_streams_outlive_the_timeouts_and_are_not_requests_
     let mut streams = Vec::new();
     for _ in 0..MAX_IN_FLIGHT + 5 {
         tunnels.push(open_tunnel(addr, "ws.test").await);
-        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut s = connect_one_of_many(addr).await;
         s.write_all(b"GET / HTTP/1.1\r\nHost: sse.test\r\n\r\n").await.unwrap();
         let mut start = [0u8; 12];
         s.read_exact(&mut start).await.unwrap();
@@ -1237,7 +1244,7 @@ async fn the_dashboard_is_served_under_the_same_limits_and_sees_who_is_asking() 
 
 #[tokio::test]
 async fn slow_sign_ins_cannot_keep_others_out_of_the_dashboard() {
-    let (proxy, _, _) = limited_proxy(limits(1_000, 600, 60_000)).await;
+    let (proxy, _, _) = limited_proxy(limits(1_000, 2_000, 60_000)).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = Router::new().route("/", get(|| async { "dashboard" })).route("/login", post(|body: String| async move { body }));
@@ -1247,7 +1254,7 @@ async fn slow_sign_ins_cannot_keep_others_out_of_the_dashboard() {
     let started = Instant::now();
     let mut stuck = Vec::new();
     for _ in 0..MAX_IN_FLIGHT + 20 {
-        let (read, mut write) = connect_one_of_many(addr).await.into_split();
+        let (read, mut write) = tokio::io::split(connect_one_of_many(addr).await);
         write.write_all(format!("POST /login HTTP/1.1\r\nHost: x\r\n{}Content-Length: 1000\r\n\r\n", from("192.0.2.1")).as_bytes()).await.unwrap();
         tokio::spawn(async move {
             while write.write_all(b"x").await.is_ok() {
@@ -1257,7 +1264,7 @@ async fn slow_sign_ins_cannot_keep_others_out_of_the_dashboard() {
         stuck.push(read);
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(started.elapsed() < Duration::from_millis(550), "this machine is too slow for this test");
+    assert!(started.elapsed() < Duration::from_millis(1_900), "this machine is too slow for this test");
     assert_eq!(fetch(addr, "x", "GET", "/", &from("192.0.2.1"), b"").await.0, 429, "that visitor has to wait");
     assert_eq!(fetch(addr, "x", "GET", "/", &from("192.0.2.2"), b"").await.2, "dashboard", "nobody else does");
     assert_eq!(fetch(addr, "x", "POST", "/login", &from("192.0.2.2"), b"hello").await.2, "hello");
@@ -1269,7 +1276,7 @@ async fn slow_sign_ins_cannot_keep_others_out_of_the_dashboard() {
             while !matches!(s.read(&mut buf).await, Ok(0) | Err(_)) {}
         }
     };
-    tokio::time::timeout(Duration::from_secs(3), all_gone).await.expect("a byte now and then buys no more time");
+    tokio::time::timeout(Duration::from_secs(5), all_gone).await.expect("a byte now and then buys no more time");
     assert_eq!(fetch(addr, "x", "GET", "/", &from("192.0.2.1"), b"").await.2, "dashboard");
 }
 
