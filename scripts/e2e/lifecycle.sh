@@ -300,14 +300,14 @@ check "another app does not notice" [ "$(via shop /)" = "$SHOP" -a "$(main_pid "
 echo "== stop and delete"
 post "$BASE/projects/$H/stop" >/dev/null
 check "stopping a project stops its workers" [ -z "$(workers "$H")$(units "rhinoserve-$D9.service")" ]
-inside shop "ln -s $VICTIM uploads/out; (setsid sleep 7474 &)" >/dev/null
+inside shop "ln -s $VICTIM uploads/out; (setsid sleep 7474 >/dev/null 2>&1 &)" >/dev/null # with our output it would hold up the answer
 run_job long >/dev/null
-soon eval '[ -n "$(units "rhinoserve-job-'"$S"'-*long*")" ]'
+check "(precondition) a job and a process of its own are running" soon eval '[ -n "$(units "rhinoserve-job-'"$S"'-*long*")" -a -n "$(pgrep -f "sleep 7474")" ]'
 post "$BASE/projects/$S/delete" >/dev/null
 post "$BASE/projects/$H/delete" >/dev/null
 post "$BASE/projects/$L/delete" >/dev/null
 check "no unit, slice or timer is left" [ -z "$(units 'rhinoserve-*')$(systemctl list-timers --all --no-legend 'rhinoserve*')" ]
-check "no process is left" [ -z "$(ps -eo user:20,pid,args | grep -E '^sv-' || true)$(pgrep -f 'sleep 7474|worker.sh|hog.py' || true)" ]
+check "no process is left" [ -z "$(ps -eo user:20,pid,args | grep -E '^sv-' || true)$(pgrep -f 'sleep 7474|worker\.sh|hog\.py' || true)" ]
 check "no user, no files, no variables" [ -z "$(grep '^sv-' /etc/passwd || true)$(ls "$DATA/projects")$(ls "$DATA/env")" ]
 check "no limit is left for the next project with the same number" [ -z "$(ls /run/systemd/system.control 2>/dev/null | grep rhinoserve || true)" ]
 check "what the links in kept folders point to is still there" [ "$(ls "$VICTIM")" = secret ]
