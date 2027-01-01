@@ -292,7 +292,7 @@ if [ "$MODE" = system ]; then
   curl -s "http://127.0.0.1:$P2/whoami" | python3 -c "import sys,json; u,g,gs=json.load(sys.stdin); assert u!=0 and gs==[g], (u,g,gs)" \
     && pass "app has no supplementary groups and is not uid 0" || fail "whoami: $(curl -s "http://127.0.0.1:$P2/whoami")"
   built=$(curl -s "http://127.0.0.1:$P2/built")
-  [ "$(echo "$built" | sed -n 1p)" != 0 ] && [ "$(echo "$built" | sed -n 2p | tr -d ' ')" = "$(echo "$built" | sed -n 1p)" ] \
+  [ "$(echo "$built" | sed -n 1p)" = "$(id -u "sv-$NID")" ] && [ "$(echo "$built" | sed -n 2p)" = "$(id -g "sv-$NID")" ] \
     && pass "the build ran as the project user with supplementary groups dropped" || fail "build identity: $built"
   if curl -s "http://127.0.0.1:$P2/buildenv" | hasE 'hunter2|RHINOSERVE'; then fail "rhinoserve's environment leaked into the build"; else pass "the build did not inherit rhinoserve's environment"; fi
   if curl -s "http://127.0.0.1:$P2/env" | has 'hunter2'; then fail "rhinoserve's environment leaked into the app"; else pass "the app did not inherit rhinoserve's environment"; fi
