@@ -667,7 +667,7 @@ Where the code differs from, or narrows, the design above:
     every diagnosis, the proxy token endpoint, the Cloudflare Caddyfile, and the enable/disable/failure/
     restart flows against a recording fake Caddy and a real listener move (including a regression test for
     the old port staying open under a multi-threaded runtime). `scripts/test-https-ui.sh` drives the real
-    forms with a **real Caddy**: 33 checks including turning it on, a certificate issued on demand, the app
+    forms with a **real Caddy**: 38 checks including turning it on, a certificate issued on demand, the app
     seeing https and the visitor's address, no certificate for an unserved name, the dashboard over HTTPS
     with a Secure cookie, surviving a rhinoserve restart, turning it off, and a port conflict rolling
     everything back with the proxy still serving.
