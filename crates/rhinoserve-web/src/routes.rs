@@ -290,15 +290,8 @@ impl FromRequestParts<AppState> for ClientIp {
 
     async fn from_request_parts(parts: &mut Parts, _state: &AppState) -> Result<Self, Infallible> {
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
-        let forwarded = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next_back())
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.parse::<std::net::IpAddr>().is_ok());
-        let ip = match (peer, forwarded) {
-            (Some(p), Some(f)) if p.is_loopback() => f,
+        let ip = match (peer, rhinoserve_proxy::forwarded_for(&parts.headers)) {
+            (Some(p), Some(f)) if p.is_loopback() => f.to_string(),
             (Some(p), _) => p.to_string(),
             (None, _) => String::new(),
         };
@@ -535,6 +528,7 @@ async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, head
             previews: preview_counts.get(&project.id).copied().unwrap_or(0),
             last_check,
             totals: totals.remove(&format!("p:{}", project.id)),
+            open_port: project.public_port.filter(|port| state.public_ports.is_open(*port, project.id)),
             project,
         });
     }
@@ -821,14 +815,7 @@ async fn save_public_port(
     if wanted.is_some() && state.opts.proxy_bind.is_none() {
         return refuse("the proxy is off. Start rhinoserve with --proxy-bind (for example 0.0.0.0:80) to use public ports".into());
     }
-    if let Err(e) = state.db.set_public_port(id, wanted) {
-        return refuse(format!("{e}"));
-    }
-    let errors = crate::ports::sync(&state).await;
-    if let Some((_, why)) = errors.into_iter().find(|(project, _)| *project == id) {
-        // Put the old value back so the page never claims a port that is not open.
-        state.db.set_public_port(id, p.public_port)?;
-        crate::ports::sync(&state).await;
+    if let Err(why) = crate::ports::change(&state, id, wanted).await {
         return refuse(why);
     }
     state.audit(
@@ -1758,8 +1745,8 @@ mod tests {
         let state = crate::state::test_state();
         let ip = |peer: &str, xff: Option<&str>| {
             let mut b = HttpRequest::builder().uri("/");
-            if let Some(x) = xff {
-                b = b.header("x-forwarded-for", x);
+            for header in xff.iter().flat_map(|x| x.split('|')) {
+                b = b.header("x-forwarded-for", header);
             }
             let mut req = b.body(()).unwrap();
             req.extensions_mut().insert(ConnectInfo::<SocketAddr>(format!("{peer}:1234").parse().unwrap()));
@@ -1768,6 +1755,7 @@ mod tests {
             async move { ClientIp::from_request_parts(&mut parts, &state).await.unwrap().0 }
         };
         assert_eq!(ip("127.0.0.1", Some("203.0.113.9")).await, "203.0.113.9", "our own proxy is believed");
+        assert_eq!(ip("127.0.0.1", Some("1.2.3.4|5.6.7.8, 203.0.113.9")).await, "203.0.113.9", "a proxy may add a header of its own");
         assert_eq!(ip("198.51.100.4", Some("1.2.3.4")).await, "198.51.100.4", "a stranger's header is not");
         assert_eq!(ip("127.0.0.1", Some("not-an-ip")).await, "127.0.0.1");
         assert_eq!(ip("198.51.100.4", None).await, "198.51.100.4");
@@ -2054,6 +2042,52 @@ mod tests {
         assert!(crate::state::closes(port).await);
         assert!(state.db.recent_audit(20, None).unwrap().iter().any(|e| e.action == "project.public_port" && e.detail == "removed"));
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn pages_link_to_where_visitors_reach_the_app_and_never_to_its_internal_port() {
+        let state = crate::state::test_state_with_proxy("127.0.0.1:8000".parse().unwrap());
+        let uid = state.db.create_user("admin", "h").unwrap();
+        state.db.create_session("tok", uid, 3600).unwrap();
+        let user = state.db.user_for_session("tok").unwrap().unwrap();
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        let deploy = state.db.create_deploy(id, "main", "manual").unwrap();
+        state.db.set_deploy_process(deploy, 41234, None).unwrap();
+        state.db.promote_deploy(id, deploy).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("dash.example.com:8080"));
+        let body = |r: Response| async move { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() };
+        let pages = || async {
+            let page = project_page(State(state.clone()), AuthUser(user.clone()), Path(id), Query(RoutesQuery { routes: None }), headers.clone()).await;
+            let list = dashboard(State(state.clone()), AuthUser(user.clone()), headers.clone()).await;
+            let pages = (body(page.ok().unwrap()).await, body(list.ok().unwrap()).await);
+            assert!(!pages.0.contains(":41234\"") && !pages.1.contains(":41234"), "no link to the internal port");
+            pages
+        };
+
+        let (page, list) = pages().await;
+        assert!(page.contains("no domain is set and no public port is open") && !page.contains("Live at"), "{page}");
+        assert!(list.contains("no domain yet"));
+
+        // A port that is saved but could not be opened leads nowhere.
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.db.set_public_port(id, Some(taken.local_addr().unwrap().port())).unwrap();
+        assert_eq!(crate::ports::sync(&state).await.len(), 1);
+        let (page, list) = pages().await;
+        assert!(!page.contains("Live at") && list.contains("no domain yet"), "{list}");
+
+        let port = crate::state::test_port();
+        crate::ports::change(&state, id, Some(port)).await.unwrap();
+        let (page, list) = pages().await;
+        assert!(page.contains(&format!("Live at <a href=\"http://dash.example.com:{port}\"")), "{page}");
+        assert!(list.contains(&format!("href=\"http://dash.example.com:{port}\"")));
+
+        // A domain comes first; everything else is listed after it.
+        state.db.set_project_domains(id, &["api.example.com".into(), "www.example.com".into()]).unwrap();
+        let (page, list) = pages().await;
+        assert!(page.contains("Live at <a href=\"http://api.example.com:8000\""), "{page}");
+        assert!(page.contains("Also at <a href=\"http://www.example.com:8000\"") && page.contains(&format!("Also at <a href=\"http://dash.example.com:{port}\"")));
+        assert!(list.contains("href=\"http://api.example.com:8000\""));
     }
 
     #[tokio::test]
