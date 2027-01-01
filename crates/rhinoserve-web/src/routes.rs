@@ -1825,7 +1825,7 @@ mod tests {
         // Another project with no traffic gets the empty state, not an empty table.
         let q = state.db.create_project("quiet", "/r", "main").unwrap();
         let empty = render_project_in(&state, &user, &state.db.get_project(q).unwrap().unwrap(), &HeaderMap::new(), None, None, 24).ok().unwrap().into_string();
-        assert!(empty.contains("No requests in the last 24 hour(s)"));
+        assert!(empty.contains("No requests in the last 24 hours"));
     }
 
     #[tokio::test]

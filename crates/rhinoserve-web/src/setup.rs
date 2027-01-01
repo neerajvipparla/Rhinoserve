@@ -321,6 +321,7 @@ fn domain_step(state: &AppState, done: bool, job: &https::Progress) -> Result<Ma
         return Ok(card(Some("This dashboard has its own address"), None, markup! {
             p { (views::ext_link(&url)) }
             p.help { "From now on, sign in there from any computer, without SSH. You can go on with the setup here or there." }
+            @if https::Settings::load(&state.db).mode == Mode::Internal { p.help { "Its certificate is from this server's own authority, so browsers warn about it until you trust that authority." } }
             div.card-actions { (next_button(Step::Domain, true)) a.btn.ghost href="/https" { "Change it on the HTTPS page" } }
         }));
     }
@@ -615,6 +616,7 @@ fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>,
         } @else if !status::is_active(&d.status) {
             (views::failed(d.error.as_deref().unwrap_or("The deploy was stopped")))
             div.row { (button("Try again")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Change its settings" } (finish("btn ghost")) }
+            p.help { "Is the repository address wrong? Delete the project on its page, then create it again in the Project step." }
         }
         section.card { div.card-header { (head("Build log")) } div.card-content { (log) } }
     })

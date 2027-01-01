@@ -584,7 +584,7 @@ fn routes_card(v: &ProjectPage) -> Markup {
     };
     card_flush("Routes", actions, html! {
         @if v.routes.is_empty() {
-            div.empty { "No requests in the last " (v.route_hours) " hour(s). Routes appear here once the proxy serves traffic for this project." }
+            div.empty { "No requests in the last " @if v.route_hours == 1 { "hour" } @else { (v.route_hours) " hours" } ". Visits through the project's domain show here." }
         } @else {
             div.table-wrap {
                 table {
