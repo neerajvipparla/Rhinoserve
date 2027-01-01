@@ -1,3 +1,5 @@
+<img src="crates/rhinoserve-web/src/logo.svg" width="96" alt="Rhino Serve logo">
+
 # Rhino Serve
 
 **Docker-free deploys and a dashboard for your backends, in one Rust binary.**

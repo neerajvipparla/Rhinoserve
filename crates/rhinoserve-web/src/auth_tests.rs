@@ -145,6 +145,7 @@ const PUBLIC: &[&str] = &[
     "/setup",                 // makes the first account, for whoever has the one-time link; see setup_tests.rs
     "/logout",                // ends the session it is sent with, if any
     "/static/app.css",        // the stylesheet
+    "/static/logo.svg",       // the logo
     "/hooks/github/{id}",     // signed with the project's webhook secret
     "/api/v1/caddy/ask",      // for Caddy, and refuses requests from other machines
 ];

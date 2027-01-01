@@ -8,12 +8,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 pub const CSS: &str = include_str!("ui.css");
+pub const LOGO: &str = include_str!("logo.svg");
 
-/// Short content hash of the stylesheet, so its URL changes when it does and it can be cached
-/// forever.
+/// Short content hash of the stylesheet and the logo, so their URLs change when they do and they can
+/// be cached forever.
 pub fn css_version() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
-    V.get_or_init(|| sha256_hex(CSS)[..10].to_string())
+    V.get_or_init(|| sha256_hex(concat!(include_str!("ui.css"), include_str!("logo.svg")))[..10].to_string())
 }
 
 /// How the browser that gets this page is connected.
@@ -73,7 +74,6 @@ pub enum Nav {
 /// Inline icons (24x24, stroke), a handful of Lucide-style paths. Tiny and cacheable with the page.
 pub fn icon(name: &str) -> Markup {
     let d = match name {
-        "logo" => r#"<rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/>"#,
         "box" => r#"<path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>"#,
         "bell" => r#"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>"#,
         "activity" => r#"<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>"#,
@@ -107,6 +107,7 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
             a href=(href) aria-current=[(active == nav).then_some("page")] title=(label) { (icon(ic)) span.label { (label) } }
         }
     };
+    let logo = format!("/static/logo.svg?v={}", css_version());
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -114,15 +115,14 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 @if refresh { meta http-equiv="refresh" content="3"; }
-                // An empty data URI stops browsers requesting /favicon.ico.
-                link rel="icon" href="data:,";
+                link rel="icon" type="image/svg+xml" href=(logo);
                 link rel="stylesheet" href=(format!("/static/app.css?v={}", css_version()));
                 title { (title) " · Rhino Serve" }
             }
             body {
                 header.topbar {
                     div.container {
-                        a.brand href="/" { (icon("logo")) span.label { "Rhino Serve" } }
+                        a.brand href="/" aria-label="Rhino Serve" { img src=(logo) alt=""; span.label { "Rhino Serve" } }
                         @if user.is_some() {
                             nav.nav aria-label="Main" {
                                 (link("/", "Projects", "box", Nav::Projects))
@@ -358,6 +358,7 @@ mod tests {
         assert!(html.contains(r#"href="/alerts" aria-current="page""#), "{html}");
         assert_eq!(html.matches("aria-current").count(), 1, "exactly one active link");
         assert!(html.contains(&format!("/static/app.css?v={}", css_version())));
+        assert_eq!(html.matches(&format!("/static/logo.svg?v={}", css_version())).count(), 2, "in the tab and in the top bar");
         assert!(html.contains(r#"rel="icon""#) && html.contains("<title>Alerts · Rhino Serve</title>"));
         let signed_out = page("Sign in", None, Nav::None, false, html! {}).into_string();
         assert!(!signed_out.contains("Sign out") && !signed_out.contains(r#"class="nav""#));

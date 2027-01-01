@@ -108,7 +108,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/projects/{id}/restart", post(crate::api::restart))
         .route("/projects/{id}/logs", get(app_log_page))
         .route("/projects/{id}/logs/stream", get(app_log_stream))
-        .route("/static/app.css", get(app_css))
+        .route("/static/app.css", get(async || static_file("text/css; charset=utf-8", crate::ui::CSS)))
+        .route("/static/logo.svg", get(async || static_file("image/svg+xml", crate::ui::LOGO)))
         .route("/api/v1/proxy/stats", get(api_proxy_stats))
         .route("/system", get(system_page))
         .route("/api/v1/system/metrics", get(api_system_metrics))
@@ -1348,14 +1349,14 @@ async fn app_log_stream(
 
 const CHART_WINDOW_SECS: i64 = 24 * 3600;
 
-/// The stylesheet: public, and cached for a year (its URL carries a content hash).
-async fn app_css() -> Response {
+/// The stylesheet or the logo: public, and cached for a year (the URL carries a content hash).
+fn static_file(content_type: &'static str, body: &'static str) -> Response {
     (
         [
-            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CONTENT_TYPE, content_type),
             (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
-        crate::ui::CSS,
+        body,
     )
         .into_response()
 }
