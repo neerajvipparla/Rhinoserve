@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux
@@ -27,8 +27,8 @@ jobs:
       - name: End to end on systemd
         run: |
           sudo install -m 0755 target/debug/rhinoserve /usr/local/bin/rhinoserve
-          sudo ln -sf "$(command -v node)" /usr/local/bin/node
-          sudo ln -sf "$(command -v npm)" /usr/local/bin/npm
+          [ -e /usr/local/bin/node ] || sudo ln -s "$(command -v node)" /usr/local/bin/node
+          [ -e /usr/local/bin/npm ] || sudo ln -s "$(command -v npm)" /usr/local/bin/npm
           sudo mkdir -p /root/rhinoserve-smoke
           export RHINOSERVE_MODE=system RHINOSERVE_BIN=/usr/local/bin/rhinoserve
           sudo -E scripts/smoke.sh /root/rhinoserve-smoke

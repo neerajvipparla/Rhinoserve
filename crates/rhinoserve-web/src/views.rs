@@ -518,7 +518,7 @@ fn stats_row(v: &ProjectPage) -> Markup {
     let t = v.totals;
     let req = t.map_or(0, |t| t.req);
     let span = t.map_or(0.0, |t| t.span_s);
-    let uptime_pct = (u.total > 0).then(|| 100.0 * u.ok as f64 / u.total as f64);
+    let uptime_pct = (u.total > 0).then_some(100.0 * u.ok as f64 / u.total as f64);
     html! {
         div.stats {
             (stat("Uptime · 24h", &uptime_pct.map_or("—".into(), |p| format!("{p:.2}%")), Some(&format!("{} checks", fmt_count(u.total))),
