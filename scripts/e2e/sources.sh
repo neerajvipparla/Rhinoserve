@@ -157,7 +157,7 @@ LOOK_IN="$WORK/private" # a developer's own files are no part of this
 [ "$MODE" != system ] || LOOK_IN="$DATA:/run/credentials:/tmp:/var/tmp:/root:/home:/etc/rhinoserve:$DATA/env:$DATA/fetch"
 cat >"$WORK/private/look.py" <<'PY'
 import os, sys, time
-MARK = b"OPENSSH PRIVATE " + b"KEY"
+MARK = " ".join(["OPENSSH", "PRIVATE", "KEY"]).encode() # put together late, or this file's .pyc would match
 ROOTS = os.environ["LOOK_IN"].split(":") + [os.getcwd()]
 def search():
     found = set()
@@ -253,6 +253,9 @@ if [ "$MODE" = system ]; then
   check "nor with any special right" [ "$(awk '/^Cap(Eff|Bnd|Prm)/{print $2}' "/proc/$PID/status" | sort -u)" = 0000000000000000 ]
   check "its memory is limited" [ "$(shows MemoryMax)" = $((256 << 20)) ]
   check "its time is limited" [ "$(shows TimeoutStartUSec)" != infinity ]
+  # As root the same search finds the key, so it looks in the right places.
+  ROOT_FOUND=$(cd "$WORK/private" && LOOK_IN="$DATA/env:$DATA/fetch:/run/credentials" PYTHONDONTWRITEBYTECODE=1 python3 -c 'import look; print("\n".join(look.search()))' | grep -v '/decoy$' || true)
+  check "(control) for root, the search finds the key that is in use" [ -n "$ROOT_FOUND" ]
   inside() { nsenter -t "$PID" -m setpriv --reuid "$FETCH_UID" --clear-groups "$@"; }
   check "it cannot see the database" [ -z "$(inside ls "$DATA" | grep -v '^fetch$')" ]
   check "(control) which is there" [ -e "$DATA/rhinoserve.db" ]
@@ -263,10 +266,12 @@ D=$(deploy "$P"); goes_live "$D"
 REPORT=$(via private /report)
 check "(control) the build searched and found the decoy" has "/decoy" <<<"$REPORT"
 if [ "$MODE" = system ]; then
-  check "the build found no other key in $(head -1 <<<"$REPORT")" [ "$(grep '^found' <<<"$REPORT" | grep -c -v '/decoy$')" = 0 ]
+  other_keys() { ! grep -v -E '/decoy$|rounds$|^$' | sed 's/^/    /' | grep .; } # shows what it finds
+  check "the build found no other key in $(head -1 <<<"$REPORT")" other_keys <<<"$REPORT"
   NOW=$(via private /now)
   key_in_use || say_failed "(precondition) the key was still in use when the app looked"
-  check "the running app finds none either" [ "$(grep -c -v '/decoy$' <<<"$NOW")" = 0 ]
+  check "(control) the running app finds the decoy" has /decoy <<<"$NOW"
+  check "and nothing else" other_keys <<<"$NOW"
 fi
 wait "$LOOK_PID" || true; LOOK_PID=""
 check "the slow fetch itself worked" [ "$(cat "$WORK/slow.code")" = 200 ]
