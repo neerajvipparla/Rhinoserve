@@ -212,7 +212,17 @@ async fn guard(req: Request, next: Next) -> Response {
                 return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
             }
         }
-    let mut res = next.run(req).await;
+    // A browser that goes away takes its request with it, wherever that is at the moment: an app would be
+    // stopped and its worker not, or a new version started and the old one left running. So whatever
+    // changes something is done in a task of its own, to its end. Not signing in: a password check that
+    // waits for its turn is not worth doing for someone who left.
+    let to_its_end = unsafe_method && !req.uri().path().starts_with("/login");
+    let response = next.run(req);
+    let mut res = if to_its_end {
+        tokio::spawn(response).await.unwrap_or_else(|e| AppError::from(e).into_response())
+    } else {
+        response.await
+    };
     let h = res.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));

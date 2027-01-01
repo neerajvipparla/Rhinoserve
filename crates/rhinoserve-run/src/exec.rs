@@ -132,6 +132,32 @@ pub fn hand_over(root: &Path, uid: u32, gid: u32) -> Result<()> {
     each_entry_root_last(root, &mut |path| lchown(path, uid, gid))
 }
 
+/// Is there a directory at `inside` in `root`, in a tree that belongs to an app? It goes there level by
+/// level and never through a link, not even one that the app puts there at this moment.
+pub fn has_dir(root: &Path, inside: &str) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let Ok(root) = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(root) else {
+        return false;
+    };
+    let mut at = OwnedFd::from(root);
+    inside.split('/').all(|part| {
+        let Ok(part) = std::ffi::CString::new(part) else { return false };
+        if matches!(part.as_bytes(), b"" | b"." | b"..") {
+            return false;
+        }
+        // SAFETY: `at` is open and `part` ends with a zero; both outlive the call.
+        let fd = unsafe { libc::openat(at.as_raw_fd(), part.as_ptr(), flags | libc::O_RDONLY) };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: just opened, and nobody else has it.
+        at = unsafe { OwnedFd::from_raw_fd(fd) };
+        true
+    })
+}
+
 /// Call `f` on everything under `root` and then on `root`, without following links.
 fn each_entry_root_last(root: &Path, f: &mut dyn FnMut(&Path) -> Result<()>) -> Result<()> {
     let mut stack = vec![root.to_path_buf()];
@@ -316,6 +342,20 @@ mod tests {
         let mut rest: Vec<_> = seen[..seen.len() - 1].iter().map(|p| p.strip_prefix(&release).unwrap().to_str().unwrap()).collect();
         rest.sort_unstable();
         assert_eq!(rest, ["a", "a/b", "a/b/f", "a/b/loop", "a/out", "dangling"], "nothing outside, and links themselves only");
+    }
+
+    #[test]
+    fn a_directory_is_only_found_without_a_link_on_the_way() {
+        let (tree, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(tree.path().join("public/media")).unwrap();
+        std::fs::create_dir(outside.path().join("media")).unwrap();
+        std::fs::write(tree.path().join("file"), "").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tree.path().join("link")).unwrap();
+        assert!(has_dir(tree.path(), "public") && has_dir(tree.path(), "public/media"));
+        for not in ["link", "link/media", "file", "file/x", "none", "public/none", "..", "public/../public", ""] {
+            assert!(!has_dir(tree.path(), not), "{not}");
+        }
+        assert!(!has_dir(&tree.path().join("link"), "media"));
     }
 
     #[test]

@@ -114,9 +114,11 @@ pub async fn run_before(state: &AppState, project: &Project, deploy_id: i64, sto
         timeout: before_timeout(),
     };
     let run = state.runner.run_before_deploy(step, kept, memory_limit(state, project, &stored.plan)?);
-    let end = logs::capped(log, run).await.map_err(|e| anyhow!("the command before the deploy, `{command}`: {e:#}"))?;
+    // Without the command: an error is also sent to the alert webhook, and the command can hold a token. It
+    // is in the log, right above this.
+    let end = logs::capped(log, run).await.context("the command before the deploy")?;
     match problem(end) {
-        Some(problem) => bail!("the command before the deploy, `{command}`, {problem}"),
+        Some(problem) => bail!("the command before the deploy {problem}"),
         None => Ok(()),
     }
 }
@@ -260,7 +262,8 @@ mod tests {
         let second = deployed(&state, p).await;
         assert_eq!(second.status, status::FAILED);
         let error = second.error.unwrap();
-        assert!(error.contains("`echo no such table; exit 3`, exited with code 3") && error.contains("the previous release is still live"), "{error}");
+        assert!(error.contains("the command before the deploy exited with code 3") && error.contains("the previous release is still live"), "{error}");
+        assert!(!error.contains("no such table"), "a command can hold a token, and errors are sent to the alert webhook: {error}");
         assert!(log_of(&state, p, second.id).contains("no such table"));
         assert_eq!(state.proxy.upstream_of(p).unwrap().instance, first.id);
 

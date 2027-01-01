@@ -3,6 +3,7 @@
 //! The work itself is in [`crate::background`], [`crate::jobs`] and [`crate::kept`].
 
 use crate::background::{self, stored, worker_name, worker_prefix};
+use crate::deploy::KEEP_RELEASES;
 use crate::kept::{self, KeptFolder};
 use crate::routes::{AppError, AuthUser, ClientIp, Res, html, html_status};
 use crate::state::AppState;
@@ -24,6 +25,10 @@ struct View<'a> {
     project: &'a Project,
     /// The release that is live, and what it runs.
     live: Option<(i64, Background)>,
+    /// Where the current version is, running or not.
+    release: Option<String>,
+    /// Files that will not be taken along when a folder is kept.
+    left_behind: Vec<String>,
     /// What `rhinoserve.toml` said the last time it was read.
     file: Background,
     /// `None` if they could not be asked for.
@@ -50,12 +55,16 @@ async fn render(state: &AppState, user: &User, p: &Project, settings: &Backgroun
     };
     let newest = state.db.list_deploys(p.id, 30)?.into_iter().find(|d| d.plan.is_some());
     let file = newest.map(|d| stored(&d)).transpose()?.flatten().map(|s| s.background_file).unwrap_or_default();
+    let listed = if settings.set.keep.is_empty() { &file.keep } else { &settings.set.keep };
+    let left_behind = listed.iter().filter_map(|folder| kept::left_behind(state, p, folder)).collect();
     let folders = kept::folders(state, p)?;
     let sizes = futures_util::future::join_all(folders.iter().map(|f| kept::size(&f.dir))).await;
     Ok(view(&View {
         user: &user.username,
         project: p,
         live,
+        release: p.current_deploy_id.map(|d| state.paths.release_dir(p.id, d).display().to_string()),
+        left_behind,
         file,
         workers: state.runner.processes(&worker_prefix(p.id)).await.ok(),
         runs: state.db.job_runs(p.id, 50)?,
@@ -214,9 +223,25 @@ fn workers(v: &View) -> Markup {
                 } }
             } } }
             Some(_) => { (empty("The live version has no workers.")) }
-            None => { (empty("Nothing is live, so no worker runs.")) }
+            None if v.workers.is_none() => { (empty("Nothing is live. Rhino Serve could not find out whether a worker still runs: systemd did not answer.")) }
+            None if strays(v).is_empty() => { (empty("Nothing is live, so no worker runs.")) }
+            None => {}
+        }
+        @if !strays(v).is_empty() {
+            div.card-content { (alert("destructive", &format!(
+                "These workers should have ended and still run: {}. The next deploy tries again to end them, and so does a restart of Rhino Serve",
+                strays(v).join(", ")
+            ))) }
         }
     })
+}
+
+/// Workers that run although the live version, if there is one, does not have them.
+fn strays(v: &View) -> Vec<String> {
+    let wanted = |name: &str| v.live.as_ref().is_some_and(|(deploy, b)| b.workers.keys().any(|w| worker_name(v.project.id, *deploy, w) == name));
+    let prefix = worker_prefix(v.project.id);
+    let of = |name: &str| name.strip_prefix(&prefix)?.split_once('-').map(|(deploy, worker)| format!("`{worker}` of version {deploy}"));
+    v.workers.iter().flatten().filter(|w| !wanted(&w.name)).map(|w| of(&w.name).unwrap_or_else(|| w.name.clone())).collect()
 }
 
 /// `None`: systemd did not say. `Some(None)`: it does not know the worker.
@@ -320,6 +345,10 @@ fn settings(v: &View) -> Markup {
     };
     html! {
         (card(Some("Folders to keep"), Some("Folders inside the project that survive every deploy and rollback, such as uploads or a SQLite database."), form("keep", html! {
+            @for what in &v.left_behind { (alert("", what)) }
+            @if let (Some(release), true) = (&v.release, v.left_behind.is_empty()) {
+                (alert("", &format!("Does the app store files in such a folder already? They are not copied into the kept one. They stay with the current version, in {release}, and are deleted with it once {KEEP_RELEASES} newer ones have gone live. Copy what you need before that")))
+            }
             div.field { label for="bk" { "Folders, one per line" }
                 textarea #bk name="keep" rows="3" spellcheck="false" placeholder="uploads" { (set.keep.join("\n")) }
                 (from_file(file.keep.iter().map(String::as_str).collect()))
@@ -445,6 +474,34 @@ mod tests {
         }
         let page = text(owner.get(&path).await).await;
         assert!(page.contains("not running") && page.contains("nightly") && page.contains("running"), "{page}");
+
+        // Before a folder is kept: what happens to files that are there already. Once it is on the list:
+        // where exactly they are.
+        let release = state.paths.release_dir(p, d);
+        assert!(page.contains("They are not copied into the kept one") && page.contains(&release.display().to_string()), "{page}");
+        std::fs::create_dir_all(release.join("data")).unwrap();
+        let page = text(owner.post(&path, "what=keep&keep=data").await).await;
+        assert!(page.contains(&release.join("data").display().to_string()) && page.contains("once 3 newer ones have gone live"), "{page}");
+
+        // A worker that did not stop with the project is not hidden.
+        let spec = rhinoserve_run::ProcessSpec {
+            name: worker_name(p, d, "queue"),
+            project: p,
+            cwd: release.clone(),
+            script: "exec sleep 600".into(),
+            env: Vec::new(),
+            kept: Vec::new(),
+            log: release.join("log"),
+            memory_mb: None,
+            timeout: None,
+        };
+        state.runner.start_process(spec).await.unwrap();
+        assert!(!text(owner.get(&path).await).await.contains("should have ended"));
+        state.db.mark_stopped(d, None).unwrap();
+        let page = text(owner.get(&path).await).await;
+        assert!(page.contains(&format!("still run: `queue` of version {d}.")) && !page.contains("no worker runs"), "{page}");
+        state.runner.stop_all().await;
+        assert!(text(owner.get(&path).await).await.contains("Nothing is live, so no worker runs."));
 
         for (action, name, why) in [("jobs/run", "nightly", "is not running"), ("folders/delete", "..", "no such kept folder")] {
             let res = owner.post(&format!("/projects/{p}/{action}"), &format!("name={name}")).await;

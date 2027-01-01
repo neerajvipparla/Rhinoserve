@@ -38,7 +38,7 @@ const STOP_GRACE: Duration = Duration::from_secs(15);
 /// How long the old release may keep serving its in-flight requests after the route swap.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Release directories kept per project: the live one plus the newest others, as rollback targets.
-const KEEP_RELEASES: usize = 3;
+pub(crate) const KEEP_RELEASES: usize = 3;
 /// Deploys whose build and app logs are kept, per project, besides those of the releases above.
 pub const KEEP_LOGS: i64 = 10;
 /// How often, a second apart, to try to record that a deploy failed.
@@ -118,7 +118,7 @@ async fn abandon(state: &AppState, project_id: i64, deploy_id: i64, task: JoinHa
     state.runner.fit_memory(project_id).await;
     let note = stopped.as_ref().map_or_else(|e| format!("{e:#}"), |()| "deploy cancelled".into());
     append_log(&state.paths.build_log(project_id, deploy_id), &note);
-    state.db.cancel_deploy(deploy_id)?;
+    record(deploy_id, || state.db.cancel_deploy(deploy_id)).await?;
     remove_dirs(vec![state.paths.release_dir(project_id, deploy_id)]).await;
     stopped
 }
@@ -272,6 +272,21 @@ async fn run(
     prune(&state, project_id, &guard).await;
 }
 
+/// Write down what became of a deploy that is over. One left "in progress" or "live" with nothing running
+/// could not be cancelled or started again, and every later push would wait for it. So a database that is
+/// away for a moment gets another chance.
+async fn record<T>(deploy_id: i64, write: impl Fn() -> Result<T>) -> Result<T> {
+    let mut tries = 1;
+    loop {
+        match write() {
+            Err(e) if tries < RECORD_TRIES => tracing::error!("recording the end of deploy {deploy_id} (try {tries} of {RECORD_TRIES}): {e:#}"),
+            result => return result,
+        }
+        tries += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Record that a deploy failed, tell people, and clean up after it.
 async fn fail(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
     end_failed(state, project_id, deploy_id, why).await;
@@ -282,14 +297,8 @@ async fn fail(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
 async fn end_failed(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
     let log = state.paths.build_log(project_id, deploy_id);
     append_log(&log, &format!("deploy failed: {why}"));
-    // A deploy left "in progress" with nothing working on it could not be cancelled, and every later
-    // push would wait for it. So a database that is away for a moment gets another chance.
-    for attempt in 1..=RECORD_TRIES {
-        match state.db.fail_deploy(deploy_id, why) {
-            Ok(()) => break,
-            Err(e) => tracing::error!("recording failed deploy {deploy_id} (try {attempt} of {RECORD_TRIES}): {e:#}"),
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    if let Err(e) = record(deploy_id, || state.db.fail_deploy(deploy_id, why)).await {
+        tracing::error!("deploy {deploy_id} failed, and that could not be recorded: {e:#}");
     }
     crate::alerts::notify_deploy(state, project_id, deploy_id, Some(why));
     if let Err(e) = state.runner.stop_build(deploy_id).await {
@@ -445,11 +454,14 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         && setting != file {
             append_log(log, &format!("the memory limit is {setting} MB, from the project's settings; rhinoserve.toml says {file} MB"));
         }
-    kept::place(state, project_id, &release, &stored.background.keep, sandbox.as_ref(), log)?;
+    kept::place(state, &project, &release, &stored.background.keep, sandbox.as_ref(), log).await?;
     // From here on the release belongs to the project's user, who may change it at any moment:
     // nothing that runs as root may read or change anything in it again.
     if let Some(sb) = &sandbox {
-        hand_over(&release, sb.uid, sb.gid)?;
+        // Off the async threads: it can be a lot of files. If this deploy is cancelled meanwhile, the
+        // release is only deleted under it.
+        let (release, uid, gid) = (release.clone(), sb.uid, sb.gid);
+        tokio::task::spawn_blocking(move || hand_over(&release, uid, gid)).await??;
     }
 
     let mut build_env = env.clone();
@@ -650,6 +662,9 @@ pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Resu
     .await;
     if let Err(e) = &result {
         append_log(&log, &format!("rollback failed: {e:#}"));
+        // It went wrong before the database made it the live one, so nothing of it may go on running.
+        state.runner.stop(deploy_id, STOP_GRACE).await;
+        state.runner.fit_memory(project_id).await;
     }
     prune(state, project_id, &guard).await;
     result
@@ -761,6 +776,9 @@ pub async fn stop_project(state: &AppState, project_id: i64) -> Result<()> {
     if deploy.status != status::LIVE {
         bail!("only a running project can be stopped (this one is {})", deploy.status);
     }
+    // The database first. If this is cut short, by a restart or a crash, the next start reads there that
+    // the project is stopped, and ends what still runs.
+    state.db.mark_stopped(current, None)?;
     // Stop routing to it, let accepted requests finish, then stop it. The route itself stays so
     // the project's counters and domains do; the proxy answers 503 until it is deployed again.
     if let Some(old) = state.proxy.set_upstream(project_id, None, None) {
@@ -768,7 +786,6 @@ pub async fn stop_project(state: &AppState, project_id: i64) -> Result<()> {
     }
     state.runner.stop(current, STOP_GRACE).await;
     let rest = background::stop(state, project_id).await;
-    state.db.mark_stopped(current, None)?;
     // Uptime checks skip a project with no upstream, so nothing would ever close an outage
     // that was open when it was stopped.
     state.db.resolve_alert("down", &format!("p:{project_id}"))?;
@@ -793,10 +810,15 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     }
     let lock = state.project_lock(project_id);
     let _guard = lock.lock().await;
+    let project = state.db.find_project(project_id)?;
+    let current = project.as_ref().and_then(|p| p.current_deploy_id);
+    if let Some(current) = current {
+        // If this is cut short, the next start must not bring back a project with half of its files.
+        state.db.mark_stopped(current, None)?;
+    }
     // Stop routing to it before stopping it, so no request lands on a dying process.
     state.proxy.remove_project(project_id);
-    let project = state.db.find_project(project_id)?;
-    if let Some(current) = project.as_ref().and_then(|p| p.current_deploy_id) {
+    if let Some(current) = current {
         state.runner.stop(current, STOP_GRACE).await;
     }
     if let Err(e) = background::stop(state, project_id).await {
@@ -892,10 +914,14 @@ pub async fn reconcile(state: &AppState) {
                 }
                 Err(e) => {
                     tracing::error!("relaunching {}: {e:#}", project.name);
+                    state.runner.stop(deploy_id, STOP_GRACE).await; // it may have got as far as running
+                    state.runner.fit_memory(project.id).await;
                     if let Err(e) = background::stop(&state, project.id).await {
                         tracing::error!("stopping the workers and jobs of {}: {e:#}", project.name);
                     }
-                    let _ = state.db.mark_stopped(deploy_id, Some(&format!("{e:#}")));
+                    if let Err(e) = record(deploy_id, || state.db.mark_stopped(deploy_id, Some(&format!("{e:#}")))).await {
+                        tracing::error!("{} could not be recorded as stopped: {e:#}", project.name);
+                    }
                 }
             }
         });
@@ -1001,6 +1027,112 @@ pub(crate) mod tests {
 
         let again = stop_project(&state, project).await.unwrap_err();
         assert!(format!("{again:#}").contains("stopped"), "{again:#}");
+    }
+
+    /// Make the database refuse a kind of change to a table, such as `("OF port", "deploys", "")`, as if it
+    /// were away at that moment. Until [`accept`].
+    pub(crate) fn refuse(state: &AppState, of: &str, table: &str, when: &str) {
+        let run = |sql: String| state.db.with(|c| Ok(c.execute(&sql, ())?)).unwrap();
+        let what = if state.db.is_postgres() {
+            run("CREATE OR REPLACE FUNCTION away() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''the database is away''; END'".into());
+            "EXECUTE FUNCTION away()"
+        } else {
+            "BEGIN SELECT RAISE(ABORT, 'the database is away'); END"
+        };
+        run(format!("CREATE TRIGGER away BEFORE UPDATE {of} ON {table} FOR EACH ROW {when} {what}"));
+    }
+
+    pub(crate) fn accept(state: &AppState, table: &str) {
+        let on = if state.db.is_postgres() { format!(" ON {table}") } else { String::new() };
+        state.db.with(|c| Ok(c.execute(&format!("DROP TRIGGER away{on}"), ())?)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_was_asked_for_is_done_to_its_end_when_the_browser_goes_away() {
+        let state = crate::auth_tests::with_admin();
+        let owner = crate::auth_tests::Client::new(&state, "203.0.113.5").signed_in().await;
+        let ((stopped, d), (deleted, _)) = (live_project(&state, "stopped"), live_project(&state, "deleted"));
+        let files = repo(&[("index.html", "hi")]);
+        let back = project(&state, "back", &files);
+        let first = trigger(&state, back, "test").await.unwrap();
+        finished(&state, first).await;
+        let second = trigger(&state, back, "test").await.unwrap();
+        finished(&state, second).await;
+        for (project, path) in [(stopped, "stop".to_string()), (deleted, "delete".into()), (back, format!("rollback/{first}"))] {
+            let lock = state.project_lock(project);
+            let guard = lock.lock().await;
+            // The request is at work, and the connection is closed.
+            let path = format!("/projects/{project}/{path}");
+            assert!(tokio::time::timeout(Duration::from_millis(200), owner.post(&path, "")).await.is_err(), "{path} waits for the project");
+            drop(guard);
+        }
+        until("it is stopped", || deploy_row(&state, d).stopped_on_purpose() && state.proxy.upstream_of(stopped).is_none()).await;
+        until("it is deleted", || state.db.get_project(deleted).unwrap().is_none()).await;
+        until("the old version is back", || state.proxy.upstream_of(back).is_some_and(|u| u.instance == first)).await;
+        let _done = state.project_lock(back).lock_owned().await;
+        assert!(!state.runner.is_running(second).await && state.runner.is_running(first).await, "only one version runs");
+        state.runner.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_stopped_or_deleted_that_the_database_would_still_call_live() {
+        let state = test_state();
+        let (project, deploy) = live_project(&state, "api");
+        std::fs::create_dir_all(state.paths.release_dir(project, deploy)).unwrap();
+        refuse(&state, "", "deploys", "");
+        assert!(format!("{:#}", stop_project(&state, project).await.unwrap_err()).contains("the database is away"));
+        assert!(delete_project(&state, project).await.is_err());
+        assert!(state.proxy.upstream_of(project).is_some() && state.paths.release_dir(project, deploy).exists());
+        accept(&state, "deploys");
+        stop_project(&state, project).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_that_could_not_be_made_live_does_not_go_on_running() {
+        use rhinoserve_run::Runner;
+        let runner = std::sync::Arc::new(TroubledRunner::default());
+        *runner.apps_are_fine.lock().unwrap() = true;
+        let state = crate::state::test_state_with_runner(runner.clone());
+        let files = repo(&[("index.html", "hi")]);
+        let p = project(&state, "api", &files);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            ids.push(trigger(&state, p, "test").await.unwrap());
+            assert_eq!(finished(&state, ids[ids.len() - 1]).await.status, status::LIVE);
+        }
+        runner.fitted.lock().unwrap().clear();
+        refuse(&state, "OF current_deploy_id", "projects", "");
+        assert!(rollback(&state, p, ids[0]).await.is_err());
+        assert_eq!(runner.limits.lock().unwrap().len(), 3, "it was started");
+        assert!(!runner.is_running(ids[0]).await && runner.is_running(ids[1]).await);
+        assert_eq!(*runner.fitted.lock().unwrap(), [p], "the limit is for one version again");
+        accept(&state, "projects");
+
+        // The same when the live version is started again after a restart.
+        runner.stop(ids[1], Duration::ZERO).await;
+        refuse(&state, "", "deploys", "WHEN (NEW.port IS NOT NULL)");
+        reconcile(&state).await;
+        until("the failed start is recorded", || deploy_row(&state, ids[1]).status == status::STOPPED).await;
+        assert_eq!(runner.limits.lock().unwrap().len(), 4, "it was started");
+        assert!(!runner.is_running(ids[1]).await);
+        runner.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_is_recorded_even_if_the_database_is_away_for_a_moment() {
+        let state = test_state();
+        let slow = site("sleep 60");
+        let p = project(&state, "slow", &slow);
+        let d = trigger(&state, p, "test").await.unwrap();
+        until("it builds", || deploy_row(&state, d).status == status::BUILDING).await;
+        refuse(&state, "", "deploys", "WHEN (NEW.status = 'cancelled')");
+        let back = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            accept(&state, "deploys");
+        };
+        let (cancelled, ()) = tokio::join!(cancel_deploy(&state, p, d), back);
+        cancelled.unwrap();
+        assert_eq!(deploy_row(&state, d).status, status::CANCELLED);
     }
 
     #[tokio::test]
