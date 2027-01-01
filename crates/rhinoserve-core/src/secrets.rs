@@ -389,7 +389,8 @@ impl Db {
     /// an error and neither the database nor the file has been changed.
     ///
     /// With the right key, single values that cannot be read do not stop the server and every site
-    /// on it: they are left alone, and using them is an error. The same goes for the mark alone.
+    /// on it: they are left alone, and using them is an error. Only the mark is written again if it
+    /// is damaged, and only if the key opens everything else.
     ///
     /// A key that opens some values, but neither the mark nor all the others, is refused. The
     /// database then probably belongs to another server, and running would save more secrets under a
@@ -425,6 +426,8 @@ impl Db {
                 self.describe(),
                 names(&bad)
             ),
+            // Left as it is, the next value to be damaged would stop the start.
+            KeyFit::Unsure => notes.push(format!("the mark that shows which key belongs here was damaged. {} reads everything else, so the mark was written again", path.display())),
             _ if !bad.is_empty() => notes.push(format!(
                 "{} stored secret(s) cannot be read, though others can: {}. They are damaged, or encrypted with another key. They were left as they are, and what needs them fails until this is solved. `rhinoserve key clear-unreadable` says how",
                 bad.len(),
@@ -441,7 +444,7 @@ impl Db {
             });
         }
 
-        let marked = sealed.iter().any(|(p, _)| p.row == KEY_CHECK);
+        let marked = fit == KeyFit::Belongs && sealed.iter().any(|(p, _)| p.row == KEY_CHECK);
         if !marked || !plain.is_empty() {
             self.with(|c| {
                 c.transaction(|tx| {
@@ -453,6 +456,9 @@ impl Db {
                         tx.execute("INSERT INTO settings (key, value) VALUES (?1, '1') ON CONFLICT DO NOTHING", [CLEANUP_PENDING])?;
                     }
                     if !marked {
+                        // The one that is damaged or empty, if any, but not one written since.
+                        let old = bad.first().map_or("", |(_, v)| v.as_str());
+                        tx.execute("DELETE FROM settings WHERE key = ?1 AND value = ?2", params![KEY_CHECK, old])?;
                         let place = Place { table: "settings", column: "value", row: KEY_CHECK.into() };
                         tx.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT DO NOTHING", params![KEY_CHECK, key.seal(&place, "ok")])?;
                     }
@@ -1037,21 +1043,32 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_mark_alone_does_not_stop_the_start_but_is_not_cleared_lightly() {
+    fn a_damaged_mark_alone_is_written_again_at_the_start_but_is_not_cleared_lightly() {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("secret.key");
         let (db, p, ..) = with_secrets(&key);
         damage(&db, "settings", "value", &format!("key = '{KEY_CHECK}'"));
         let before = all_raw(&db);
-        let (open, notes) = db.clone().unlock(&key).unwrap();
-        assert!(notes[0].contains("the mark that shows which key belongs here"), "{notes:?}");
-        assert_eq!(open.get_project(p).unwrap().unwrap().env, "A=1");
         assert!(!db.clear_unreadable(&key, true, false).unwrap().removed);
         assert_eq!(all_raw(&db), before);
         assert!(db.clear_unreadable(&key, true, true).unwrap().removed);
         assert!(db.clone().unlock(&key).unwrap().1.is_empty());
         assert_eq!(all_raw(&db).len(), before.len(), "there is a new one");
     }
+
+        let others = |db: &Db| all_raw(db).into_iter().filter(|(name, _)| !name.contains("the mark")).collect::<Vec<_>>();
+        for (damaged, said) in [("rhs:v1:00", 1), ("", 0)] {
+            db.with(|c| Ok(c.execute("UPDATE settings SET value = ?2 WHERE key = ?1", params![KEY_CHECK, damaged])?)).unwrap();
+            let before = others(&db);
+            let (open, notes) = db.clone().unlock(&key).unwrap();
+            assert_eq!(notes.iter().filter(|n| n.contains("the mark was written again")).count(), said, "{notes:?}");
+            assert_eq!(open.get_setting(KEY_CHECK).unwrap().as_deref(), Some("ok"));
+            assert_eq!(others(&db), before);
+            assert!(db.clone().unlock(&key).unwrap().1.is_empty(), "and that is the end of it");
+        }
+        // So the next value to be damaged does not stop the start.
+        damage(&db, "projects", "env", &format!("id = {p}"));
+        assert!(db.unlock(&key).is_ok());
 
     #[test]
     fn a_clean_up_that_failed_or_was_interrupted_is_done_at_the_next_start() {
