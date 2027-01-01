@@ -96,12 +96,21 @@ pub fn remove_dir(dir: &Path) -> Result<()> {
     if matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(());
     }
-    let out = std::process::Command::new("rm").args(["-rf", "--"]).arg(dir).stdin(Stdio::null()).output().context("running `rm`")?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        bail!("deleting {}: {}", dir.display(), why.lines().next().unwrap_or("`rm` failed"));
+    let mut tries = 0;
+    loop {
+        let out = std::process::Command::new("rm").args(["-rf", "--"]).arg(dir).stdin(Stdio::null()).output().context("running `rm`")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        tries += 1;
+        if tries == 5 {
+            let why = String::from_utf8_lossy(&out.stderr);
+            bail!("deleting {}: {}", dir.display(), why.lines().next().unwrap_or("`rm` failed"));
+        }
+        // A `git` or `tar` that was killed just now may still finish its last write in there, and then
+        // the directory is not empty.
+        std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
 }
 
 /// Give a release to the project's user.
@@ -344,6 +353,24 @@ mod tests {
             .unwrap();
         assert!(status.success() && !deep.exists());
         remove_dir(&deep).unwrap(); // one that is not there is fine
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_deleted_at_once_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let busy = dir.path().join("busy");
+        std::fs::create_dir(&busy).unwrap();
+        std::fs::write(busy.join("FETCH_HEAD"), "").unwrap();
+        let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(&busy, 0o500);
+        let later = busy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            mode(&later, 0o700);
+        });
+        remove_dir(&busy).unwrap();
+        assert!(!busy.exists());
     }
 
     #[tokio::test]

@@ -1153,7 +1153,7 @@ mod tests {
         let pid = std::fs::read_to_string(&pidfile).unwrap();
         until("the build is gone", || !alive(pid.trim())).await;
         assert!(state.db.get_deploy(queued).unwrap().is_none() && state.deploy_tasks.lock().unwrap().is_empty());
-        assert!(!state.paths.project_dir(p).exists(), "and nothing writes there again");
+        assert!(!state.paths.project_dir(p).exists(), "and nothing writes there again: {:?}", state.db.recent_audit(1, None));
         assert_eq!(state.build_turn.available_permits(), 1, "the next project can build");
     }
 
