@@ -1271,7 +1271,7 @@ async fn api_uptime(State(state): State<AppState>, _u: AuthUser, Path(id): Path<
         "window_hours": 24,
         "checks": total,
         "ok": ok,
-        "up_pct": (total > 0).then(|| 100.0 * ok as f64 / total as f64),
+        "up_pct": (total > 0).then_some(100.0 * ok as f64 / total as f64),
         "last": recent.first(),
         "down_alert": state.db.firing_alerts()?.iter().any(|a| a.kind == "down" && a.project_id == Some(id)),
     })))

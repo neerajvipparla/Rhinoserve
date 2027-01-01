@@ -61,6 +61,9 @@ const HARDENING: &[&str] = &[
     "SystemCallFilter=@system-service",
     "SystemCallFilter=~@mount @swap @reboot @module @raw-io @obsolete @cpu-emulation @debug",
     "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register",
+    // Refuse a blocked call instead of killing the app. Programs probe for features at startup and
+    // fall back when told no: Node tries io_uring, and under systemd's default it died on the spot.
+    "SystemCallErrorNumber=EPERM",
     // The cloud metadata service hands out instance credentials; apps must not reach it.
     "IPAddressDeny=169.254.169.254",
 ];
