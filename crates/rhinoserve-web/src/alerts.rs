@@ -37,7 +37,7 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct AlertSettings {
     /// Where to deliver. `None` turns delivery off (alerts are still recorded).
     pub url: Option<String>,
-    /// HMAC key for the `X-Rhinoserve-Signature-256` header. Stored in plaintext until milestone 6.
+    /// HMAC key for the `X-Rhinoserve-Signature-256` header. Encrypted in the database.
     pub secret: String,
     pub cpu_pct: f64,
     pub mem_pct: f64,
