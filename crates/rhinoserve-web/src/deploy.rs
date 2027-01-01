@@ -258,9 +258,17 @@ async fn run(
             lock.lock().await
         }
     };
-    // Gone if the project was deleted meanwhile; then there is nothing to report and nowhere to log.
+    // SQLite gives the number of a deleted deploy to the next one. If that is being looked after by a
+    // task of its own, everything under this number is its business.
+    if state.deploy_tasks.lock().unwrap_or_else(|e| e.into_inner()).get(&deploy_id).is_none_or(|t| t.id() != tokio::task::id()) {
+        return;
+    }
+    // Gone if the project was deleted meanwhile; then there is nothing to report and nowhere to log,
+    // but an upload may still be there.
     // Not being able to tell is different: the deploy has to end one way or the other.
-    if !matches!(state.db.get_deploy(deploy_id), Ok(None)) {
+    if matches!(state.db.get_deploy(deploy_id), Ok(None)) {
+        remove_dirs(sources::files_of(&state, project_id, deploy_id)).await;
+    } else {
         match execute(&state, project_id, deploy_id, &log, turn).await {
             Ok(()) => crate::alerts::notify_deploy(&state, project_id, deploy_id, None),
             Err(e) => fail(&state, project_id, deploy_id, &format!("{e:#}")).await,
@@ -742,6 +750,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     state.db.delete_project(project_id)?;
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
+    state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).remove(&project_id);
     // The project is gone either way; someone has to know that not everything of it is.
     if let Err(e) = removed {
         tracing::error!("project {project_id} was deleted, but not completely: {e:#}");
@@ -771,10 +780,9 @@ pub async fn reconcile(state: &AppState) {
     if let Err(e) = state.runner.stop_all_builds().await {
         tracing::error!("stopping builds from before the restart: {e:#}");
     }
-    let unfinished = state.db.unfinished_deploys().unwrap_or_else(|e| {
-        tracing::error!("listing unfinished deploys: {e:#}");
-        Vec::new()
-    });
+    let unfinished = state.db.unfinished_deploys().inspect_err(|e| tracing::error!("listing unfinished deploys: {e:#}"));
+    let all_known = unfinished.is_ok();
+    let unfinished = unfinished.unwrap_or_default();
     let (queued, interrupted): (Vec<_>, Vec<_>) = unfinished.into_iter().partition(|d| d.status == status::QUEUED);
     for d in &interrupted {
         tracing::warn!("deploy {} was {} when rhinoserve stopped; marking it as failed", d.id, d.status);
@@ -790,7 +798,10 @@ pub async fn reconcile(state: &AppState) {
     };
     // Listed before anything is deployed again, so it cannot include a release being made.
     let mut stale = stale_releases(state, &projects);
-    stale.extend(sources::left_over(state, &queued));
+    // Otherwise an upload that still waits would count as left over.
+    if all_known {
+        stale.extend(sources::left_over(state, &queued));
+    }
     let (cleaning, ids) = (state.clone(), projects.iter().map(|p| p.id).collect::<Vec<_>>());
     tokio::spawn(async move {
         remove_dirs(stale).await;

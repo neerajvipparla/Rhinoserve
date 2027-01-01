@@ -287,10 +287,13 @@ impl Worker<'_> {
             git.args(["-c", setting]);
         }
         let schemes = match (repo.rights, repo.url.split_once("://")) {
+            // Never on to plain http, where anyone on the way could change the code.
+            (Rights::Server, Some(("https", _))) => "https:ssh",
             // The owner's settings may send one kind of address to another.
             (Rights::Server, _) => "git:http:https:ssh",
             (Rights::LocalFolder, _) => "file",
-            (_, Some(("http" | "https", _))) => "http:https",
+            (_, Some(("https", _))) => "https",
+            (_, Some(("http", _))) => "http:https",
             (_, Some(("git", _))) => "git",
             _ => "ssh",
         };
@@ -570,6 +573,8 @@ impl Worker<'_> {
 /// only we write: a setting could name a program to run on files that ask for it.
 fn local_git(repo: &Path) -> Command {
     let mut git = Command::new("git");
+    // A file larger than this is passed on in pieces, not held in memory.
+    git.args(["-c", "core.bigFileThreshold=16m"]);
     git.arg("--git-dir").arg(repo).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C");
     git
 }
@@ -789,6 +794,22 @@ mod tests {
         for url in [repo.path().display().to_string(), format!("file://{}", repo.path().display())] {
             let (report, _) = Place::new().run(Task::Fetch(Repo { url, rights: Rights::Nobody, ..local(&repo, "main") }), Limits::default());
             assert!(failure(&report).contains("not allowed"), "{report:?}");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_address_is_never_left_for_a_plain_one() {
+        let place = Place::new();
+        for (url, rights, allowed) in [
+            ("https://example.com/a", Rights::Nobody, "https"),
+            ("https://example.com/a", Rights::Server, "https:ssh"),
+            ("http://example.com/a", Rights::Nobody, "http:https"),
+        ] {
+            let (mut log, stop) = (Vec::new(), AtomicBool::new(false));
+            let mut worker = Worker { dir: place.0.path(), key: None, log: &mut log, stop: &stop, deadline: Instant::now(), limits: Limits::default() };
+            let git = worker.git_to(&Repo { url: url.into(), branch: "main".into(), rights, known_hosts: String::new(), strict: false }).unwrap();
+            let got = git.get_envs().find(|(name, _)| *name == "GIT_ALLOW_PROTOCOL").unwrap().1.unwrap();
+            assert_eq!(got, allowed, "{url} {rights:?}");
         }
     }
 

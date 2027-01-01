@@ -81,6 +81,47 @@ fn deploy_of(answer: &str) -> i64 {
     serde_json::from_str::<serde_json::Value>(answer).unwrap()["deploy_id"].as_i64().unwrap_or_else(|| panic!("no deploy in {answer}"))
 }
 
+/// A body whose second half waits until it is told to come.
+fn held_back(file: Vec<u8>) -> (Body, tokio::sync::oneshot::Sender<()>) {
+    use futures_util::{StreamExt, stream};
+    let (go_on, wait) = tokio::sync::oneshot::channel();
+    let (first, second) = (file[..file.len() / 2].to_vec(), file[file.len() / 2..].to_vec());
+    let rest = async move {
+        let _ = wait.await;
+        Ok::<_, std::io::Error>(second)
+    };
+    (Body::from_stream(stream::iter([Ok(first)]).chain(stream::once(rest))), go_on)
+}
+
+/// Send something in the background.
+fn sending(state: &AppState, cookie: &str, path: &str, token: Option<&str>, body: Body) -> tokio::task::JoinHandle<(StatusCode, String)> {
+    let (state, cookie, path, bearer) = (state.clone(), cookie.to_string(), path.to_string(), token.map(|t| format!("Bearer {t}")));
+    tokio::spawn(async move {
+        let headers: Vec<_> = bearer.iter().map(|b| ("authorization", b.as_str())).collect();
+        send(&state, &cookie, "POST", &path, &headers, body).await
+    })
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("waited too long until {what}");
+}
+
+fn admin(state: &AppState) -> i64 {
+    state.db.user_by_name("admin").unwrap().unwrap().0.id
+}
+
+/// A token of the admin's, and its number.
+fn token(state: &AppState, name: &str, project: Option<i64>) -> (String, i64) {
+    let (token, hash) = crate::tokens::new_token();
+    (token, state.db.create_api_token(admin(state), "x", name, &hash, project, None).unwrap())
+}
+
 const HOST_LINE: &str = "git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
 
 // ---------- uploads ----------
@@ -153,8 +194,121 @@ async fn an_upload_that_is_wrong_or_cut_off_makes_no_deploy_and_leaves_no_file()
     assert!(state.db.list_deploys(p, 9).unwrap().is_empty());
     assert_eq!(left(&state), 0);
 
-    let _busy = (state.uploads.try_acquire().unwrap(), state.uploads.try_acquire().unwrap());
-    assert_eq!(send(&state, &cookie, "POST", &to, &[], good).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.uploads.lock().unwrap().is_empty(), "every one of them gave its place back");
+}
+
+#[tokio::test]
+async fn an_upload_is_not_used_if_its_token_session_or_project_is_gone_when_it_is_complete() {
+    for gone in ["token", "session", "project"] {
+        let (state, cookie) = signed_in();
+        let p = state.db.create_project("site", "", "main").unwrap();
+        let (secret, number) = token(&state, "ci", None); // for all projects, so it outlives this one
+        let (body, go_on) = held_back(packed("echo one >index.html"));
+        let upload = sending(&state, &cookie, &format!("/api/v1/projects/{p}/upload"), (gone != "session").then_some(secret.as_str()), body);
+        until("the first half is there", || left(&state) == 1).await;
+        let expected = match gone {
+            "token" => {
+                state.db.delete_api_token(admin(&state), number).unwrap();
+                StatusCode::UNAUTHORIZED
+            }
+            "session" => {
+                state.db.delete_session(&auth::sha256_hex(cookie.split_once('=').unwrap().1)).unwrap();
+                StatusCode::UNAUTHORIZED
+            }
+            _ => {
+                deploy::delete_project(&state, p).await.unwrap();
+                StatusCode::NOT_FOUND
+            }
+        };
+        let next = state.db.create_project("next", "", "main").unwrap(); // with the same number, on SQLite
+        go_on.send(()).unwrap();
+        let (code, answer) = upload.await.unwrap();
+        assert_eq!(code, expected, "{gone}: {answer}");
+        assert!(state.db.unfinished_deploys().unwrap().is_empty() && state.db.list_deploys(next, 9).unwrap().is_empty(), "{gone}");
+        assert_eq!(left(&state), 0, "{gone}");
+    }
+}
+
+#[tokio::test]
+async fn neither_a_project_nor_a_token_gets_both_places_for_uploads() {
+    let (state, cookie) = signed_in();
+    let to: Vec<String> = ["a", "b", "c"].iter().map(|n| format!("/api/v1/projects/{}/upload", state.db.create_project(n, "", "main").unwrap())).collect();
+    let tokens: Vec<String> = ["one", "two", "three"].iter().map(|n| token(&state, n, None).0).collect();
+    let file = packed("echo one >index.html");
+    let try_it = |path: &str, token: &str| sending(&state, &cookie, path, Some(token), Body::from(file.clone()));
+
+    let (body, go_on) = held_back(file.clone());
+    let first = sending(&state, &cookie, &to[0], Some(&tokens[0]), body);
+    until("it arrives", || left(&state) == 1).await;
+    for (path, token) in [(&to[0], &tokens[1]), (&to[1], &tokens[0])] {
+        let (code, answer) = try_it(path, token).await.unwrap();
+        assert!(code == StatusCode::SERVICE_UNAVAILABLE && answer.contains("to this project, or with this token"), "{code} {answer}");
+    }
+    assert_eq!(try_it(&to[1], &tokens[1]).await.unwrap().0, StatusCode::ACCEPTED, "somebody else has room");
+
+    let (body, go_on_too) = held_back(file.clone());
+    let second = sending(&state, &cookie, &to[1], Some(&tokens[1]), body);
+    until("both arrive", || state.uploads.lock().unwrap().len() == 2).await;
+    let (code, answer) = try_it(&to[2], &tokens[2]).await.unwrap();
+    assert!(code == StatusCode::SERVICE_UNAVAILABLE && answer.contains("two uploads"), "{code} {answer}");
+    go_on.send(()).unwrap();
+    go_on_too.send(()).unwrap();
+    assert_eq!((first.await.unwrap().0, second.await.unwrap().0), (StatusCode::ACCEPTED, StatusCode::ACCEPTED));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_only_trickles_in_is_ended_and_one_over_a_slow_line_is_not() {
+    let (state, cookie) = signed_in();
+    let p = state.db.create_project("site", "", "main").unwrap();
+    let to = format!("/api/v1/projects/{p}/upload");
+    // One piece every so many seconds.
+    let arriving = |piece: Vec<u8>, seconds: u64, pieces: usize| {
+        Body::from_stream(futures_util::stream::unfold(0, move |n| {
+            let piece = piece.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                (n < pieces).then_some((Ok::<_, std::io::Error>(piece), n + 1))
+            }
+        }))
+    };
+    let begun = tokio::time::Instant::now();
+    let (code, answer) = send(&state, &cookie, "POST", &to, &[], arriving(vec![0x1f, 0x8b], 25, 1000)).await;
+    assert!(code == StatusCode::REQUEST_TIMEOUT && answer.contains("too slow"), "{code} {answer}");
+    assert!(begun.elapsed() < Duration::from_secs(120), "{:?}", begun.elapsed());
+
+    let mut piece = vec![0; 1_000_000];
+    piece[..2].copy_from_slice(&[0x1f, 0x8b]);
+    let begun = tokio::time::Instant::now();
+    let (code, answer) = send(&state, &cookie, "POST", &to, &[], arriving(piece, 9, 40)).await; // just below 1 Mbit/s
+    assert!(code == StatusCode::ACCEPTED && begun.elapsed() > Duration::from_secs(300), "{code} {answer}");
+}
+
+#[tokio::test]
+async fn an_upload_whose_project_is_deleted_leaves_no_file_and_does_not_run_for_the_next_project() {
+    let (state, cookie) = signed_in();
+    let p = state.db.create_project("site", "", "main").unwrap();
+    let turn = state.build_turn.clone().acquire_owned().await.unwrap();
+    let path = format!("/api/v1/projects/{p}/upload");
+    send(&state, &cookie, "POST", &path, &[], packed("echo one >index.html")).await;
+    assert_eq!(left(&state), 1);
+    // What is left to do of a deletion that had already looked for deploys to cancel.
+    state.db.delete_project(p).unwrap();
+    drop(turn);
+    until("the file is gone", || left(&state) == 0).await;
+
+    // The same, and both numbers are given out again before its turn comes (on SQLite).
+    let p = state.db.create_project("site", "", "main").unwrap();
+    let turn = state.build_turn.clone().acquire_owned().await.unwrap();
+    send(&state, &cookie, "POST", &path, &[], packed("echo one >index.html")).await;
+    state.db.delete_project(p).unwrap();
+    let next = state.db.create_project("next", "", "main").unwrap();
+    let theirs = state.db.create_deploy(next, "main", "manual").unwrap();
+    deploy::spawn_deploy(&state, next, theirs);
+    drop(turn);
+    let d = finished(&state, theirs).await;
+    assert!(d.error.as_deref().unwrap().contains("no repository"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(log_of(&state, &d).matches("deploy failed").count(), 1, "it ran once: {}", log_of(&state, &d));
 }
 
 #[tokio::test]
@@ -179,18 +333,23 @@ async fn an_archive_that_is_refused_fails_its_deploy_and_leaves_what_is_live() {
 }
 
 #[tokio::test]
-async fn an_upload_that_waits_survives_a_restart_and_goes_when_it_is_cancelled() {
+async fn an_upload_that_waits_survives_a_restart_and_goes_when_it_is_cancelled_or_replaced() {
     let (state, cookie) = signed_in();
     let p = state.db.create_project("site", "", "main").unwrap();
-    let path = format!("/api/v1/projects/{p}/upload");
+    let other = state.db.create_project("other", "", "main").unwrap();
+    // Or its logs would be taken for those of a project that is gone.
+    let (_, answer) = send(&state, &cookie, "POST", &format!("/api/v1/projects/{p}/upload"), &[], packed("echo zero >index.html")).await;
+    finished(&state, deploy_of(&answer)).await;
     let turn = state.build_turn.clone().acquire_owned().await.unwrap();
     let mut waiting = Vec::new();
-    for text in ["one", "two"] {
-        let (_, answer) = send(&state, &cookie, "POST", &path, &[], packed(&format!("echo {text} >index.html"))).await;
+    for (project, text) in [(p, "one"), (other, "x"), (p, "two")] {
+        let (_, answer) = send(&state, &cookie, "POST", &format!("/api/v1/projects/{project}/upload"), &[], packed(&format!("echo {text} >index.html"))).await;
         waiting.push(deploy_of(&answer));
     }
-    assert_eq!(left(&state), 2);
-    deploy::cancel_deploy(&state, p, waiting[0]).await.unwrap();
+    let replaced = finished(&state, waiting[0]).await;
+    assert!(replaced.status == status::CANCELLED && log_of(&state, &replaced).contains(&format!("replaced by a newer upload, deploy {}", waiting[2])));
+    assert_eq!(left(&state), 2, "one for each project");
+    deploy::cancel_deploy(&state, other, waiting[1]).await.unwrap();
     assert_eq!(left(&state), 1, "a cancelled deploy's upload is deleted");
 
     deploy::stop_builds(&state).await;
@@ -199,7 +358,7 @@ async fn an_upload_that_waits_survives_a_restart_and_goes_when_it_is_cancelled()
     std::fs::create_dir_all(state.paths.fetch_dir().join("d99/tree")).unwrap();
     let state = test_state_after_restart(&state);
     deploy::reconcile(&state).await;
-    let d = finished(&state, waiting[1]).await;
+    let d = finished(&state, waiting[2]).await;
     assert_eq!((d.status.as_str(), d.error.as_deref()), (status::LIVE, None));
     assert_eq!(std::fs::read_to_string(state.paths.release_dir(p, d.id).join("index.html")).unwrap(), "two\n");
     for _ in 0..100 {
@@ -288,6 +447,17 @@ async fn a_project_key_is_made_shown_by_half_replaced_and_removed() {
     let (_, api) = send(&state, &cookie, "GET", &format!("/api/v1{page_at}"), &[], "").await;
     assert!(!api.contains(&secret_part) && !api.contains("PRIVATE KEY"));
 
+    // However the address is written, the link leads to the repository.
+    for (address, link) in [
+        ("ssh://git@github.com/you/app.git", "https://github.com/you/app/settings/keys/new"),
+        ("git@github.com:/you/app.git/", "https://github.com/you/app/settings/keys/new"),
+        ("ssh://git@gitlab.com:22/group/sub/app.git", "https://gitlab.com/group/sub/app/-/settings/repository"),
+    ] {
+        state.db.set_repo_url(p, address).unwrap();
+        let (_, page) = send(&state, &cookie, "GET", &page_at, &[], "").await;
+        assert!(page.contains(&format!("href=\"{link}\"")), "{address}");
+    }
+
     form(&state, &cookie, &at, "action=create-key").await;
     assert_ne!(state.db.get_project(p).unwrap().unwrap().deploy_key_public, first.deploy_key_public);
     form(&state, &cookie, &at, "action=remove-key").await;
@@ -306,13 +476,17 @@ async fn the_address_can_be_changed_to_another_valid_one_or_to_none() {
     let at = format!("/projects/{p}/source");
     let (_, page) = send(&state, &cookie, "GET", &format!("/projects/{p}"), &[], "").await;
     assert!(page.contains("git@github.com:you/app.git"), "the address a private repository needs is suggested");
-    for bad in ["ext::sh -c id", "--upload-pack=x", "https://u:p@example.com/a", "nonsense"] {
+    for bad in ["ext::sh -c id", "--upload-pack=x", "https://u:p@example.com/a", "nonsense", "git@[git.example.com:2222]:a"] {
         let (code, page) = form(&state, &cookie, &at, &format!("action=address&repo_url={}", bad.replace(' ', "+"))).await;
         assert!(code == StatusCode::BAD_REQUEST && !page.contains("u:p@"), "{bad}");
     }
     assert_eq!(state.db.get_project(p).unwrap().unwrap().repo_url, "https://github.com/you/app.git");
-    form(&state, &cookie, &at, "action=address&repo_url=git%40github.com%3Ayou%2Fapp.git").await;
+    let (_, page) = form(&state, &cookie, &at, "action=address&repo_url=git%40github.com%3Ayou%2Fapp.git").await;
     assert_eq!(state.db.get_project(p).unwrap().unwrap().repo_url, "git@github.com:you/app.git");
+    assert!(page.contains("The next deploy uses it.") && !page.contains("will be deleted"));
+    state.db.create_preview(p, "api-x", "git@github.com:you/app.git", "x").unwrap();
+    let (_, page) = form(&state, &cookie, &at, "action=address&repo_url=git%40github.com%3Ayou%2Fother.git").await;
+    assert!(page.contains("Previews of branches that this repository does not have will be deleted."));
     form(&state, &cookie, &at, "action=address&repo_url=").await;
     assert!(!state.db.get_project(p).unwrap().unwrap().has_repo());
 }
@@ -352,6 +526,50 @@ async fn a_poll_that_fails_is_shown_on_the_page_until_it_works_again() {
     poller::poll_once(&state).await.unwrap();
     let (_, page) = send(&state, &cookie, "GET", &format!("/projects/{p}"), &[], "").await;
     assert!(!page.contains("New commits are not noticed"));
+}
+
+/// A repository on a server that says nothing, until it is dropped.
+fn silent_server() -> (std::net::TcpListener, String) {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("git://{}/a", server.local_addr().unwrap());
+    (server, address)
+}
+
+#[tokio::test]
+async fn what_was_found_out_about_a_deleted_project_is_not_used_for_the_next_one() {
+    let (state, cookie) = signed_in();
+    for by_hand in [false, true] {
+        let (server, address) = silent_server();
+        let p = state.db.create_project("api", &address, "main").unwrap();
+        state.db.set_auto_deploy(p, true).unwrap();
+        let (task_state, task_cookie) = (state.clone(), cookie.clone());
+        let look = tokio::spawn(async move {
+            match by_hand {
+                true => form(&task_state, &task_cookie, &format!("/projects/{p}/source"), "action=check").await.0,
+                false => poller::poll_once(&task_state).await.map(|()| StatusCode::OK).unwrap(),
+            }
+        });
+        until("it is asked", || left(&state) == 1).await;
+        state.db.delete_project(p).unwrap();
+        let next = state.db.create_project("next", "", "main").unwrap(); // with the same number, on SQLite
+        drop(server);
+        assert_eq!(look.await.unwrap(), if by_hand { StatusCode::NOT_FOUND } else { StatusCode::OK });
+        assert!(state.source_problems.lock().unwrap().is_empty());
+        state.db.delete_project(next).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn looking_for_new_commits_ends_at_once_when_the_server_stops() {
+    let (state, _) = signed_in();
+    let (_server, address) = silent_server();
+    let p = state.db.create_project("api", &address, "main").unwrap();
+    state.db.set_auto_deploy(p, true).unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let polling = tokio::spawn(poller::run(state.clone(), Duration::from_millis(1), stopped));
+    until("it is asked", || left(&state) == 1).await;
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), polling).await.expect("it goes on").unwrap();
 }
 
 #[tokio::test]

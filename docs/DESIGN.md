@@ -322,8 +322,9 @@ Where the code differs from, or narrows, the design above:
   how long an idle keep-alive connection lasts, and 60s to make some progress on a request body or
   on taking a response; how long an *app* takes is not counted. The dashboard wants a whole request
   body within 30s: its forms are small, and a byte now and then must not hold a place for ever. The
-  upload of a build is the exception: once the sender is known, it only has to keep sending (30s), for
-  at most an hour and two at a time (`LongBody`). Request heads are read into at most 64 KB.
+  upload of a build is the exception (`LongBody`): once the sender is known, it only has to keep sending
+  (30s), with at least 20 KB a second on average and for at most two hours. Two may arrive at a time,
+  but never two for one project or from one token. Request heads are read into at most 64 KB.
   Behind Caddy on the same machine the 30s for a request head become 150s, because Caddy reuses idle
   connections for two minutes.
   - At most 2,000 connections are open in all, WebSockets included. At the limit a new visitor takes
@@ -448,17 +449,23 @@ Where the code differs from, or narrows, the design above:
     runs `git ls-remote` for every auto-deploy project. It never starts a project's first deploy.
   - Dedupe is one atomic store call (`create_auto_deploy`): skip if the newest deploy of that branch
     already has this commit (failed ones included), or if one is still queued (the queued deploy
-    resolves the branch tip when it clones, so its commit is just updated). The pushed commit is
+    resolves the branch tip when it clones, so its commit is just updated; an upload that waits does
+    not count, because it brings its own files). The pushed commit is
     written onto the new row immediately, so a deploy that fails before cloning (bad variables)
     is not retried on every poll. A webhook and the poller racing on one push make one deploy.
 - **Where code comes from** (`fetch.rs` in `rhinoserve-run`, `sources.rs` and `uploads.rs` in
   `rhinoserve-web`): a repository and an archive are hostile input, so root never runs Git on them or
   unpacks them. A unit `rhinoserve-fetch-<name>` runs `rhinoserve fetch-worker <dir>`, and of the data
   directory it sees only that folder, `<data-dir>/fetch/<name>`, which root renames to the release when
-  the unit has ended. It may use as much memory as a build, 5 minutes, 2 GB and 200,000 files.
+  the unit has ended. It may use as much memory as a build (256 MB if it only looks for new commits),
+  5 minutes and 200,000 files. The download may have 2 GB and the unpacked files another 2 GB, so for a
+  short time it can take 4 GB of the disk.
   - Who it runs as: normally a user that exists only for that run. For an SSH address without a project
-    key, and for http(s) if root has Git credentials, it is root without capabilities, because only
-    root can read root's keys. For a folder on this machine it is root with read access and no network.
+    key, and for http(s) if root has Git credentials (in its home or through `/etc/gitconfig`), it is
+    root without capabilities, because only root can read root's keys. For a folder on this machine it is
+    root with read access and no network. As root it cannot open local sockets, where databases and Docker
+    would do what root says. Variables of the service, such as `HTTPS_PROXY` and `SSH_AUTH_SOCK`, do not
+    reach Git: set a proxy in `/etc/gitconfig` (`http.proxy`).
   - Each fetch is a new shallow clone of one branch. Nothing of a repository is kept but the release.
     Hooks, submodules, LFS, tags and every protocol but the address's own are off.
   - `projects.deploy_key` is sealed like other secrets. During a fetch it is in `<data-dir>/env/`, which
@@ -467,9 +474,10 @@ Where the code differs from, or narrows, the design above:
     `rhinoserve-core`). Another host's key is saved in `projects.repo_host_keys` on the first connection,
     shown with its fingerprint, and from then on a different one is refused.
   - `repo_url` is `''` for a project that only takes uploads (`Project::has_repo()`).
-  - `POST /api/v1/projects/{id}/upload` streams to `<data-dir>/uploads/*.part` (at most 512 MB, two at a
-    time) and answers with a deploy ID. The deploy waits for its turn like any other, and then starts
-    the files as they are: no install and no build.
+  - `POST /api/v1/projects/{id}/upload` streams to `<data-dir>/uploads/*.part` (at most 512 MB) and
+    answers with a deploy ID, if the token and the project are still the same when the file is complete.
+    The deploy waits for its turn like any other, and then starts the files as they are: no install and no
+    build. One upload per project can wait; a newer one takes its place.
   - A repository may hold links that lead outside it, because a build could make them anyway, and root
     follows none. In an upload they are refused, as are setuid files, devices and pipes in both.
 - **Branch previews:** a preview is a child project (`parent_id`), so deploys, the proxy, rollback,

@@ -20,6 +20,8 @@ use std::time::Duration;
 
 /// How long asking a repository's server for a branch may take.
 const LOOK_SECS: u64 = 30;
+/// And how much memory. It is done all the time, also while something is being built.
+const LOOK_MEMORY_MB: u32 = 256;
 pub const NO_REPO: &str = "this project has no repository. Add its address on the project page, or upload a build";
 /// More hosts than one repository can need.
 const MAX_SAVED_HOSTS: usize = 10;
@@ -30,6 +32,12 @@ pub struct Look {
     pub commit: Option<String>,
     /// Hosts that were trusted for the first time, with their fingerprints.
     pub trusted: Vec<String>,
+}
+
+/// The project as it is now, if it is still the same one. SQLite gives the number of a deleted project
+/// to the next one, so whoever kept a number while waiting for something has to ask before using it.
+pub fn still_there(state: &AppState, project: &Project) -> Result<Option<Project>> {
+    Ok(state.db.find_project(project.id)?.filter(|p| (p.created_at, &p.name) == (project.created_at, &project.name)))
 }
 
 /// The project that holds the key and the trusted hosts. A preview fetches the same repository, so it
@@ -61,14 +69,16 @@ fn access(owner: &Project, branch: &str) -> (Repo, Option<String>) {
 /// Did the server's owner set up Git for root, with a password or another way to reach a host? Then an
 /// `https://` repository may need that.
 fn root_has_git_credentials() -> bool {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return false };
+    // systemd does not tell a service of root's where that is.
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
     let says_how = |file: &str| {
         std::fs::read_to_string(home.join(file)).is_ok_and(|text| {
             let text = text.to_lowercase();
             ["[credential", "insteadof", "[http", "[include"].iter().any(|setting| text.contains(setting))
         })
     };
-    home.join(".git-credentials").exists() || home.join(".netrc").exists() || says_how(".gitconfig") || says_how(".config/git/config")
+    let files = [".gitconfig", ".config/git/config", "/etc/gitconfig"]; // `join` leaves the last one as it is
+    home.join(".git-credentials").exists() || home.join(".netrc").exists() || files.into_iter().any(says_how)
 }
 
 /// Ask the repository's server which commit the project's branch is at.
@@ -85,12 +95,13 @@ pub async fn look(state: &AppState, project: &Project) -> Result<Look> {
             task: Task::Look(repo.clone()),
             key: key.clone(),
             secs: LOOK_SECS,
+            memory_mb: Some(LOOK_MEMORY_MB),
             upload: None,
             release: None,
         },
     )
     .await?;
-    let trusted = remember_hosts(state, owner.id, &repo, &report)?;
+    let trusted = remember_hosts(state, &owner, &repo, &report)?;
     match report.failure {
         Some(Failure::Git(said)) => bail!(explain(&said, &repo, key.is_some())),
         Some(Failure::Plain(why)) => bail!("the repository could not be reached: {why}"),
@@ -114,12 +125,13 @@ pub async fn fetch(state: &AppState, project: &Project, deploy_id: i64, log: &Pa
             task: Task::Fetch(repo.clone()),
             key: key.clone(),
             secs: Limits::default().secs,
+            memory_mb: None,
             upload: None,
             release: Some(state.paths.release_dir(project.id, deploy_id)),
         },
     )
     .await?;
-    for host in remember_hosts(state, owner.id, &repo, &report)? {
+    for host in remember_hosts(state, &owner, &repo, &report)? {
         append_log(log, &format!("connected to {host} for the first time, and will only accept this key from now on"));
     }
     match (report.failure, report.commit) {
@@ -147,6 +159,7 @@ pub async fn unpack(state: &AppState, project: &Project, deploy_id: i64, log: &P
             task: Task::Unpack,
             key: None,
             secs: Limits::default().secs,
+            memory_mb: None,
             upload: Some(upload),
             release: Some(state.paths.release_dir(project.id, deploy_id)),
         },
@@ -185,6 +198,8 @@ struct Work<'a> {
     task: Task,
     key: Option<String>,
     secs: u64,
+    /// If it may not use as much as a build.
+    memory_mb: Option<u32>,
     /// The archive, for [`Task::Unpack`]. It is moved, not copied.
     upload: Option<PathBuf>,
     /// Where the unpacked files go.
@@ -238,12 +253,13 @@ async fn work_in(state: &AppState, work: Work<'_>, dir: &Path) -> Result<Report>
         log: work.log.to_path_buf(),
         // The worker keeps the time itself and can say more about it. This is for one that hangs.
         timeout: Duration::from_secs(work.secs + 30),
+        memory_mb: work.memory_mb,
     });
     let end = if work.release.is_some() { crate::logs::capped(work.log, run).await? } else { run.await? };
     match end {
         StepEnd::Success => {}
-        StepEnd::OutOfMemory => match state.runner.build_memory_mb() {
-            Some(mb) => bail!("it ran out of memory: either it reached the {mb} MB a build may use on this server, or the server itself had none left"),
+        StepEnd::OutOfMemory => match work.memory_mb.into_iter().chain(state.runner.build_memory_mb()).min() {
+            Some(mb) => bail!("it ran out of memory: either it reached the {mb} MB it may use on this server, or the server itself had none left"),
             None => bail!("it ran out of memory: the whole server had none left"),
         },
         StepEnd::TimedOut => bail!("it took longer than {} seconds", work.secs),
@@ -266,21 +282,28 @@ async fn work_in(state: &AppState, work: Work<'_>, dir: &Path) -> Result<Report>
 
 /// Keep the keys of hosts that were trusted just now, so that from the next time on they have to show
 /// the same. Returns their names and fingerprints.
-fn remember_hosts(state: &AppState, owner: i64, repo: &Repo, report: &Report) -> Result<Vec<String>> {
+fn remember_hosts(state: &AppState, owner: &Project, repo: &Repo, report: &Report) -> Result<Vec<String>> {
     let host = ssh::address(&repo.url).map(|(host, port)| ssh::known_name(&host, port));
     // Under another name only if the server's own SSH settings gave it one.
     let expected = |line: &str| repo.rights == Rights::Server || host.as_deref().is_some_and(|name| ssh::lines_for(line, name).next().is_some());
-    let new: Vec<&str> = report.new_hosts.iter().map(String::as_str).filter(|l| !repo.strict && ssh::is_host_line(l) && expected(l)).take(MAX_SAVED_HOSTS).collect();
+    let all: Vec<&str> = report.new_hosts.iter().map(String::as_str).filter(|l| !repo.strict && ssh::is_host_line(l)).collect();
+    let mut new: Vec<&str> = all.iter().copied().filter(|l| expected(l)).take(MAX_SAVED_HOSTS).collect();
+    // Not to be ignored: its key would never be saved, and so never be checked.
+    if let (Some(other), true) = (all.first(), new.is_empty()) {
+        bail!("SSH connected to {}, which is not the host Rhino Serve reads from the repository address, so nothing of it was used. Write the address as git@host:owner/repo.git, or with a port as ssh://git@host:2222/owner/repo.git", describe_host(other));
+    }
+    let Some(project) = still_there(state, owner)? else { return Ok(Vec::new()) };
+    let saved = project.repo_host_keys.as_deref().unwrap_or_default();
+    // Another first connection may have ended before this one. Only one of them can be the first.
+    new.retain(|l| !l.split([' ', ',']).next().is_some_and(|name| ssh::lines_for(saved, name).next().is_some()));
     if new.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(project) = state.db.get_project(owner)? else { return Ok(Vec::new()) };
-    let mut lines: Vec<&str> = project.repo_host_keys.as_deref().unwrap_or_default().lines().collect();
-    lines.extend(new.iter().filter(|l| !project.repo_host_keys.as_deref().unwrap_or_default().lines().any(|known| known == **l)));
+    let mut lines: Vec<&str> = saved.lines().chain(new.iter().copied()).collect();
     if lines.len() > MAX_SAVED_HOSTS {
         lines.drain(..lines.len() - MAX_SAVED_HOSTS);
     }
-    state.db.set_repo_host_keys(owner, Some(&(lines.join("\n") + "\n")))?;
+    state.db.set_repo_host_keys(owner.id, Some(&(lines.join("\n") + "\n")))?;
     let trusted: Vec<String> = new.iter().map(|l| describe_host(l)).collect();
     state.audit("system", "", "project.host_trusted", &project.name, &trusted.join(", "));
     Ok(trusted)
@@ -407,7 +430,8 @@ mod tests {
         let p = project(&state, "ssh://git@git.example.com:2222/a", true, None);
         let (repo, _) = access(&p, "main");
         let report = |lines: &[&str]| Report { new_hosts: lines.iter().map(|l| format!("{l} {KEY}")).collect(), ..Default::default() };
-        let trusted = remember_hosts(&state, p.id, &repo, &report(&["[git.example.com]:2222", "github.com", "@cert-authority *", "git.example.com"])).unwrap();
+        let first = p.clone();
+        let trusted = remember_hosts(&state, &p, &repo, &report(&["[git.example.com]:2222", "github.com", "@cert-authority *", "git.example.com"])).unwrap();
         assert_eq!(trusted, ["[git.example.com]:2222 (SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU)"]);
         let saved = || state.db.get_project(p.id).unwrap().unwrap().repo_host_keys;
         assert_eq!(saved().unwrap(), format!("[git.example.com]:2222 {KEY}\n"));
@@ -415,8 +439,28 @@ mod tests {
 
         // From now on the host is known, so nothing it says adds another key.
         let (repo, _) = access(&state.db.get_project(p.id).unwrap().unwrap(), "main");
-        assert!(repo.strict && remember_hosts(&state, p.id, &repo, &report(&["[git.example.com]:2222"])).unwrap().is_empty());
+        assert!(repo.strict && remember_hosts(&state, &p, &repo, &report(&["[git.example.com]:2222"])).unwrap().is_empty());
         assert_eq!(saved().unwrap().lines().count(), 1);
+
+        // Nor does a connection that began before it was known, and was shown another key.
+        let (repo, _) = access(&first, "main");
+        let other = Report { new_hosts: vec![ssh::lines_for(ssh::PUBLISHED, "gitlab.com").next().unwrap().replace("gitlab.com", "[git.example.com]:2222")], ..Default::default() };
+        assert!(!repo.strict && ssh::is_host_line(&other.new_hosts[0]));
+        assert!(remember_hosts(&state, &first, &repo, &other).unwrap().is_empty());
+        assert_eq!(saved().unwrap(), format!("[git.example.com]:2222 {KEY}\n"));
+
+        // And a host that is not the one in the address is an error, not something to leave out.
+        let p = project(&state, "git@git.example.com:a", true, None);
+        let (repo, _) = access(&p, "main");
+        let error = remember_hosts(&state, &p, &repo, &report(&["[git.example.com]:2222"])).unwrap_err().to_string();
+        assert!(error.contains("connected to [git.example.com]:2222 (SHA256:"), "{error}");
+
+        // Deleted meanwhile: what has its number now is another project.
+        let (repo, _) = access(&p, "main");
+        state.db.delete_project(p.id).unwrap();
+        let next = state.db.create_project("next", "", "main").unwrap();
+        assert!(remember_hosts(&state, &p, &repo, &report(&["git.example.com"])).unwrap().is_empty());
+        assert!(state.db.get_project(next).unwrap().unwrap().repo_host_keys.is_none());
     }
 
     #[test]

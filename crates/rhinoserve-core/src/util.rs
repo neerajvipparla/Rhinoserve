@@ -145,6 +145,9 @@ pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("repository URL must not contain whitespace");
     }
+    if (url.starts_with("ssh://") || url.starts_with("git@")) && crate::ssh::address(url).is_none() {
+        return Err("write an SSH address as git@host:owner/repo.git, or with a port as ssh://git@host:2222/owner/repo.git");
+    }
     // A password here would end up in git's configuration, in process lists and in logs. A bare
     // user name in front of an https host is usually a token, so that is refused too; and so is a
     // port that is not a number, which is what a password with a slash in it looks like.

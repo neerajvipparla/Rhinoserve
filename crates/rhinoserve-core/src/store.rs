@@ -701,12 +701,13 @@ impl Db {
                     }
                     _ => {}
                 }
-                // A queued deploy has not cloned yet, so it will pick up the branch tip anyway.
+                // A queued deploy has not cloned yet, so it will pick up the branch tip anyway. An
+                // upload will not: it brings files of its own.
                 let queued: Option<i64> = tx
                     .query_row(
-                        "SELECT id FROM deploys WHERE project_id = ?1 AND branch = ?2 AND status = ?3
+                        "SELECT id FROM deploys WHERE project_id = ?1 AND branch = ?2 AND status = ?3 AND source <> ?4
                          ORDER BY id DESC LIMIT 1",
-                        params![project_id, branch, status::QUEUED],
+                        params![project_id, branch, status::QUEUED, Deploy::UPLOAD],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -2049,6 +2050,18 @@ mod tests {
         db.delete_project(p).unwrap();
         assert!(db.user_for_api_token("h-one").unwrap().is_none(), "never widened to every project");
         assert_eq!(db.api_tokens(u).unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["old"]);
+    }
+
+    #[test]
+    fn a_push_is_deployed_although_an_upload_is_waiting() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/tmp/r", "main").unwrap();
+        let upload = db.create_upload_deploy(p, "main", Some("aaaaaaaa"), None).unwrap();
+        let Ok(AutoTrigger::Created(push)) = db.create_auto_deploy(p, "main", "bbbbbbbb", "poll", false) else { panic!("no deploy for the push") };
+        // The next push joins the one before it, not the upload.
+        assert!(matches!(db.create_auto_deploy(p, "main", "cccccccc", "webhook", true), Ok(AutoTrigger::Skipped(_))));
+        let commit = |id| db.get_deploy(id).unwrap().unwrap().commit_sha.unwrap();
+        assert_eq!((commit(upload), commit(push)), ("aaaaaaaa".into(), "cccccccc".into()));
     }
 
     #[test]

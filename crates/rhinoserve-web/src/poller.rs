@@ -15,8 +15,12 @@ pub async fn run(state: AppState, interval: Duration, mut stop: watch::Receiver<
             _ = tokio::time::sleep(interval) => {}
             _ = stop.wait_for(|s| *s) => return,
         }
-        if let Err(e) = poll_once(&state).await {
-            tracing::error!("poll failed: {e:#}");
+        // Ended half way too: it would start the next fetch while Rhino Serve is stopping.
+        tokio::select! {
+            done = poll_once(&state) => if let Err(e) = done {
+                tracing::error!("poll failed: {e:#}");
+            },
+            _ = stop.wait_for(|s| *s) => return,
         }
     }
 }
@@ -24,6 +28,10 @@ pub async fn run(state: AppState, interval: Duration, mut stop: watch::Receiver<
 pub async fn poll_once(state: &AppState) -> Result<()> {
     for project in state.db.list_auto_deploy_projects()? {
         let found = sources::look(state, &project).await.map(|look| look.commit);
+        // That took a while. What was found must not be used on, or delete, another project.
+        if sources::still_there(state, &project)?.is_none() {
+            continue;
+        }
         // Said once, and on the project page for as long as it lasts: nobody reads a log to find out why
         // a push was not deployed.
         let problem = match &found {

@@ -59,26 +59,31 @@ pub fn generate_key(comment: &str) -> Result<(String, String)> {
     Ok((private, format!("ssh-ed25519 {} {comment}", STANDARD.encode(public_blob))))
 }
 
-/// The host (and port) an SSH repository address connects to. `None`: it is not an SSH address.
+/// The host (and port) an SSH repository address connects to. `None`: it is not an SSH address, or one
+/// that Git may read in another way than this does. Git finds a port inside brackets and behind `%3A`
+/// too, and a host whose name we get wrong is one whose key is never checked.
 pub fn address(url: &str) -> Option<(String, u16)> {
+    let plain = |host: &str| !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     if let Some(rest) = url.strip_prefix("ssh://") {
-        let authority = rest.split('/').next()?;
+        let authority = rest.split('/').next().filter(|a| !a.contains('%'))?;
         let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
         if let Some(v6) = host.strip_prefix('[') {
-            let (host, port) = v6.split_once(']')?;
+            let (host, port) = v6.split_once(']').filter(|(host, _)| host.parse::<std::net::Ipv6Addr>().is_ok())?;
             return Some((host.to_lowercase(), port.strip_prefix(':').map_or(Some(22), |p| p.parse().ok())?));
         }
-        return match host.split_once(':') {
-            Some((host, port)) => Some((host.to_lowercase(), port.parse().ok()?)),
-            None => Some((host.to_lowercase(), 22)),
+        let (host, port) = match host.split_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (host, 22),
         };
+        return plain(host).then(|| (host.to_lowercase(), port));
     }
     if url.contains("://") || url.starts_with('/') {
         return None;
     }
     // git@host:path
     let (user_host, _) = url.split_once(':')?;
-    Some((user_host.rsplit_once('@').map_or(user_host, |(_, h)| h).to_lowercase(), 22))
+    let host = user_host.rsplit_once('@').map_or(user_host, |(_, h)| h);
+    plain(host).then(|| (host.to_lowercase(), 22))
 }
 
 /// The SSH address of a repository that was given as a web address, for the hosts where we know it.
@@ -147,6 +152,11 @@ mod tests {
         }
         for url in ["https://github.com/a/b.git", "/srv/repos/a:b", "file:///srv/a", "git://host/a", "", "ssh://host:99999/a"] {
             assert_eq!(address(url), None, "{url}");
+        }
+        // Git connects to port 2222 of git.example.com for the first four, and to another host for the last.
+        for url in ["git@[git.example.com:2222]:a", "ssh://git@[git.example.com:2222]/a", "ssh://git@git.example.com%3A2222/a", "ssh://git@git.example.com%3a2222/a", "ssh://git@git.example.com:/a", "git@:a", "ssh://git@/a", "ssh://git@other.example%2F@git.example.com/a"] {
+            assert_eq!(address(url), None, "{url}");
+            assert!(crate::util::validate_repo_url(url).unwrap_err().contains("ssh://git@host:2222/owner/repo.git"), "{url}");
         }
     }
 

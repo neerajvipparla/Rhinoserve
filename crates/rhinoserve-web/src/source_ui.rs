@@ -53,8 +53,10 @@ pub async fn save(
             state.audit(&user.username, &ip, "project.repo", &p.name, if url.is_empty() { "removed: uploads only" } else { url });
             done(if url.is_empty() {
                 "Saved. This project now only takes uploads. The running app stays as it is."
-            } else {
+            } else if state.db.previews_of(id)?.is_empty() {
                 "Saved. Check access to see if this server can read it. The next deploy uses it."
+            } else {
+                "Saved. Check access to see if this server can read it. The next deploy uses it. Previews of branches that this repository does not have will be deleted."
             })
         }
         "create-key" => {
@@ -84,6 +86,9 @@ pub async fn save(
             // In a task of its own: a browser that goes away must not leave it half done.
             let (task_state, project) = (state.clone(), p.clone());
             let found = tokio::spawn(async move { sources::look(&task_state, &project).await }).await.map_err(anyhow::Error::from)?;
+            if sources::still_there(&state, &p)?.is_none() {
+                return Err(AppError::NotFound);
+            }
             changed();
             match found {
                 Err(e) => fail(&format!("No access: {e:#}.")),
@@ -119,7 +124,12 @@ pub fn source_card(v: &ProjectPage) -> Markup {
     let host = address.as_ref().map(|(host, port)| ssh::known_name(host, *port));
     // Only together: clearing unreadable secrets removes the private half alone.
     let key = p.deploy_key_public.as_ref().filter(|_| p.deploy_key.is_some());
-    let path = p.repo_url.rsplit_once(':').map_or("", |(_, path)| path).trim_end_matches(".git");
+    // What comes after the host: `ssh://git@host/owner/repo.git` or `git@host:owner/repo.git`.
+    let after_host = match p.repo_url.strip_prefix("ssh://") {
+        Some(rest) => rest.split_once('/'),
+        None => p.repo_url.split_once(':'),
+    };
+    let path = after_host.map_or("", |(_, path)| path).trim_matches('/').trim_end_matches(".git");
     card(Some("Source"), Some("Where the code comes from."), html! {
         div #source {}
         @if let Some(problem) = &v.source_problem { div style="margin-bottom:12px" { (alert("destructive", &format!("New commits are not noticed: {problem}."))) } }

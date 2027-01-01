@@ -450,14 +450,14 @@ pub fn fetch_args(step: &FetchStep, root: &Path, env_file: &Path, key_file: Opti
             props.push("BindReadOnlyPaths=-/run/systemd/userdb/io.systemd.DynamicUser".to_string());
             (name.as_str(), &*step.dir)
         }
-        // The keys in root's home belong to root, so only root can use them. This one can do nothing
-        // else: no capabilities, and not one file it could change outside its folder.
+        // The keys in root's home belong to root, so only root can use them. No capabilities, and not
+        // one file it could change outside its folder. It can still read what root owns.
         Rights::Server => {
             props.push("ProtectHome=read-only".to_string());
             ("root", Path::new("/root"))
         }
-        // Someone else's folder is unreadable without the capability. What was read cannot be sent
-        // anywhere.
+        // Someone else's folder is unreadable without the capability. There is no network to send what
+        // was read to.
         Rights::LocalFolder => {
             props.extend(["ProtectHome=read-only", "PrivateTmp=no", "PrivateNetwork=yes", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH"].map(String::from));
             ("root", Path::new("/root"))
@@ -467,6 +467,11 @@ pub fn fetch_args(step: &FetchStep, root: &Path, env_file: &Path, key_file: Opti
         props.push(format!("LoadCredential=key:{}", key.display()));
     }
     props.extend(BUILD_HARDENING.iter().map(|p| p.to_string()));
+    if step.rights != Rights::Nobody {
+        // Services such as databases and Docker do what user number 0 asks, whatever else it may do, and
+        // being without a network does not keep it from sockets that are files.
+        props.push("RestrictAddressFamilies=~AF_UNIX".to_string());
+    }
     Unit {
         description: format!("rhinoserve fetch {}", step.name),
         name: name.clone(),
@@ -474,7 +479,7 @@ pub fn fetch_args(step: &FetchStep, root: &Path, env_file: &Path, key_file: Opti
         cwd: &step.dir,
         env_file,
         log: &step.log,
-        memory_mb,
+        memory_mb: step.memory_mb.into_iter().chain(memory_mb).min(),
         writable: &[&step.dir],
         flags: &["--wait"],
         props,
@@ -993,6 +998,7 @@ mod tests {
             key: key.map(String::from),
             log: "/srv/rhinoserve/projects/3/logs/7-build.log".into(),
             timeout: Duration::from_secs(330),
+            memory_mb: None,
         };
         let args = |rights, key: Option<&str>| {
             fetch_args(&step(rights, key), Path::new("/srv/rhinoserve"), Path::new("/e"), key.map(|_| Path::new("/srv/rhinoserve/env/fetch-d7.key")), Path::new("/usr/local/bin/rhinoserve"), Some(512))
@@ -1016,6 +1022,15 @@ mod tests {
         assert!(!server.iter().any(|a| a.starts_with("LoadCredential") || a == "DynamicUser=yes" || a == "PrivateNetwork=yes"));
         let local = args(Rights::LocalFolder, None);
         assert!(local.iter().any(|a| a == "PrivateNetwork=yes") && last(&local, "CapabilityBoundingSet=") == "CapabilityBoundingSet=CAP_DAC_READ_SEARCH");
+        // Root without rights is still root to a service that asks who is at the other end of its socket.
+        for (args, sockets) in [(&server, "~AF_UNIX"), (&local, "~AF_UNIX"), (&nobody, "AF_INET AF_INET6 AF_UNIX AF_NETLINK")] {
+            assert_eq!(last(args, "RestrictAddressFamilies="), format!("RestrictAddressFamilies={sockets}"));
+        }
+        for (own, build, most) in [(Some(256), Some(512), "256M"), (Some(256), Some(128), "128M"), (Some(256), None, "256M")] {
+            let step = FetchStep { memory_mb: own, ..step(Rights::Nobody, None) };
+            let args = fetch_args(&step, Path::new("/d"), Path::new("/e"), None, Path::new("/x"), build);
+            assert_eq!(last(&args, "MemoryMax="), format!("MemoryMax={most}"));
+        }
     }
 
     #[test]

@@ -69,6 +69,8 @@ pub struct FetchStep {
     /// Output is appended here.
     pub log: PathBuf,
     pub timeout: Duration,
+    /// For one that needs less memory than a build may use.
+    pub memory_mb: Option<u32>,
 }
 
 /// The fetch that belongs to a deploy. [`Runner::stop_build`] stops it with the rest of the deploy.
