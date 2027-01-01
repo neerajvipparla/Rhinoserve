@@ -1207,6 +1207,7 @@ pub(crate) mod tests {
         /// Workers and jobs started and stopped, in order.
         pub processes: std::sync::Mutex<Vec<String>>,
         pub processes_stay: std::sync::Mutex<bool>,
+        pub apps_are_fine: std::sync::Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -1219,8 +1220,8 @@ pub(crate) mod tests {
         async fn stop(&self, instance: i64, grace: Duration) {
             self.dev.stop(instance, grace).await;
         }
-        async fn is_running(&self, _: i64) -> bool {
-            false
+        async fn is_running(&self, instance: i64) -> bool {
+            *self.apps_are_fine.lock().unwrap() && self.dev.is_running(instance).await
         }
         async fn running_instances(&self) -> Vec<i64> {
             tokio::time::sleep(Duration::from_millis(300)).await; // systemd has a lot to do after a restart

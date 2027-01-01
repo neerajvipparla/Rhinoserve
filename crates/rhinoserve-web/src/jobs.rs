@@ -270,3 +270,158 @@ pub async fn stop(state: &AppState, project: i64) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deploy::{self, tests::until};
+    use crate::state::test_state;
+    use rhinoserve_proxy::Upstream;
+
+    /// A project that went live at `since`, with one job.
+    fn live(state: &AppState, run: &str, since: i64) -> (Project, i64) {
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        (release(state, p, run, since), p)
+    }
+
+    fn release(state: &AppState, p: i64, run: &str, since: i64) -> Project {
+        let d = state.db.create_deploy(p, "main", "test").unwrap();
+        let plan = serde_json::json!({
+            "stack": "x", "install": null, "build": [], "run": {"kind": "static", "dir": ".", "spa": false}, "health": null,
+            "background": {"jobs": {"tidy": {"schedule": "*/10 * * * *", "run": run}}},
+        });
+        state.db.set_deploy_plan(d, &plan.to_string()).unwrap();
+        state.db.promote_deploy(p, d).unwrap();
+        state.db.with(|c| Ok(c.execute("UPDATE deploys SET finished_at = ?2 WHERE id = ?1", [d, since])?)).unwrap();
+        std::fs::create_dir_all(state.paths.release_dir(p, d)).unwrap();
+        state.proxy.set_upstream(p, Some(Upstream::new(d, 1)), None);
+        state.db.get_project(p).unwrap().unwrap()
+    }
+
+    fn runs(state: &AppState, project: i64) -> Vec<JobRun> {
+        state.db.job_runs(project, 100).unwrap()
+    }
+
+    /// Look until nothing runs any more.
+    async fn all_over(state: &AppState) {
+        for _ in 0..200 {
+            if !look(state).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("jobs are still running");
+    }
+
+    /// 1 January 2027, 10:00 UTC.
+    const TEN: i64 = 1_798_797_600;
+
+    #[tokio::test]
+    async fn a_job_starts_when_it_is_due_once_and_makes_up_for_a_short_absence() {
+        let state = test_state();
+        let (project, p) = live(&state, "true", TEN + 60);
+        let due = async |time: i64| {
+            start_due_in(&state, &project, time).await.unwrap();
+            all_over(&state).await;
+            runs(&state, p).iter().filter_map(|r| r.due).map(|d| d - TEN).collect::<Vec<_>>()
+        };
+        assert_eq!(due(TEN + 120).await, [0; 0], "10:00 was before this version was live");
+        assert_eq!(due(TEN + 599).await, [0; 0]);
+        assert_eq!(due(TEN + 600).await, [600]);
+        assert_eq!(due(TEN + 600).await, [600], "not twice");
+        assert_eq!(due(TEN + 660).await, [600]);
+        // Away from 10:11 to 10:45: of the three times missed, the last is made up for.
+        assert_eq!(due(TEN + 2700).await, [2400, 600]);
+        // Away for the whole day: only what was due in the last hour counts, and that once.
+        assert_eq!(due(TEN + 86_400 + 60).await, [86_400, 2400, 600]);
+        // The clock was wrong and is set back. Times to come are not taken for done.
+        assert_eq!(due(TEN + 3000).await, [3000, 86_400, 2400, 600]);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_still_runs_is_not_started_again() {
+        let state = test_state();
+        let (project, p) = live(&state, "exec sleep 600", TEN);
+        for time in [600, 1200, 1260, 1800] {
+            start_due_in(&state, &project, TEN + time).await.unwrap();
+        }
+        let all = runs(&state, p);
+        assert_eq!((all.len(), all[0].skipped, all[0].due), (1, 2, Some(TEN + 1800)));
+        assert_eq!(state.runner.processes(&prefix(p)).await.unwrap().len(), 1);
+        assert!(run_now(&state, p, "tidy").await.unwrap_err().to_string().contains("still running"));
+        // A new version does not change that, and its predecessor's files stay as long as they are needed.
+        let old = all[0].deploy_id;
+        let next = release(&state, p, "true", TEN + 1801);
+        start_due_in(&state, &next, TEN + 2400).await.unwrap();
+        assert_eq!((runs(&state, p).len(), runs(&state, p)[0].deploy_id), (1, old));
+
+        deploy::stop_project(&state, p).await.unwrap();
+        let all = runs(&state, p);
+        assert_eq!((all[0].ok, all[0].detail.as_deref()), (Some(false), Some("was stopped together with the project")));
+        assert!(state.runner.processes("").await.unwrap().is_empty() && state.db.firing_alerts().unwrap().is_empty());
+        assert!(run_now(&state, p, "tidy").await.unwrap_err().to_string().contains("not running"));
+        start_due_in(&state, &next, TEN + 3000).await.unwrap();
+        assert_eq!(runs(&state, p).len(), 1, "nothing starts in a project that is stopped");
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_raises_an_alert_until_it_succeeds_or_is_gone() {
+        let state = test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok");
+        let (_, p) = live(&state, &format!("echo hello; test -e {} || exit 3", ok.display()), TEN);
+        let once = async || {
+            run_now(&state, p, "tidy").await.unwrap();
+            all_over(&state).await;
+            runs(&state, p).remove(0)
+        };
+        let failed = once().await;
+        assert_eq!((failed.due, failed.ok, failed.detail.as_deref()), (None, Some(false), Some("exited with code 3")));
+        let log = std::fs::read_to_string(log_path(&state, &failed)).unwrap();
+        assert!(log.contains("hello") && log.contains("failed: the job exited with code 3"), "{log}");
+        once().await;
+        let alerts = state.db.recent_alerts(10).unwrap();
+        assert_eq!((alerts.len(), alerts[0].message.as_str()), (1, "api: the scheduled job tidy exited with code 3"));
+
+        std::fs::write(&ok, "").unwrap();
+        assert_eq!(once().await.ok, Some(true));
+        assert!(state.db.firing_alerts().unwrap().is_empty());
+        assert!(state.runner.processes("").await.unwrap().is_empty(), "a job that is over is cleared away");
+
+        // One that was lost counts as failed. Its alert ends when the job is taken out.
+        let lost = state.db.start_job_run(p, failed.deploy_id, "tidy", None).unwrap().unwrap();
+        all_over(&state).await;
+        assert!(state.db.get_job_run(lost).unwrap().unwrap().detail.unwrap().contains("went away without a result"));
+        resolve_old_alerts(&state);
+        assert_eq!(state.db.firing_alerts().unwrap().len(), 1);
+        state.db.mark_stopped(failed.deploy_id, None).unwrap();
+        resolve_old_alerts(&state);
+        assert!(state.db.firing_alerts().unwrap().is_empty());
+        assert!(run_now(&state, p, "nope").await.unwrap_err().to_string().contains("no such job"));
+    }
+
+    #[tokio::test]
+    async fn only_the_last_runs_and_their_logs_are_kept() {
+        let state = test_state();
+        let (_, p) = live(&state, "true", TEN);
+        for _ in 0..=KEEP_RUNS {
+            run_now(&state, p, "tidy").await.unwrap();
+            all_over(&state).await;
+        }
+        let logs = std::fs::read_dir(state.paths.logs_dir(p)).unwrap().count() as i64;
+        assert_eq!((runs(&state, p).len() as i64, logs), (KEEP_RUNS, KEEP_RUNS));
+    }
+
+    #[tokio::test]
+    async fn the_clock_sees_to_a_job_from_its_start_to_its_end() {
+        let state = test_state();
+        let (_, p) = live(&state, "true", now() - 1);
+        let (stop, stopped) = watch::channel(false);
+        let clock = tokio::spawn(run(state.clone(), stopped));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        run_now(&state, p, "tidy").await.unwrap();
+        until("it is over", || runs(&state, p).iter().any(|r| r.ok == Some(true))).await;
+        stop.send(true).unwrap();
+        clock.await.unwrap();
+    }
+}
