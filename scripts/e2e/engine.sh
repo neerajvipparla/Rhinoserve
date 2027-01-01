@@ -215,6 +215,13 @@ http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve
 PY
 
 clean_machine
+
+echo "a machine without D-Bus"
+no_dbus() { timeout 20 unshare --mount sh -c 'mount -t tmpfs none /run/dbus && exec "$@"' sh "$@" 2>&1 || true; }
+check "(precondition) systemd-run cannot wait for a unit there" has 'Failed to connect' <<<"$(no_dbus systemd-run --wait --quiet true)"
+check "the server does not start there, and says what is missing" has 'the D-Bus system bus is not running' \
+  <<<"$(no_dbus "$BIN" --data-dir "$WORK/no-dbus" serve --bind "127.0.0.1:$PORT" --no-repos-dir)"
+
 sign_up "$DATA"
 
 echo "nothing a build starts outlives it"
