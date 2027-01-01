@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+# argon2 is unusably slow at opt-level 0; keep it fast in dev builds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
+# Full LTO and one codegen unit: slower to build, but a smaller, faster binary. `panic` stays at
+# the default (unwind) on purpose: a panic in one request or background task is contained by its
+# task instead of aborting the whole server.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
