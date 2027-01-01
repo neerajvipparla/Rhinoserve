@@ -8,6 +8,8 @@ a SQLite file (or your own PostgreSQL).
 
 - **Push to deploy.** GitHub (or Gitea) webhooks, with a polling fallback for repos that cannot send them.
 - **Zero-downtime swaps.** The new release must pass a health gate before the proxy switches to it. The old one drains, then stops. A failed build leaves the live release untouched.
+- **Private repositories.** Each project can have its own read-only SSH key, made on the server and shown with the steps for GitHub, GitLab and others. Builds and apps cannot read it.
+- **Upload a finished build.** Build in GitHub Actions or anywhere else and send a `.tar.gz` with an API token. Recommended for Rust, and for servers with 1 GB of memory. The project page has ready examples.
 - **Branch previews.** Any other branch gets its own URL, with its own variables, and is cleaned up when the branch is deleted.
 - **Built-in reverse proxy.** Host routing, WebSocket tunnelling, per-project rate limiting and fixed public ports.
 - **Observability included.** Live logs, CPU/memory and request charts, per-route latency, uptime checks, alerts and an audit log.
@@ -19,7 +21,6 @@ a SQLite file (or your own PostgreSQL).
 > - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of Rhino Serve, and add `--secure-cookies` so that the session cookie is never sent over plain HTTP. You can leave that out only if the TLS proxy runs on this machine and sends `X-Forwarded-Proto: https`; if it reaches the dashboard through `--proxy-bind`, that also takes `--trust-local-proxy`.
 > - **Keep a copy of the secret key.** Variables, webhook secrets and tokens are encrypted in the database with the key in `/etc/rhinoserve/secret.key`. Without it they are gone: run `rhinoserve key export` and keep what it prints somewhere else.
 > - **Apps may bind `0.0.0.0`**, so block their ports at your firewall; only the proxy's ports need to be public.
-> - Only public repos and repos reachable with an SSH key in the agent work. There are no per-project deploy keys yet.
 
 ## How a deploy works
 

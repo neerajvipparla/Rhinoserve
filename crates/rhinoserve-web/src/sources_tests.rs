@@ -124,7 +124,7 @@ async fn an_upload_that_is_wrong_or_cut_off_makes_no_deploy_and_leaves_no_file()
     let preview = state.db.create_preview(p, "site-x", "", "x").unwrap();
     let good = packed("echo one >index.html");
     let to = format!("/api/v1/projects/{p}/upload");
-    let limit = (uploads::MAX_MB + 1 << 20).to_string();
+    let limit = ((uploads::MAX_MB + 1) << 20).to_string();
     let wrong = "0".repeat(64);
     for (path, headers, body, code, why) in [
         (&to, vec![("x-sha256", wrong.as_str())], good.clone(), StatusCode::BAD_REQUEST, "damaged on the way"),
