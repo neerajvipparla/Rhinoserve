@@ -1,6 +1,6 @@
 //! The "Source" and "Upload a build" cards of the project page, and the form behind the first.
 
-use crate::routes::{AppError, AuthUser, ClientIp, html_status, parent_project, render_project_in};
+use crate::routes::{AppError, AuthUser, ClientIp, html_status, parent_project, render_project_in, safe_to_repeat};
 use crate::sources;
 use crate::state::AppState;
 use crate::ui::{alert, card};
@@ -136,9 +136,9 @@ pub fn source_card(v: &ProjectPage) -> Markup {
         form method="post" action=(format!("/projects/{}/source", p.id)) {
             input type="hidden" name="action" value="address";
             div.field { label for="ru" { "Repository address" }
-                input.input #ru type="text" name="repo_url" autocomplete="off" spellcheck="false" placeholder="git@github.com:you/app.git"
-                    value=(if util::redact_url(&p.repo_url) == p.repo_url { p.repo_url.as_str() } else { "" });
-                p.help { "Empty: this project only takes uploads." }
+                input.input #ru type="text" name="repo_url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="git@github.com:you/app.git"
+                    value=(safe_to_repeat(&p.repo_url)) aria-describedby="ruh";
+                p.help #ruh { "Empty: this project only takes uploads." }
             }
             div.field { button.btn type="submit" { "Save address" } }
         }
@@ -263,7 +263,6 @@ pub fn node_example(url: &str, project: i64, branch: &str, arm: bool) -> String 
 
 pub fn upload_card(v: &ProjectPage) -> Markup {
     let (p, arm) = (v.project, cfg!(target_arch = "aarch64"));
-    let local = ["localhost", "127.0.0.1", "[::1]"].contains(&v.host);
     let plain = v.base_url.starts_with("http://");
     card(Some("Upload a build"), Some("Build somewhere else, such as in GitHub Actions, and send only the files to run. Recommended for Rust, and for servers with 1 GB of memory."), html! {
         div #upload {}
@@ -273,8 +272,8 @@ pub fn upload_card(v: &ProjectPage) -> Markup {
             li { "In the repository on GitHub, open Settings, Secrets and variables, Actions, and save it as " code { "RHINOSERVE_TOKEN" } "." }
             li { "Save one of the examples below as " code { ".github/workflows/deploy.yml" } " and push." }
         }
-        @if local { div style="margin:12px 0" { (alert("", "You are looking at this page through an address that only works on your own machine, and the examples show that address. Replace it with the one this server is reached at from outside.")) } }
-        @else if plain { div style="margin:12px 0" { (alert("", "The address in the examples is not encrypted, so others on the way can read the token. Turn on HTTPS for the dashboard first (see the HTTPS page).")) } }
+        @if v.hook_is_local { div style="margin:12px 0" { (alert("", "You are looking at this page through an address that only works on your own machine, and the examples show that address. Replace it with the one this server is reached at from outside.")) } }
+        @else if plain { div style="margin:12px 0" { (alert("", "The address in the examples is not encrypted, so others on the way can read the token. Turn on HTTPS for the dashboard first, on the HTTPS page.")) } }
         @if p.auto_deploy && p.has_repo() { div style="margin:12px 0" { (alert("", "Auto-deploy is on, so a push is also built on this server. Turn it off if you upload builds.")) } }
         details { summary { "GitHub Actions for Rust" } pre.log #example-rust { (rust_example(v.base_url, p.id, &p.branch, arm)) } }
         details { summary { "GitHub Actions for Node.js" } pre.log #example-node { (node_example(v.base_url, p.id, &p.branch, arm)) } }

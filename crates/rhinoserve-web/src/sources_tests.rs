@@ -29,7 +29,7 @@ async fn send(state: &AppState, cookie: &str, method: &str, path: &str, headers:
         req = req.header(*name, value.as_bytes());
     }
     let mut req = req.body(body.into()).unwrap();
-    req.extensions_mut().insert(ConnectInfo::<SocketAddr>("192.0.2.1:5000".parse().unwrap()));
+    req.extensions_mut().insert(ConnectInfo::<SocketAddr>("127.0.0.1:5000".parse().unwrap()));
     let res = router(state.clone()).oneshot(req).await.unwrap();
     let code = res.status();
     (code, String::from_utf8_lossy(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).into_owned())

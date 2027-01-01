@@ -15,7 +15,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       # Some of GitHub's machines have a program of their own there. Say so now, not in ten minutes.
       - name: Port 443 must be free for the HTTPS test

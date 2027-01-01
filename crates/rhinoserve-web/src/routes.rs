@@ -1,13 +1,13 @@
 use crate::logs::{self, read_chunk};
 use crate::alerts::{self, AlertSettings};
-use crate::{account, deploy, hooks, previews};
+use crate::{account, deploy, hooks, previews, setup, ui};
 use crate::state::AppState;
 use crate::tokens::{self, ApiAuth};
 use crate::views::{self, AlertsPage, DashboardPage, PreviewRow, ProjectPage, ProjectRow, ResourceView, Summary, SystemPage, UptimeView};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{COOKIE, HOST, ORIGIN, RETRY_AFTER, SET_COOKIE};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -51,6 +51,15 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(dashboard))
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/v1/caddy/ask", get(crate::caddy::ask))
+        .route("/setup", get(setup::page_get).post(setup::create_owner).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
+        .route("/setup/skip", get(setup::back).post(setup::skip))
+        .route("/setup/finish", get(setup::back).post(setup::finish))
+        .route("/setup/domain", get(setup::back).post(setup::domain))
+        .route("/setup/key", get(setup::back).post(setup::show_key))
+        .route("/setup/key/saved", get(setup::back).post(setup::key_saved))
+        .route("/setup/project", get(setup::back).post(setup::project))
+        .route("/setup/database", get(setup::back).post(setup::database))
+        .route("/setup/deploy", get(setup::back).post(setup::deploy))
         .route("/login", get(login_page).post(login).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
         .route("/login/code", post(login_code).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
         .route("/logout", post(logout))
@@ -117,7 +126,7 @@ pub fn router(state: AppState) -> Router {
         .route("/account/tokens/{id}/revoke", post(account::revoke_token))
         .route("/audit", get(audit_page))
         .route("/api/v1/audit", get(api_audit))
-        .layer(axum::middleware::from_fn(guard))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
 
@@ -142,7 +151,7 @@ impl IntoResponse for AppError {
         match self {
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
-                Html(views::error_page(None, 404, "Not found.").into_string()),
+                Html(views::error_page(None, 404, "There is nothing at this address. It may have been deleted.").into_string()),
             )
                 .into_response(),
             Self::TooManyRequests => (
@@ -169,7 +178,7 @@ impl IntoResponse for AppError {
                 }
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Html(views::error_page(None, 500, "Something went wrong. Check the server log.").into_string()),
+                    Html(views::error_page(None, 500, "Something went wrong. Try again. If it happens again, the reason is in the server's log: run journalctl -u rhinoserve on the server.").into_string()),
                 )
                     .into_response()
             }
@@ -195,7 +204,7 @@ pub(crate) fn html_status(code: StatusCode, m: Markup) -> Response {
 ///
 /// An API request with a token is let through: [`ApiAuth`] then looks only at the token, which a
 /// browser never adds to another site's request.
-async fn guard(req: Request, next: Next) -> Response {
+async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let with_token = req.uri().path().starts_with("/api/") && tokens::bearer(req.headers()).is_some();
     if unsafe_method
@@ -212,7 +221,12 @@ async fn guard(req: Request, next: Next) -> Response {
                 return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
             }
         }
-    let mut res = next.run(req).await;
+    // `--secure-cookies` says that a proxy in front does the HTTPS. That cannot be when the browser came
+    // straight to a public port, so there the request has to say so itself. Anyone could, but then only
+    // their own page lacks the warning.
+    let by_proxy = state.opts.secure_cookies && (state.opts.dashboard_bind.ip().is_loopback() || says_https(req.headers()));
+    let link = if by_proxy || came_over_https(req.extensions(), req.headers()) { ui::Link::Https } else if is_local(&host_of(req.headers())) { ui::Link::Local } else { ui::Link::Open(state.opts.dashboard_bind) };
+    let mut res = ui::LINK.scope(link, next.run(req)).await;
     let h = res.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
@@ -277,9 +291,34 @@ impl FromRequestParts<AppState> for SecureCookie {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Infallible> {
-        let local = parts.extensions.get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().to_canonical().is_loopback());
-        let https = parts.headers.get("x-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
-        Ok(SecureCookie(state.opts.secure_cookies || (local && https)))
+        Ok(SecureCookie(state.opts.secure_cookies || came_over_https(&parts.extensions, &parts.headers)))
+    }
+}
+
+fn says_https(headers: &HeaderMap) -> bool {
+    headers.get("x-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"))
+}
+
+fn came_over_https(extensions: &Extensions, headers: &HeaderMap) -> bool {
+    let local = extensions.get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().to_canonical().is_loopback());
+    local && says_https(headers)
+}
+
+/// Whether the browser asked for its own machine, as it does through an SSH tunnel.
+pub(crate) fn is_local(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost" || host.ends_with(".localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// The address of this dashboard for other machines, as far as it has one: its name if it was given
+/// one, and otherwise where the browser found it.
+pub(crate) fn dashboard_url(state: &AppState, headers: &HeaderMap) -> String {
+    let asked = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost");
+    let https = ui::link() == ui::Link::Https && !is_local(&host_of(headers));
+    match (crate::https::dashboard_hosts(state).first(), state.public_addr()) {
+        // Someone else's proxy may do the HTTPS, and then only the request tells.
+        (Some(name), Some(addr)) if addr.https || !https => views::public_url(name, addr),
+        _ => format!("{}://{asked}", if https { "https" } else { "http" }),
     }
 }
 
@@ -303,7 +342,7 @@ impl FromRequestParts<AppState> for ClientIp {
 }
 
 /// `+added -removed ~changed` variable *names*; values are never recorded.
-fn env_key_changes(old: &str, new: &str) -> String {
+pub(crate) fn env_key_changes(old: &str, new: &str) -> String {
     let parse = |t: &str| config::parse_env(t).unwrap_or_default().into_iter().collect::<BTreeMap<_, _>>();
     let (a, b) = (parse(old), parse(new));
     let list = |keys: Vec<&String>| keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(",");
@@ -389,7 +428,7 @@ async fn login(State(state): State<AppState>, ClientIp(ip): ClientIp, SecureCook
 
 /// Sign the user in, once everything asked of them was right: the password, checked against `hash`,
 /// and how they gave the second factor, if they have one.
-fn start_session(state: &AppState, user: &User, hash: &str, second: Option<&str>, ip: &str, secure: bool) -> Res {
+pub(crate) fn start_session(state: &AppState, user: &User, hash: &str, second: Option<&str>, ip: &str, secure: bool) -> Res {
     let token = auth::new_token();
     state.db.sign_in(&auth::sha256_hex(&token), user.id, SESSION_TTL, hash, second.is_some())?;
     state.throttle.clear(&password_limits(&user.username, ip)[0].key);
@@ -537,6 +576,7 @@ async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, head
     }
     let traffic = state.db.traffic_series(since)?;
     Ok(html(views::dashboard(&DashboardPage {
+        setup_open: setup::is_open(&state)?,
         user: &user.username,
         rows: &rows,
         host: &host_of(&headers),
@@ -604,34 +644,29 @@ struct NewProject {
 
 async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<NewProject>) -> Res {
     let (name, repo, branch) = (f.name.trim(), f.repo_url.trim(), f.branch.trim());
-    let invalid = util::validate_name(name)
-        // Without one it takes uploads.
-        .and_then(|_| if repo.is_empty() { Ok(()) } else { util::validate_repo_url(repo) })
-        .and_then(|_| util::validate_branch(branch))
-        .err()
-        .map(str::to_string)
-        .or_else(|| state.db.create_project(name, repo, branch).err().map(|e| e.to_string()));
-    match invalid {
-        Some(msg) => {
-            // Never send a password back, whatever it was refused for.
-            let repo = if util::redact_url(repo) == repo { repo } else { "" };
+    match add_project(&state, &user, &ip, name, repo, branch) {
+        Err(msg) => {
+            let repo = safe_to_repeat(repo);
             Ok(html_status(
                 StatusCode::BAD_REQUEST,
                 views::new_project(&user.username, Some(&msg), name, repo, branch, &local_repos(&state).await),
             ))
         }
-        None => {
-            let id = state
-                .db
-                .list_projects()?
-                .into_iter()
-                .find(|p| p.name == name)
-                .map(|p| p.id)
-                .ok_or(AppError::NotFound)?;
-            state.audit(&user.username, &ip, "project.create", name, &if repo.is_empty() { "uploads only".to_string() } else { format!("{} @ {branch}", util::redact_url(repo)) });
-            Ok(Redirect::to(&format!("/projects/{id}")).into_response())
-        }
+        Ok(id) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
     }
+}
+
+/// Never send a password back, whatever the address was refused for.
+pub(crate) fn safe_to_repeat(repo: &str) -> &str {
+    if util::redact_url(repo) == repo { repo } else { "" }
+}
+
+/// Create a project, or say what is wrong with what was typed. Without a repository it takes uploads.
+pub(crate) fn add_project(state: &AppState, user: &User, ip: &str, name: &str, repo: &str, branch: &str) -> Result<i64, String> {
+    util::validate_name(name).and_then(|_| if repo.is_empty() { Ok(()) } else { util::validate_repo_url(repo) }).and_then(|_| util::validate_branch(branch))?;
+    let id = state.db.create_project(name, repo, branch).map_err(|e| e.to_string())?;
+    state.audit(&user.username, ip, "project.create", name, &if repo.is_empty() { "uploads only".to_string() } else { format!("{} @ {branch}", util::redact_url(repo)) });
+    Ok(id)
 }
 
 /// Render a project's page, optionally with an error message and a status code.
@@ -746,6 +781,7 @@ pub(crate) fn render_project_in(
         hook_url: &hook_url,
         base_url: &base_url,
         source_problem: state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).filter(|_| p.auto_deploy).cloned(),
+        hook_is_local: is_local(&host_of(headers)) && hook_url.contains(headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost")),
         poll_secs: state.opts.poll_interval.map(|d| d.as_secs()),
         uptime: &uptime,
         resources: &resources,
@@ -756,18 +792,6 @@ pub(crate) fn render_project_in(
         note,
         public_port: state.public_ports.status(state, p.id),
     }))
-}
-
-/// Where other machines reach this dashboard: its own name if it has HTTPS, or else the address that
-/// was typed to get here.
-fn dashboard_url(state: &AppState, headers: &HeaderMap) -> String {
-    if state.https.active()
-        && let Some(host) = crate::https::dashboard_hosts(state).first() {
-            return format!("https://{host}");
-        }
-    // Only shown to the one who sent the header, so it needs no proof.
-    let https = state.opts.secure_cookies || headers.get("x-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
-    format!("{}://{}", if https { "https" } else { "http" }, headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost"))
 }
 
 /// How many routes the project page lists (the API can return more).
@@ -830,7 +854,7 @@ async fn save_public_port(
         }
     };
     if wanted.is_some() && state.opts.proxy_bind.is_none() {
-        return refuse("the proxy is off. Start rhinoserve with --proxy-bind (for example 0.0.0.0:80) to use public ports".into());
+        return refuse("the proxy is off, and public ports need it. Start Rhino Serve with --proxy-bind, for example --proxy-bind 0.0.0.0:80".into());
     }
     if let Err(why) = crate::ports::change(&state, id, wanted).await {
         return refuse(why);
@@ -937,7 +961,7 @@ async fn save_doppler(
         "save" => {
             let (prod, preview) = (f.token.trim(), f.preview_token.trim());
             if prod.is_empty() && preview.is_empty() {
-                return fail("paste a Doppler service token first".into());
+                return fail("nothing was saved: paste a Doppler service token first".into());
             }
             let mut counts = Vec::new();
             for (label, token) in [("production", prod), ("preview", preview)] {
@@ -994,7 +1018,7 @@ async fn save_doppler(
                 }
             }
             if parts.is_empty() {
-                return fail("this project is not connected to Doppler".into());
+                return fail("this project is not connected to Doppler yet. Save a service token first".into());
             }
             page(StatusCode::OK, None, Some(&format!("Doppler is reachable. {}", parts.join(" · "))))
         }
@@ -1074,36 +1098,27 @@ async fn save_domains(
     Form(f): Form<DomainsForm>,
 ) -> Res {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
-    let mut parsed = f
-        .domains
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(util::normalize_domain)
-        .collect::<Result<Vec<_>, _>>();
-    if let Ok(domains) = &mut parsed {
-        domains.sort();
-        domains.dedup();
-        let own = crate::https::dashboard_hosts(&state);
-        if let Some(clash) = domains.iter().find(|d| own.contains(d)) {
-            parsed = Err(format!("`{clash}` is the dashboard's own hostname"));
-        }
-    }
-    let saved = parsed.and_then(|domains| {
-        state.db.set_project_domains(id, &domains).map_err(|e| e.to_string())
-    });
-    match saved {
+    match set_domains(&state, &user, &ip, &p, &f.domains) {
         Err(msg) => Ok(html_status(
             StatusCode::BAD_REQUEST,
             render_project(&state, &user, &p, &headers, Some(&msg))?,
         )),
-        Ok(()) => {
-            deploy::sync_hosts(&state)?;
-            let now_set = state.db.project_domains(id)?.join(", ");
-            state.audit(&user.username, &ip, "project.domains", &p.name, &now_set);
-            Ok(Redirect::to(&format!("/projects/{id}")).into_response())
-        }
+        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
     }
+}
+
+/// Serve a project on these domains, one per line, or say what is wrong with them.
+pub(crate) fn set_domains(state: &AppState, user: &User, ip: &str, p: &Project, text: &str) -> Result<(), String> {
+    let mut domains = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(util::normalize_domain).collect::<Result<Vec<_>, _>>()?;
+    domains.sort();
+    domains.dedup();
+    let own = crate::https::dashboard_hosts(state);
+    if let Some(clash) = domains.iter().find(|d| own.contains(d)) {
+        return Err(format!("`{clash}` is the address of this dashboard. Pick another name for the project."));
+    }
+    state.db.set_project_domains(p.id, &domains).and_then(|()| deploy::sync_hosts(state)).map_err(|e| e.to_string())?;
+    state.audit(&user.username, ip, "project.domains", &p.name, &domains.join(", "));
+    Ok(())
 }
 
 async fn rollback(
@@ -1815,7 +1830,7 @@ mod tests {
         // Another project with no traffic gets the empty state, not an empty table.
         let q = state.db.create_project("quiet", "/r", "main").unwrap();
         let empty = render_project_in(&state, &user, &state.db.get_project(q).unwrap().unwrap(), &HeaderMap::new(), None, None, 24).ok().unwrap().into_string();
-        assert!(empty.contains("No requests in the last 24 hour(s)"));
+        assert!(empty.contains("No requests in the last 24 hours"));
     }
 
     #[tokio::test]
@@ -1963,7 +1978,7 @@ mod tests {
             let r = save(Some(bad)).await;
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
             let page = body(r).await;
-            assert!(page.contains("the memory limit must be a whole number of MB"), "{page}");
+            assert!(page.contains("The memory limit must be a whole number of MB"), "{page}");
             assert!(page.contains(r#"name="memory" value="512""#), "the page shows the limit in force");
             assert_eq!(limit(), Some(512));
             assert_eq!(state.db.get_project(id).unwrap().unwrap().env, "", "a refused form saves nothing");
