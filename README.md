@@ -183,6 +183,24 @@ timeout_minutes = 30              # default: 60, at most 1440
 These are the only supported keys. Unknown or not-yet-built keys log a warning in the build log.
 Domains are managed in the dashboard, not in `rhinoserve.toml`.
 
+## Command line
+
+The same program, on your laptop or in a coding agent, works with your server from elsewhere. Make an
+API token on the Account page, then:
+
+```sh
+rhinoserve login https://deploy.example.com          # asks for the token
+rhinoserve deploy my-api --wait                      # from its repository
+rhinoserve deploy my-site --upload ./dist --wait     # or a folder that is built already
+rhinoserve logs my-api --follow
+printf %s "$KEY" | rhinoserve env set my-api API_KEY && rhinoserve restart my-api
+rhinoserve rollback my-api
+```
+
+Every command takes `--json`, and `rhinoserve help --agents` is a one-page guide for AI agents.
+Details, exit codes and where the token is kept: [docs/API.md](docs/API.md). There are ready downloads
+for Linux; on a Mac, build it with `cargo build --release -p rhinoserve`.
+
 ## Files, migrations, workers and jobs
 
 All four are set in `rhinoserve.toml` (above) or on the project page under *Workers, jobs and files*.
@@ -295,9 +313,9 @@ from where. Secrets and variable values never are.
 
 **Stop and Cancel.** Stop a running project, or cancel a deploy in progress, from the dashboard.
 
-**JSON API.** Read-mostly endpoints under `/api/v1` (`projects`, `deploys`, `metrics`, `uptime`,
-`alerts`, `audit`, `proxy/stats`). Create a token on the Account page, for everything or for one
-project, and send it as `Authorization: Bearer <token>`. The dashboard's session works too.
+**JSON API.** Projects, deploys, logs, variables, rollback, stop and start, and the measurements,
+under `/api/v1`. Create a token on the Account page, for everything or for one project, and send it as
+`Authorization: Bearer <token>`. Every route and error is in [docs/API.md](docs/API.md).
 
 ## Configuration
 

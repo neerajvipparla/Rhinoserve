@@ -175,3 +175,14 @@ async fn a_project_can_be_stopped_started_restarted_and_rolled_back() {
     let _held = busy.lock().await;
     assert_eq!(call(&state, &all, "POST", &at("restart"), "").await.1["code"], json!("busy"));
 }
+
+#[test]
+fn every_route_of_the_api_is_in_the_document() {
+    let listed = include_str!("../../../docs/API.md");
+    let routes: Vec<_> = include_str!("routes.rs").split(".route(").filter_map(|r| r.split('"').nth(1)).filter(|r| r.starts_with("/api/")).collect();
+    assert!(routes.len() > 15, "{routes:?}");
+    for route in routes {
+        // In the table, with or without a query.
+        assert!(listed.contains(&format!("{route}`")) || listed.contains(&format!("{route}?")), "{route} is missing from docs/API.md");
+    }
+}
