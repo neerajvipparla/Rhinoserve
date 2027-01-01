@@ -64,8 +64,10 @@ pub fn generate_key(comment: &str) -> Result<(String, String)> {
 /// too, and a host whose name we get wrong is one whose key is never checked.
 pub fn address(url: &str) -> Option<(String, u16)> {
     let plain = |host: &str| !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    // Git also looks for a host in brackets behind the first slash, and goes there instead.
+    let bracket_in_path = |path: Option<&str>| path.is_some_and(|p| p.contains("@["));
     if let Some(rest) = url.strip_prefix("ssh://") {
-        let authority = rest.split('/').next().filter(|a| !a.contains('%'))?;
+        let authority = rest.split('/').next().filter(|a| !a.contains('%') && !bracket_in_path(rest.get(a.len()..)))?;
         let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
         if let Some(v6) = host.strip_prefix('[') {
             let (host, port) = v6.split_once(']').filter(|(host, _)| host.parse::<std::net::Ipv6Addr>().is_ok())?;
@@ -81,7 +83,7 @@ pub fn address(url: &str) -> Option<(String, u16)> {
         return None;
     }
     // git@host:path
-    let (user_host, _) = url.split_once(':')?;
+    let (user_host, _) = url.split_once(':').filter(|(_, path)| !bracket_in_path(Some(path)))?;
     let host = user_host.rsplit_once('@').map_or(user_host, |(_, h)| h);
     plain(host).then(|| (host.to_lowercase(), 22))
 }
@@ -154,7 +156,7 @@ mod tests {
             assert_eq!(address(url), None, "{url}");
         }
         // Git connects to port 2222 of git.example.com for the first four, and to another host for the last.
-        for url in ["git@[git.example.com:2222]:a", "ssh://git@[git.example.com:2222]/a", "ssh://git@git.example.com%3A2222/a", "ssh://git@git.example.com%3a2222/a", "ssh://git@git.example.com:/a", "git@:a", "ssh://git@/a", "ssh://git@other.example%2F@git.example.com/a"] {
+        for url in ["git@[git.example.com:2222]:a", "ssh://git@[git.example.com:2222]/a", "ssh://git@git.example.com%3A2222/a", "ssh://git@git.example.com%3a2222/a", "ssh://git@git.example.com:/a", "ssh://git@good.example/x@[git.example.com]/a", "ssh://git@good.example/@[git.example.com:2222]/a", "git@good.example:x@[git.example.com]:a", "git@:a", "ssh://git@/a", "ssh://git@other.example%2F@git.example.com/a"] {
             assert_eq!(address(url), None, "{url}");
             assert!(crate::util::validate_repo_url(url).unwrap_err().contains("ssh://git@host:2222/owner/repo.git"), "{url}");
         }

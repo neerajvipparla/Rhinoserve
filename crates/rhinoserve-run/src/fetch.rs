@@ -125,7 +125,14 @@ pub fn read_report(dir: &Path) -> Result<Report> {
 
 /// `rhinoserve fetch-worker <dir>`: systemd hands over the key, if there is one, as a credential.
 pub fn main(dir: &Path) -> Result<()> {
-    let key = std::env::var_os("CREDENTIALS_DIRECTORY").map(|d| PathBuf::from(d).join("key")).filter(|k| k.exists());
+    // Set for every unit that is given a key. On a server that is a container itself and shares no mounts,
+    // the folder is empty, and `ssh` would say that the host refused the key.
+    let key = std::env::var_os("CREDENTIALS_DIRECTORY").map(|d| PathBuf::from(d).join("key"));
+    if key.as_ref().is_some_and(|k| !k.exists()) {
+        let why = "systemd could not hand the project's key to the fetch. This happens on servers that are containers themselves, such as LXC and OpenVZ. Run `mount --make-rshared /` as root on the server, then try again. It has to be run after each start of the server";
+        let report = Report { failure: Some(Failure::Plain(why.into())), ..Report::default() };
+        return std::fs::write(dir.join(REPORT), serde_json::to_string(&report)?).context("writing the report");
+    }
     work(dir, key.as_deref(), &mut std::io::stdout(), &AtomicBool::new(false))
 }
 

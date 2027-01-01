@@ -502,13 +502,13 @@ fn project_step(existing: Option<&Project>, f: &ProjectForm) -> Markup {
     if let Some(p) = existing.filter(|_| f.name.is_empty()) {
         return card(Some("Your project"), None, markup! {
             p { strong { (p.name) } " " span.muted { @if p.has_repo() { (redact_url(&p.repo_url)) " · branch " (p.branch) } @else { "takes uploads only" } } }
-            form method="post" action="/setup/address" style="margin-top:16px" {
+            @if p.current_deploy_id.is_none() { form method="post" action="/setup/address" style="margin-top:16px" {
                 (about(p))
                 div.field { label for="pr" { "Repository address" }
                     input.input #pr type="text" name="repo_url" value=(routes::safe_to_repeat(if f.repo_url.is_empty() { &p.repo_url } else { &f.repo_url })) placeholder="https://github.com/you/app.git" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="prh";
                     p.help #prh { "You can correct it here, and the rest of the project stays as it is. Empty: this project only takes uploads." } }
                 div.field { button.btn.outline type="submit" { "Save address" } }
-            }
+            } }
             div.card-actions { (next_button(Step::Project, true)) a.btn.ghost href=(format!("/projects/{}", p.id)) { "Its settings" } }
         });
     }
@@ -556,6 +556,9 @@ pub async fn address(State(state): State<AppState>, AuthUser(user): AuthUser, Cl
         Ok(p) => p,
         Err(why) => return render(&state, &user, &headers, Step::Project, StatusCode::CONFLICT, Some(("destructive", &format!("Nothing was saved. {why}"))), None),
     };
+    if p.current_deploy_id.is_some() {
+        return render(&state, &user, &headers, Step::Project, StatusCode::CONFLICT, Some(("destructive", "Nothing was saved. This project is live. To build it from another repository, change the address on its own page.")), None);
+    }
     if let Err(why) = source_ui::set_address(&state, &user, &ip, &p, f.repo_url.trim())? {
         let (done, typed) = (done(&state, Some(&p))?, ProjectForm { repo_url: f.repo_url, ..Default::default() });
         return Ok(private(html_status(StatusCode::BAD_REQUEST, shell(&user, Step::Project, &done, false, Some(("destructive", why)), project_step(Some(&p), &typed)))));

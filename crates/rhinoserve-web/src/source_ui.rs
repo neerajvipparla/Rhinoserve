@@ -208,13 +208,14 @@ fn upload_step(url: &str, project: i64) -> String {
           PROJECT: "{project}"
           TOKEN: ${{{{ secrets.RHINOSERVE_TOKEN }}}}
         run: |
-          answer=$(curl --silent --show-error --fail-with-body \
+          # Tries again while another upload with this token is on its way.
+          curl --silent --show-error --fail-with-body --retry 5 --retry-delay 30 -o answer.json \
             -H "Authorization: Bearer $TOKEN" \
             -H "X-Commit: $(git rev-parse HEAD)" \
             -H "X-Commit-Message: $(git log -1 --format=%s)" \
             -H "X-SHA256: $(sha256sum app.tar.gz | cut -d ' ' -f 1)" \
-            -X POST -T app.tar.gz "$SERVER/api/v1/projects/$PROJECT/upload") || {{ echo "$answer"; exit 1; }}
-          deploy=$(echo "$answer" | jq -r .deploy_id)
+            -X POST -T app.tar.gz "$SERVER/api/v1/projects/$PROJECT/upload" || {{ cat answer.json; exit 1; }}
+          deploy=$(jq -r .deploy_id answer.json)
           for i in $(seq 120); do
             answer=$(curl --silent --show-error --fail-with-body -H "Authorization: Bearer $TOKEN" "$SERVER/api/v1/deploys/$deploy") || {{ sleep 5; continue; }}
             case $(echo "$answer" | jq -r .status) in

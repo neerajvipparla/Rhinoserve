@@ -470,6 +470,12 @@ async fn a_mistyped_address_is_corrected_without_a_new_project() {
     assert!(text(owner.get("/setup").await).await.contains("Deploy api again"), "back to what failed");
     assert!(state.db.recent_audit(1, None).unwrap()[0].action == "project.repo");
 
+    // Nor once it is live: the next push would put another app in its place.
+    state.db.promote_deploy(p.id, state.db.create_deploy(p.id, "main", "manual").unwrap()).unwrap();
+    assert!(!text(owner.get("/setup?step=project").await).await.contains("/setup/address"));
+    assert_eq!(owner.post("/setup/address", &format!("{about}repo_url=%2Fother")).await.status(), StatusCode::CONFLICT);
+    assert_eq!(state.db.get_project(p.id).unwrap().unwrap().repo_url, "git@github.com:you/app.git");
+
     // Not on another project that has its number by now.
     state.db.delete_project(p.id).unwrap();
     let next = state.db.create_project("next", "/r", "main").unwrap();

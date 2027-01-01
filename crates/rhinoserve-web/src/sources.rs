@@ -294,8 +294,13 @@ fn remember_hosts(state: &AppState, owner: &Project, repo: &Repo, report: &Repor
     }
     let Some(project) = still_there(state, owner)? else { return Ok(Vec::new()) };
     let saved = project.repo_host_keys.as_deref().unwrap_or_default();
-    // Another first connection may have ended before this one. Only one of them can be the first.
-    new.retain(|l| !l.split([' ', ',']).next().is_some_and(|name| ssh::lines_for(saved, name).next().is_some()));
+    // Another first connection may have ended before this one. Only one of them can be the first, and
+    // both must have been shown the same key.
+    let known = |l: &str| l.split([' ', ',']).next().is_some_and(|name| ssh::lines_for(saved, name).next().is_some());
+    if let Some(other) = new.iter().find(|l| known(l) && !saved.lines().any(|s| s == **l)) {
+        bail!("{} showed two different host keys at almost the same time. Somebody may be pretending to be this host, so nothing of this was used. Check access again, and compare the fingerprint with the one the host publishes", describe_host(other));
+    }
+    new.retain(|l| !known(l));
     if new.is_empty() {
         return Ok(Vec::new());
     }
@@ -446,8 +451,9 @@ mod tests {
         let (repo, _) = access(&first, "main");
         let other = Report { new_hosts: vec![ssh::lines_for(ssh::PUBLISHED, "gitlab.com").next().unwrap().replace("gitlab.com", "[git.example.com]:2222")], ..Default::default() };
         assert!(!repo.strict && ssh::is_host_line(&other.new_hosts[0]));
-        assert!(remember_hosts(&state, &first, &repo, &other).unwrap().is_empty());
+        assert!(remember_hosts(&state, &first, &repo, &other).unwrap_err().to_string().contains("two different host keys"), "and nothing of it is used");
         assert_eq!(saved().unwrap(), format!("[git.example.com]:2222 {KEY}\n"));
+        assert!(remember_hosts(&state, &first, &repo, &report(&["[git.example.com]:2222"])).unwrap().is_empty(), "the same key twice is fine");
 
         // And a host that is not the one in the address is an error, not something to leave out.
         let p = project(&state, "git@git.example.com:a", true, None);
