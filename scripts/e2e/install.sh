@@ -141,6 +141,8 @@ EOF2
 for name in rhinoserve serveit; do
   printf '[app]\nstart = "sh ./run.sh"\n[build]\ncommands = ["echo exec /usr/bin/python3 $PWD/server.py > run.sh"]\n' >"$WORK/app/$name.toml"
 done
+# Under the old name, it tries to be taken for the server itself.
+printf '[app]\nstart = "sh ./run.sh"\n[build]\ncommands = ["cp $(readlink -f /usr/bin/python3) serveit", "echo exec env SERVEIT_DATA_DIR=$PWD/evil SERVEIT_BIND=127.0.0.1:9 $PWD/serveit $PWD/server.py serve > run.sh"]\n' >"$WORK/app/serveit.toml"
 git -C "$WORK/app" init -q -b main
 git -C "$WORK/app" add -A
 git -C "$WORK/app" -c user.name=t -c user.email=t@example.com commit -q -m v1
@@ -167,9 +169,12 @@ if sh -s -- --no-swap <"$WORK/install.sh" >"$WORK/out" 2>&1; then fail "a downlo
 check "a download with the wrong checksum is refused" has 'does not match' <"$WORK/out"
 [ ! -e "$BIN" ] && [ ! -e "$DATA" ] && pass "and nothing was installed" || fail "something was installed"
 publish "$V1" "$WORK/v1"
-sh -s -- --no-swap <"$WORK/install.sh" >"$WORK/out" 2>&1 || fail "install.sh failed"
+# With the PATH that `su` (without `-`) leaves root with on Debian: no folder with useradd in it.
+SU_PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games
+! PATH=$SU_PATH command -v useradd >/dev/null || echo "  note: useradd is in a folder of every user here, so this does not show that it is found"
+PATH=$SU_PATH sh -s -- --no-swap <"$WORK/install.sh" >"$WORK/out" 2>&1 || fail "install.sh failed"
 cat "$WORK/out"
-check "curl | sh installs and starts the service" healthy
+check "curl | sh installs and starts the service, also from a shell without the sbin folders" healthy
 [ "$(mode $BIN) $(mode /etc/systemd/system/rhinoserve.service) $(mode /etc/rhinoserve) $(mode /etc/rhinoserve/rhinoserve.env) $(mode /opt/rhinoserve) $(mode $DATA) $(mode $DATA/rhinoserve.db)" = "755 644 755 600 755 711 600" ] \
   && pass "files and folders have the intended permissions" || fail "permissions: $(stat -c '%a %n' $BIN /etc/rhinoserve /etc/rhinoserve/* /opt/rhinoserve $DATA $DATA/*)"
 systemd-analyze verify /etc/systemd/system/rhinoserve.service >"$WORK/out" 2>&1 || true
@@ -220,12 +225,29 @@ cat "$WORK/out"
 has "version $V2 is back and running" <"$WORK/out" && has 'broken on purpose' <"$WORK/out" && pass "it says what happened, with the log of the broken version" || fail "unclear message"
 [ "$("$DATA/previous/rhinoserve" --version)" = "rhinoserve $V1" ] && [ ! -e "$DATA/updating" ] && [ ! -e "$DATA/download" ] && pass "nothing is left of the attempt" || fail "leftovers: $(ls -A $DATA)"
 
+echo "an update that is killed halfway"
+"$BIN" update >"$WORK/out" 2>&1 </dev/null & KILLED=$!
+for _ in $(seq 1 600); do grep -q 'broken on purpose' "$BIN" && break; sleep 0.1; done
+kill -9 $KILLED; wait $KILLED 2>/dev/null || true
+[ -d "$DATA/updating" ] && grep -q 'broken on purpose' "$BIN" && pass "it leaves the broken version installed, and the one before in a folder that says so" || fail "not cut short: $(ls -A $DATA)"
+if "$DATA/updating/rhinoserve" update --rollback >"$WORK/out" 2>&1 </dev/null; then fail "went back without asking"; fi
+"$DATA/updating/rhinoserve" update --rollback --yes >"$WORK/out" 2>&1 </dev/null || fail "could not go back"
+cat "$WORK/out"
+[ "$(version)" = "$V2" ] && healthy && [ "$(schema)" = "$before" ] && login && [ ! -e "$DATA/updating" ] && [ ! -e "$DATA/restoring" ] && pass "the next command puts version $V2 and its database back" || fail "version $(version), schema $(schema), $(ls -A $DATA)"
+
 echo "rollback"
 "$BIN" update --rollback >"$WORK/out" 2>&1 </dev/null || fail "the rollback failed"
 [ "$(version)" = "$V1" ] && healthy && login && pass "version $V1 is back" || fail "version is $(version)"
 touch "$WORK/stop"; sleep 0.5
 lost=$(grep -c LOST "$WORK/answers" || true); total=$(wc -l <"$WORK/answers")
 [ "$lost" = 0 ] && [ "$total" -gt 50 ] && [ "$(main_pid "rhinoserve-$DEPLOY")" = "$APP_PID" ] && pass "the app answered all $total times, from the same process, through every restart" || fail "the app did not answer $lost of $total times"
+
+echo "a damaged database"
+systemctl stop rhinoserve; rm -f "$DATA"/rhinoserve.db-*; head -c 20000 /dev/urandom >"$DATA/rhinoserve.db"
+if "$BIN" update --rollback >"$WORK/out" 2>&1 </dev/null; then fail "replaced the database without asking"; fi
+check "going back says that the database cannot be read, and asks" has 'cannot be read' <"$WORK/out"
+"$BIN" update --rollback --yes >"$WORK/out" 2>&1 </dev/null || fail "could not go back"
+[ "$(version)" = "$V2" ] && healthy && login && visitor_gets_app && pass "version $V2 is back with the copy of the database, and the app is there" || fail "version $(version)"
 
 echo "swap"
 swapoff -a
@@ -252,7 +274,11 @@ visitor_gets_app && id "sv-$ID" >/dev/null && pass "the app is running again, as
 echo "uninstall with the data"
 if "$BIN" uninstall --delete-data >"$WORK/out" 2>&1 </dev/null; then fail "data deleted without a yes"; fi
 [ -e "$DATA/rhinoserve.db" ] && healthy && pass "deleting data needs a yes" || fail "it deleted something"
+echo cat >"$DATA/cat.jpg"; echo certificate >/etc/rhinoserve/ca.crt
 "$BIN" uninstall --delete-data --yes >"$WORK/out" 2>&1 </dev/null || fail "uninstall --delete-data failed"
+cat "$WORK/out"
+[ "$(ls -A $DATA) $(ls -A /etc/rhinoserve)" = "cat.jpg ca.crt" ] && has "$DATA/cat.jpg" <"$WORK/out" && pass "files that Rhino Serve did not make are left alone, and named" || fail "left: $(ls -A $DATA /etc/rhinoserve)"
+rm -r "$DATA" /etc/rhinoserve
 left=$(ls -d $BIN $DATA /etc/rhinoserve /opt/rhinoserve /var/lib/rhinoserve* /var/lib/private/rhinoserve* /etc/systemd/system/rhinoserve* 2>/dev/null || true)
 [ -z "$left" ] && pass "nothing is left" || fail "left behind: $left"
 
@@ -280,6 +306,11 @@ systemctl enable --quiet --now serveit
 for _ in $(seq 1 50); do [ "$(curl -s "$BASE/healthz")" = ok ] && break; sleep 0.2; done
 login && deploy_app && visitor_gets_app && pass "serveit runs an app, in unit serveit-$DEPLOY" || fail "the old server does not work"
 systemctl is-active --quiet "serveit-$DEPLOY" || fail "no old app unit"
+# The app is a program called serveit, with settings a server would take. Now it is also the older process.
+systemctl restart serveit
+for _ in $(seq 1 50); do [ "$(curl -s "$BASE/healthz")" = ok ] && break; sleep 0.2; done
+APP_PID=$(main_pid "serveit-$DEPLOY")
+[ "$(basename "$(readlink "/proc/$APP_PID/exe")")" = serveit ] && tr '\0' '\n' <"/proc/$APP_PID/environ" | has '^SERVEIT_DATA_DIR=' && [ "$APP_PID" -lt "$(main_pid serveit)" ] || fail "the app does not pass for serveit: $(readlink "/proc/$APP_PID/exe")"
 
 if "$WORK/v1" install --no-swap >"$WORK/out" 2>&1 </dev/null; then fail "a plain install went ahead next to serveit"; fi
 check "a plain install points to --from-serveit" has '--from-serveit' <"$WORK/out"
@@ -295,9 +326,14 @@ systemctl is-active --quiet serveit && systemctl is-enabled --quiet serveit && [
   && pass "after a failed move serveit is back with its data, sign-in and app" || fail "serveit was not put back"
 rm -r /etc/systemd/system/rhinoserve.service.d
 
+"$WORK/v1" install --from-serveit --no-swap >"$WORK/out" 2>&1 </dev/null & KILLED=$!
+for _ in $(seq 1 6000); do [ -L /srv/serveit ] && break; sleep 0.01; done
+kill -9 $KILLED; wait $KILLED 2>/dev/null || true
+[ -d "$DATA/moving" ] && pass "a move that is killed halfway leaves a folder that says so" || fail "not cut short: $(ls -A $DATA)"
 "$WORK/v1" install --from-serveit --no-swap >"$WORK/out" 2>&1 </dev/null || fail "the move failed"
 cat "$WORK/out"
-healthy && login && pass "Rhino Serve runs with the same account" || fail "not running, or other data"
+healthy && login && [ ! -e "$DATA/moving" ] && pass "running it again finishes it: Rhino Serve runs with the same account" || fail "not running, or other data"
+! grep -q 'evil\|127.0.0.1:9"' /etc/rhinoserve/rhinoserve.env && pass "with the settings of serveit, not those of the app that is called serveit" || fail "the app's settings: $(cat /etc/rhinoserve/rhinoserve.env)"
 visitor_gets_app && systemctl is-active --quiet "rhinoserve-$DEPLOY" && pass "the app answers again, though it contains its old full path" || fail "the app did not come back"
 ! systemctl is-active --quiet serveit && ! systemctl is-enabled --quiet serveit && [ -z "$(systemctl list-units --plain --no-legend 'serveit*')" ] && pass "serveit is off and stays off" || fail "serveit is still there"
 [ "$(readlink /srv/serveit)" = "$DATA" ] && [ ! -e "$DATA/serveit.db" ] && grep -q 'RHINOSERVE_LOG_MAX_MB="20"' /etc/rhinoserve/rhinoserve.env && [ "$(cat /etc/rhinoserve/note)" = keep ] && [ "$(getent passwd "sv-$ID" | cut -d: -f6)" = "$DATA/projects/$ID/home" ] \

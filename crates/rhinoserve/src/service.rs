@@ -437,7 +437,7 @@ pub fn put_in_place(sys: &Sys, settings: &Settings, binary: &Path, release: &Rel
     say("Going back:");
     let back = (|| -> Result<()> {
         if updating.exists() {
-            sys.run("systemctl", &["stop", SERVICE]).with_context(|| format!("stopping version {} failed. The version before and its database are safe in {}; do not delete it. Once the problem is solved, `rhinoserve update --rollback` goes back to them", release.version, settings.data_dir().join(UPDATING).display()))?;
+            sys.run("systemctl", &["stop", SERVICE]).with_context(|| format!("stopping version {} failed. The version before and its database are safe in {1}; do not delete it. Once the problem is solved, run `{1}/rhinoserve update --rollback`, which goes back to them", release.version, settings.data_dir().join(UPDATING).display()))?;
             rename(&updating, &data.join(RESTORING))?;
             restore(sys, &data, false).with_context(|| cannot_go_back(settings))?;
         } else {

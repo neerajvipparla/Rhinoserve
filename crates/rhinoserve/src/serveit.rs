@@ -724,6 +724,14 @@ mod tests {
         assert!(settings.contains("RHINOSERVE_BIND=\"127.0.0.1:9000\"") && !settings.contains("evil"), "{settings}");
         drop(s);
 
+        // Each of the two checks by itself. The pretend systemd says that 42 is the main process of
+        // whatever it is asked about: of an app, and of a service that started a second serveit.
+        for (pid, cgroup) in [(42, "/system.slice/serveit-9.service"), (77, "/system.slice/serveit.service")] {
+            let s = Server::new();
+            process(&s, pid, "0 0 0 0", "/usr/local/bin/serveit serve", "", cgroup);
+            assert_eq!(find_running(&s.sys).unwrap().unit, None, "{cgroup}");
+        }
+
         // Without the real one running, an app is no substitute.
         let s = serveit_server();
         std::fs::remove_dir_all(s.path("/proc/42")).unwrap();
