@@ -36,4 +36,4 @@ jobs:
           sudo mkdir -p /root/rhinoserve-smoke
           export RHINOSERVE_MODE=system RHINOSERVE_BIN=/usr/local/bin/rhinoserve
           sudo -E scripts/smoke.sh /root/rhinoserve-smoke
-          for t in scripts/e2e/*.sh; do [ -f "$t" ] || continue; echo "== $t"; sudo -E "$t"; done
+          for t in scripts/e2e/*.sh; do [ -f "$t" ] || continue; echo "== $t"; sudo -E timeout 12m "$t"; done
