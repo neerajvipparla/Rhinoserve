@@ -64,7 +64,7 @@ async fn stop(l: Listener) {
 /// Listen on `addr`. A port closed a moment ago, such as one that is opened again because its
 /// replacement was refused, can still be held by a child process that is just being started and has
 /// a copy of the old socket. So a port in use gets a moment to become free.
-async fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+pub async fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     for _ in 0..10 {
         match TcpListener::bind(addr).await {
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => tokio::time::sleep(std::time::Duration::from_millis(20)).await,

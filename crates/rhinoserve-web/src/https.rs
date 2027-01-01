@@ -623,11 +623,11 @@ impl ProxyControl {
         }
         *self.addr.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let Some(want) = addr else { return Ok(None) };
-        let listener = match TcpListener::bind(want).await {
+        let listener = match crate::ports::bind(want).await {
             Ok(l) => l,
             Err(e) => {
                 if let Some(old) = previous
-                    && let Ok(l) = TcpListener::bind(old).await {
+                    && let Ok(l) = crate::ports::bind(old).await {
                         self.spawn(&mut current, proxy, l, old);
                     }
                 return Err(anyhow!("cannot listen on {want}: {e}"));
@@ -1160,6 +1160,29 @@ mod tests {
         // A new job can start once the first is over.
         assert!(start_disable(&state).is_ok());
         let _ = wait_job(&state).await;
+    }
+
+    #[tokio::test]
+    async fn the_proxy_comes_back_although_its_old_port_is_held_for_a_moment() {
+        let state = fake_state();
+        let b = SocketAddr::from(([127, 0, 0, 1], test_port()));
+        state.proxy_ctl.bind(state.proxy.clone(), Some(b)).await.unwrap();
+        // A copy of the listening socket, as a child process that is being started has one.
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = busy.local_addr().unwrap();
+        std::thread::spawn(move || {
+            // Takes the old port as soon as it is closed, and lets it go again a little later.
+            let held = loop {
+                if let Ok(l) = std::net::TcpListener::bind(b) {
+                    break l;
+                }
+            };
+            std::thread::sleep(Duration::from_millis(250));
+            drop(held);
+        });
+        assert!(state.proxy_ctl.bind(state.proxy.clone(), Some(taken)).await.is_err());
+        assert_eq!(state.proxy_ctl.addr(), Some(b));
+        assert!(tokio::net::TcpStream::connect(b).await.is_ok());
     }
 
     #[tokio::test]
