@@ -33,9 +33,7 @@ fn known_domains(state: &AppState) -> Result<Vec<(String, String)>, AppError> {
         .into_iter()
         .map(|(d, id)| (d, names.get(&id).cloned().unwrap_or_default()))
         .collect();
-    if let Some(host) = &state.opts.dashboard_host {
-        out.push((host.clone(), "the dashboard".into()));
-    }
+    out.extend(https::dashboard_hosts(state).into_iter().map(|host| (host, "the dashboard".into())));
     out.sort();
     out.dedup();
     Ok(out)
@@ -80,6 +78,9 @@ pub struct EnableForm {
     mode: String,
     #[serde(default)]
     email: String,
+    /// Also serve the dashboard on this name.
+    #[serde(default)]
+    dashboard: String,
 }
 
 pub async fn enable(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<EnableForm>) -> Res {
@@ -94,10 +95,16 @@ pub async fn enable(State(state): State<AppState>, AuthUser(user): AuthUser, Cli
         return refuse("choose how visitors reach this server".into()).await;
     };
     let email = Some(f.email.trim().to_string()).filter(|e| !e.is_empty());
-    if let Err(e) = https::start_enable(&state, mode, email) {
+    let dashboard = f.dashboard.trim();
+    let (started, detail) = if dashboard.is_empty() {
+        (https::start_enable(&state, mode, email), format!("mode {}", mode.as_str()))
+    } else {
+        (https::start_dashboard(&state, dashboard, mode, email), format!("mode {}, dashboard {dashboard}", mode.as_str()))
+    };
+    if let Err(e) = started {
         return refuse(e).await;
     }
-    state.audit(&user.username, &ip, "https.enable", "https", &format!("mode {}", mode.as_str()));
+    state.audit(&user.username, &ip, "https.enable", "https", &detail);
     Ok(Redirect::to("/https").into_response())
 }
 
@@ -203,26 +210,26 @@ pub fn view(d: &PageData) -> Markup {
                         @match (&v.host.installed, v.host.running) {
                             (Some(ver), true) => { (badge("success", "running")) " " span.muted { (ver) } }
                             (Some(ver), false) => { (badge("outline", "installed")) " " span.muted { (ver) } }
-                            (None, _) => { (badge("outline", "not installed")) " " span.muted { "rhinoserve downloads it when you turn HTTPS on" } }
+                            (None, _) => { (badge("outline", "not installed")) " " span.muted { "Rhino Serve downloads it when you turn HTTPS on" } }
                         }
                     }
                     dt { "Visitors connect to" }
-                    dd { @if v.active { code { "ports " (http_port) " and " (https_port) } " (Caddy)" } @else { span.muted { "rhinoserve's proxy directly" } } }
+                    dd { @if v.active { code { "ports " (http_port) " and " (https_port) } " (Caddy)" } @else { span.muted { "Rhino Serve's proxy directly" } } }
                     @if v.active {
-                        dt { "rhinoserve's proxy" }
+                        dt { "Rhino Serve's proxy" }
                         dd { code { (d.internal.clone().unwrap_or_else(|| "?".into())) } " " span.muted { "(only reachable from this machine)" } }
                     }
                 }
             }))
 
             @if v.active {
-                (card(Some("Turn off HTTPS"), Some("Visitors go back to reaching rhinoserve's proxy directly, as before. Certificates are kept."), html! {
+                (card(Some("Turn off HTTPS"), Some("Visitors go back to reaching Rhino Serve's proxy directly, as before. Certificates are kept."), html! {
                     form method="post" action="/https/disable" onsubmit="return confirm('Turn HTTPS off? Sites will be served over plain HTTP again.')" {
                         button.btn.destructive type="submit" disabled[v.running_job] { "Turn off HTTPS" }
                     }
                 }))
             } @else {
-                (card(Some("Turn on HTTPS"), Some("rhinoserve installs Caddy, moves its own proxy out of the way, and gets a certificate for each domain the first time someone visits it."), html! {
+                (card(Some("Turn on HTTPS"), Some("Rhino Serve installs Caddy, moves its own proxy out of the way, and gets a certificate for each domain the first time someone visits it."), html! {
                     @if let Some(why) = &v.host.blocker {
                         (alert("destructive", why))
                     }
@@ -247,12 +254,17 @@ pub fn view(d: &PageData) -> Markup {
                             input.input #em type="email" name="email" placeholder="you@example.com" autocomplete="off" value=(v.settings.email.clone().unwrap_or_default());
                             p.help { "Let's Encrypt writes to it only if a certificate is about to expire and cannot be renewed." }
                         }
+                        div.field {
+                            label for="dh" { "Dashboard address (optional)" }
+                            input.input #dh name="dashboard" placeholder="dash.example.com" autocomplete="off";
+                            p.help { "A domain for this dashboard, so that you can sign in to it over HTTPS too. Point its DNS at this server first." }
+                        }
                         div.field { button.btn type="submit" disabled[v.running_job || !v.host.can_manage] { (icon("check")) "Turn on HTTPS" } }
                     }
                     p.help {
                         "Before you start: each domain's DNS must point at this server (or at Cloudflare), and ports "
                         code { "80" } " and " code { "443" } " must be free on this machine and open in your firewall or cloud security group. "
-                        "rhinoserve checks the ports first and puts everything back if anything fails."
+                        "Rhino Serve checks the ports first and puts everything back if anything fails."
                     }
                 }))
             }
@@ -342,7 +354,7 @@ mod tests {
     async fn enabling_through_the_form_runs_the_job_audits_it_and_the_page_then_offers_to_turn_it_off() {
         let s = state();
         let u = user(&s);
-        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into()), Form(EnableForm { mode: "internal".into(), email: "ops@example.com".into() })).await.ok().unwrap();
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into()), Form(EnableForm { mode: "internal".into(), email: "ops@example.com".into(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         for _ in 0..200 {
             if !s.https.view(&s).await.running_job {
@@ -361,6 +373,19 @@ mod tests {
         assert_eq!((status["active"].as_bool(), status["mode"].as_str(), status["job"]["running"].as_bool()), (Some(true), Some("internal"), Some(false)));
         assert!(status["job"]["ok"].as_str().unwrap().contains("HTTPS is on"));
 
+        // The same form can give the dashboard a name of its own; a bad one is refused on the spot.
+        let named = |name: &str| enable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into()), Form(EnableForm { mode: "internal".into(), email: String::new(), dashboard: name.into() }));
+        let r = named("203.0.113.9").await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("not a full domain name"));
+        assert_eq!(named("dash.example.com").await.ok().unwrap().status(), StatusCode::SEE_OTHER);
+        while s.https.progress().running {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let page = render(&s, &u, None, None, None).await.ok().unwrap().into_string();
+        assert!(page.contains("The dashboard is at https://dash.example.com"), "{page}");
+        assert!(s.db.recent_audit(10, None).unwrap().iter().any(|e| e.detail == "mode internal, dashboard dash.example.com"));
+
         let r = disable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into())).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
     }
@@ -369,10 +394,10 @@ mod tests {
     async fn bad_input_and_a_blocked_host_are_explained_not_silently_ignored() {
         let s = state();
         let u = user(&s);
-        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "bogus".into(), email: String::new() })).await.ok().unwrap();
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "bogus".into(), email: String::new(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert!(body(r).await.contains("choose how visitors reach this server"));
-        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: "not an email".into() })).await.ok().unwrap();
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: "not an email".into(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert!(body(r).await.contains("does not look like an email"));
         assert!(!Settings::load(&s.db).enabled);
@@ -382,7 +407,7 @@ mod tests {
         if let Host::Fake(f) = &s.https.host {
             f.fail_apply.store(true, Relaxed);
         }
-        enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: String::new() })).await.ok().unwrap();
+        enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: String::new(), dashboard: String::new() })).await.ok().unwrap();
         for _ in 0..200 {
             if !s.https.view(&s).await.running_job {
                 break;

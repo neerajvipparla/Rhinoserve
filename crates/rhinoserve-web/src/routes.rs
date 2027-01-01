@@ -896,7 +896,8 @@ async fn save_domains(
     if let Ok(domains) = &mut parsed {
         domains.sort();
         domains.dedup();
-        if let Some(clash) = domains.iter().find(|d| Some(*d) == state.opts.dashboard_host.as_ref()) {
+        let own = crate::https::dashboard_hosts(&state);
+        if let Some(clash) = domains.iter().find(|d| own.contains(d)) {
             parsed = Err(format!("`{clash}` is the dashboard's own hostname"));
         }
     }

@@ -41,7 +41,7 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         .await
         .with_context(|| format!("binding {bind}"))?;
     tracing::info!("dashboard listening on http://{bind}");
-    if let Some(host) = &state.opts.dashboard_host {
+    for host in https::dashboard_hosts(&state) {
         let port = dashboard.local_addr()?.port();
         state.proxy.set_upstream(DASHBOARD, Some(Upstream::new(0, port)), None);
         tracing::info!("dashboard also served through the proxy on host {host}");

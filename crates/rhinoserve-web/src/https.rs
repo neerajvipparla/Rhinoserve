@@ -18,9 +18,10 @@
 //! recording fake in unit tests.
 
 use crate::caddy::{self, CaddyOptions};
+use crate::domaincheck::{self, Level, Outcome};
 use crate::state::AppState;
 use anyhow::{Context, Result, anyhow, bail};
-use rhinoserve_proxy::Proxy;
+use rhinoserve_proxy::{DASHBOARD, Proxy, Upstream};
 use rhinoserve_run::exec::append_log;
 use sha2::{Digest, Sha512};
 use std::future::Future;
@@ -97,6 +98,8 @@ pub struct Settings {
 const K_ENABLED: &str = "https.enabled";
 const K_MODE: &str = "https.mode";
 const K_EMAIL: &str = "https.email";
+/// The name the dashboard was given with [`start_dashboard`] (empty: none).
+const K_DASHBOARD: &str = "https.dashboard_host";
 /// The last Cloudflare ranges that were downloaded, kept for when Cloudflare cannot be reached.
 const K_CF_RANGES: &str = "https.cf_ranges";
 
@@ -200,7 +203,7 @@ const SYSTEMD_SOCKET: &str = "/run/rhinoserve-caddy/admin.sock";
 pub fn unit_file(bin: &str, caddyfile: &str) -> String {
     format!(
         "[Unit]\n\
-         Description=Caddy, HTTPS in front of rhinoserve (managed by rhinoserve; do not edit)\n\
+         Description=Caddy, HTTPS in front of Rhino Serve (managed by Rhino Serve; do not edit)\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
          \n\
@@ -262,11 +265,12 @@ fn let_through(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
     if mode & 0o001 == 0 {
+        let could_enter = if mode & 0o010 == 0 { 0o700 } else { 0o770 };
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let meta = entry.metadata()?;
             if !meta.is_symlink() {
-                set_mode(&entry.path(), meta.permissions().mode() & 0o700)?;
+                set_mode(&entry.path(), meta.permissions().mode() & could_enter)?;
             }
         }
     }
@@ -319,6 +323,8 @@ pub struct FakeHost {
     /// Another program grabs this address the moment Caddy stops.
     pub thief: Mutex<Option<SocketAddr>>,
     pub stolen: Mutex<Option<std::net::TcpListener>>,
+    pub no_dns: AtomicBool,
+    pub no_certificate: AtomicBool,
 }
 
 pub enum Host {
@@ -416,7 +422,7 @@ impl Host {
                 }
                 let root = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0).unwrap_or(false);
                 if !root {
-                    s.blocker = Some("rhinoserve must run as root (as it does on a real server) to manage Caddy.".into());
+                    s.blocker = Some("Rhino Serve must run as root (as it does on a real server) to manage Caddy.".into());
                 } else if !Path::new("/run/systemd/system").is_dir() {
                     s.blocker = Some("systemd is not running on this machine.".into());
                 }
@@ -426,7 +432,7 @@ impl Host {
                 let other = run(Command::new("systemctl").args(["is-active", "--quiet", "caddy"])).await.is_ok_and(|(ok, _)| ok);
                 if other && s.blocker.is_none() && !s.running {
                     s.blocker = Some(
-                        "A Caddy service (caddy.service) is already running here, set up outside rhinoserve. rhinoserve will not touch it. \
+                        "A Caddy service (caddy.service) is already running here, set up outside Rhino Serve. Rhino Serve will not touch it. \
                          Use `rhinoserve caddy-config` to generate a Caddyfile for it, or stop it first and come back."
                             .into(),
                     );
@@ -628,6 +634,30 @@ impl Host {
         log.line("stopped Caddy");
         Ok(())
     }
+
+    /// Why no certificate can be had for `domain` yet, if that is already clear from its DNS.
+    /// (Pointing elsewhere is not a reason here: behind NAT or with IPv6 that is hard to be sure of.)
+    async fn dns_problem(&self, domain: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Host::Fake(f) = self {
+            return f.no_dns.load(Ordering::Relaxed).then(|| format!("{domain} does not resolve"));
+        }
+        if !domaincheck::resolve(domain).await.is_empty() {
+            return None;
+        }
+        let here = domaincheck::public_ip().await.map_or("this server's public address".into(), |ip| ip.to_string());
+        Some(format!("{domain} does not resolve yet. Add a DNS record (type A) for it pointing at {here}, wait a few minutes, then try again"))
+    }
+
+    /// The first request for `domain`, which makes Caddy get its certificate.
+    async fn first_visit(&self, domain: &str, token: &str, verify: bool) -> Outcome {
+        #[cfg(test)]
+        if let Host::Fake(f) = self {
+            f.calls.lock().unwrap().push("visit".into());
+            return if f.no_certificate.load(Ordering::Relaxed) { Outcome::Tls } else { Outcome::Reached };
+        }
+        domaincheck::probe_here(domain, self.ports().1, token, verify).await.outcome
+    }
 }
 
 async fn journal_tail() -> String {
@@ -639,6 +669,8 @@ async fn journal_tail() -> String {
 
 /// Download, verify and install Caddy under /opt/rhinoserve.
 async fn install_release(log: &Log) -> Result<()> {
+    // Also takes away anyone else's permission to write there, before anything is put in it.
+    let_through(Path::new(SYSTEMD_BIN_DIR))?;
     if let Some(v) = caddy_version(Path::new(SYSTEMD_BIN)).await
         && parse_caddy_version(&v).is_some_and(|(maj, min, _)| (maj, min) >= (2, 7)) {
             log.line(&format!("Caddy {v} is already installed"));
@@ -646,7 +678,6 @@ async fn install_release(log: &Log) -> Result<()> {
         }
     let (_, uname) = run(Command::new("uname").arg("-m")).await?;
     let (url, sha512) = release_arch(&uname).and_then(release).ok_or_else(|| anyhow!("there is no Caddy download for this CPU ({})", uname.trim()))?;
-    std::fs::create_dir_all(SYSTEMD_BIN_DIR)?;
     let work = Path::new(SYSTEMD_BIN_DIR).join("download");
     fresh_private_dir(&work)?;
     let result = async {
@@ -831,6 +862,15 @@ pub struct Https {
     internal_port: u16,
 }
 
+/// How the HTTPS job that is running, or the last one that ran, is doing.
+pub struct Progress {
+    pub running: bool,
+    /// How it ended: a summary, or what went wrong and what to do about it.
+    pub last: Option<Result<String, String>>,
+    /// What it has done so far, oldest first.
+    pub log: Vec<String>,
+}
+
 /// What the HTTPS page shows.
 pub struct View {
     pub settings: Settings,
@@ -849,6 +889,7 @@ impl Https {
         Self { host, log: Log::new(dir.join("setup.log")), active: AtomicBool::new(false), job: Mutex::new(Job::default()), internal_port }
     }
 
+    /// Whether visitors reach this server over HTTPS right now.
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
@@ -857,19 +898,22 @@ impl Https {
         SocketAddr::from(([127, 0, 0, 1], self.internal_port))
     }
 
+    /// For a page to poll while a job started with one of the `start_` functions runs.
+    pub fn progress(&self) -> Progress {
+        let j = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        Progress { running: j.running, last: j.last.clone(), log: self.log.tail(40) }
+    }
+
     pub async fn view(&self, state: &AppState) -> View {
-        let (running_job, last) = {
-            let j = self.job.lock().unwrap_or_else(|e| e.into_inner());
-            (j.running, j.last.clone())
-        };
+        let Progress { running, last, log } = self.progress();
         View {
             settings: Settings::load(&state.db),
             active: self.active(),
             host: self.host.status().await,
             ports: self.host.ports(),
-            running_job,
+            running_job: running,
             last,
-            log: self.log.tail(40),
+            log,
         }
     }
 
@@ -911,7 +955,7 @@ fn caddy_options(state: &AppState, settings: &Settings, upstream: SocketAddr, cl
 
 /// The Cloudflare ranges to use now: freshly downloaded when possible, otherwise the last good copy.
 async fn cloudflare_ranges(state: &AppState, log: &Log) -> Result<Vec<String>> {
-    match crate::domaincheck::fetch_cloudflare_ranges().await {
+    match domaincheck::fetch_cloudflare_ranges().await {
         Ok(ranges) => {
             let _ = state.db.set_setting(K_CF_RANGES, &ranges.join(" "));
             log.line(&format!("downloaded Cloudflare's {} address ranges", ranges.len()));
@@ -919,7 +963,7 @@ async fn cloudflare_ranges(state: &AppState, log: &Log) -> Result<Vec<String>> {
         }
         Err(e) => {
             let saved = state.db.get_setting(K_CF_RANGES).ok().flatten().unwrap_or_default();
-            let ranges = crate::domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            let ranges = domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n")).unwrap_or_default();
             if ranges.is_empty() {
                 return Err(e.context("Cloudflare mode needs Cloudflare's address list and it could not be downloaded"));
             }
@@ -933,11 +977,11 @@ async fn cloudflare_ranges(state: &AppState, log: &Log) -> Result<Vec<String>> {
 /// if there is none (empty if neither works).
 pub async fn known_cloudflare_ranges(state: &AppState) -> Vec<String> {
     let saved = state.db.get_setting(K_CF_RANGES).ok().flatten().unwrap_or_default();
-    if let Ok(ranges) = crate::domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n"))
+    if let Ok(ranges) = domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n"))
         && !ranges.is_empty() {
             return ranges;
         }
-    match crate::domaincheck::fetch_cloudflare_ranges().await {
+    match domaincheck::fetch_cloudflare_ranges().await {
         Ok(ranges) => {
             let _ = state.db.set_setting(K_CF_RANGES, &ranges.join(" "));
             ranges
@@ -961,6 +1005,14 @@ async fn run_caddy(state: &AppState, settings: &Settings, log: &Log) -> Result<(
     host.install(log).await?;
     host.apply(&caddyfile, log).await?;
     host.wait_ready(log).await
+}
+
+/// The error to report for `e`, after trying to put everything back.
+fn undone(e: anyhow::Error, back: Result<()>) -> anyhow::Error {
+    match back {
+        Ok(()) => e,
+        Err(worse) => anyhow!("{e:#}. Putting things back failed too: {worse:#}"),
+    }
 }
 
 async fn enable_steps(state: &AppState, settings: &Settings, log: &Log) -> Result<String> {
@@ -1008,10 +1060,7 @@ async fn enable_steps(state: &AppState, settings: &Settings, log: &Log) -> Resul
             let _ = host.stop(log).await;
             give_back_ports(state, log).await
         };
-        return match back {
-            Ok(()) => Err(e),
-            Err(worse) => Err(anyhow!("{e:#}. Putting things back failed too: {worse:#}")),
-        };
+        return Err(undone(e, back));
     }
 
     state.proxy.trust_local_forwarding(true);
@@ -1047,6 +1096,82 @@ async fn disable_steps(state: &AppState, log: &Log) -> Result<String> {
     Ok("HTTPS is off. Visitors reach Rhino Serve's proxy directly again.".into())
 }
 
+/// The host names the dashboard answers on through the proxy: `--dashboard-host`, and the one chosen
+/// with [`start_dashboard`].
+pub fn dashboard_hosts(state: &AppState) -> Vec<String> {
+    let chosen = state.db.get_setting(K_DASHBOARD).ok().flatten().filter(|h| !h.is_empty());
+    let mut hosts: Vec<String> = state.opts.dashboard_host.clone().into_iter().chain(chosen).collect();
+    hosts.dedup();
+    hosts
+}
+
+/// Make the dashboard answer on `domain` through the proxy, now and after a restart.
+fn serve_dashboard_on(state: &AppState, domain: &str) -> Result<()> {
+    state.db.set_setting(K_DASHBOARD, domain)?;
+    state.proxy.set_upstream(DASHBOARD, Some(Upstream::new(0, state.opts.dashboard_bind.port())), None);
+    crate::deploy::sync_hosts(state)
+}
+
+/// Get the certificate for the dashboard's name by asking for it, and make sure it works.
+async fn first_certificate(state: &AppState, domain: &str, mode: Mode, log: &Log) -> Result<()> {
+    log.line(&format!("getting a certificate for {domain} (this can take a minute)"));
+    let token = rhinoserve_core::auth::new_token();
+    state.proxy.register_check(&token);
+    let mut outcome = Outcome::Timeout;
+    // Few tries: each can cost one of the five failures an hour Let's Encrypt allows per name.
+    for wait in [0, 3, 10] {
+        tokio::time::sleep(Duration::from_secs(if cfg!(test) { 0 } else { wait })).await;
+        outcome = state.https.host.first_visit(domain, &token, mode != Mode::Internal).await;
+        if outcome == Outcome::Reached {
+            break;
+        }
+    }
+    state.proxy.unregister_check(&token);
+    if outcome == Outcome::Reached {
+        log.line(&format!("https://{domain} works"));
+        return Ok(());
+    }
+    if mode == Mode::Internal {
+        bail!("https://{domain} does not answer ({outcome:?})");
+    }
+    let found = crate::https_ui::run_check(state, domain).await.findings;
+    let why: Vec<String> = found.into_iter().filter(|f| matches!(f.level, Level::Warn | Level::Error)).map(|f| f.text).collect();
+    bail!("no certificate could be had for {domain}. {}", why.join(" "))
+}
+
+async fn dashboard_steps(state: &AppState, domain: &str, settings: &Settings, log: &Log) -> Result<String> {
+    let https = &state.https;
+    if settings.mode != Mode::Internal
+        && let Some(problem) = https.host.dns_problem(domain).await {
+            bail!("{problem}");
+        }
+    let (was_on, old) = (https.active(), Settings::load(&state.db));
+    let old_name = state.db.get_setting(K_DASHBOARD)?.unwrap_or_default();
+    let done = async {
+        serve_dashboard_on(state, domain)?;
+        enable_steps(state, settings, log).await?;
+        first_certificate(state, domain, settings.mode, log).await
+    }
+    .await;
+    if let Err(e) = done {
+        log.line(&format!("{e:#}; putting everything back"));
+        let back = async {
+            serve_dashboard_on(state, &old_name)?;
+            if !was_on && https.active() {
+                disable_steps(state, log).await?;
+            } else if was_on && old != *settings {
+                run_caddy(state, &old, log).await?;
+                old.save(&state.db)?;
+            }
+            Ok(())
+        }
+        .await;
+        return Err(undone(e, back));
+    }
+    let port = https.host.ports().1;
+    Ok(format!("The dashboard is at https://{domain}{}", if port == 443 { String::new() } else { format!(":{port}") }))
+}
+
 /// Run `steps` in the background as the one HTTPS job (after [`Https::begin`]), and keep how it
 /// ended for whoever asks.
 fn spawn_job(state: &AppState, steps: impl Future<Output = Result<String>> + Send + 'static) {
@@ -1070,6 +1195,27 @@ pub fn start_enable(state: &AppState, mode: Mode, email: Option<String>) -> Resu
     state.https.begin()?;
     let s = state.clone();
     spawn_job(state, async move { enable_steps(&s, &Settings { enabled: true, mode, email }, &s.https.log).await });
+    Ok(())
+}
+
+/// Put the dashboard on `https://<domain>`, in the background: serves it on that name, turns HTTPS on
+/// (or gives a running one these settings), and waits for a working certificate. `Err` is a refusal
+/// to show next to the form; after `Ok`, poll [`Https::progress`]. If anything fails, everything is
+/// put back as it was, so the dashboard stays where the caller's visitor is looking at it now.
+pub fn start_dashboard(state: &AppState, domain: &str, mode: Mode, email: Option<String>) -> Result<(), String> {
+    let domain = rhinoserve_core::util::normalize_domain(domain)?;
+    if !domain.contains('.') || domain.parse::<IpAddr>().is_ok() {
+        return Err(format!("`{domain}` is not a full domain name. Use one like dash.example.com"));
+    }
+    if state.db.all_domains().map_err(|e| format!("{e:#}"))?.iter().any(|(d, _)| *d == domain) {
+        return Err(format!("`{domain}` already belongs to a project. Pick another name for the dashboard"));
+    }
+    if let Some(e) = &email {
+        check_email(e)?;
+    }
+    state.https.begin()?;
+    let s = state.clone();
+    spawn_job(state, async move { dashboard_steps(&s, &domain, &Settings { enabled: true, mode, email }, &s.https.log).await });
     Ok(())
 }
 
@@ -1412,6 +1558,61 @@ mod tests {
         assert!(!state.https.active() && !Settings::load(&state.db).enabled);
         assert_eq!(state.proxy_ctl.addr(), Some(original));
         assert!(answers(original).await);
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_gets_its_own_https_address_and_keeps_it() {
+        let (state, _) = serving_state().await;
+        start_dashboard(&state, " Dash.Example.com ", Mode::Internal, None).unwrap();
+        assert_eq!(wait_job(&state).await.unwrap(), "The dashboard is at https://dash.example.com:0");
+        assert_eq!(*fake(&state).calls.lock().unwrap(), vec!["install", "validate", "apply", "ready", "visit"]);
+        assert!(state.https.active() && state.proxy.knows_host("dash.example.com"));
+        assert_eq!(state.proxy.upstream_of(DASHBOARD).unwrap().port, state.opts.dashboard_bind.port());
+        assert_eq!(dashboard_hosts(&state), vec!["dash.example.com"], "remembered for the next start");
+        let p = state.https.progress();
+        assert!(!p.running && p.last.unwrap().is_ok() && p.log.iter().any(|l| l.contains("getting a certificate for dash.example.com")));
+        // Turning HTTPS off later leaves the name alone.
+        start_disable(&state).unwrap();
+        wait_job(&state).await.unwrap();
+        assert!(state.proxy.knows_host("dash.example.com"));
+    }
+
+    #[tokio::test]
+    async fn no_certificate_for_the_dashboard_puts_everything_back() {
+        let (state, original) = serving_state().await;
+        fake(&state).no_certificate.store(true, Relaxed);
+        start_dashboard(&state, "dash.example.com", Mode::Internal, None).unwrap();
+        let err = wait_job(&state).await.unwrap_err();
+        assert!(err.contains("https://dash.example.com does not answer") && !err.contains("failed too"), "{err}");
+        assert!(!state.https.active() && !Settings::load(&state.db).enabled, "HTTPS was off before, so it is off again");
+        assert!(!state.proxy.knows_host("dash.example.com") && dashboard_hosts(&state).is_empty());
+        assert_eq!(state.proxy_ctl.addr(), Some(original));
+
+        // With HTTPS already on for the sites, it stays on, with the settings it had.
+        start_enable(&state, Mode::Internal, Some("ops@example.com".into())).unwrap();
+        wait_job(&state).await.unwrap();
+        start_dashboard(&state, "dash.example.com", Mode::Internal, None).unwrap();
+        wait_job(&state).await.unwrap_err();
+        assert!(state.https.active() && answers(state.proxy_ctl.addr().unwrap()).await);
+        assert_eq!(Settings::load(&state.db), Settings { enabled: true, mode: Mode::Internal, email: Some("ops@example.com".into()) });
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_name_that_cannot_work_is_refused_before_anything_changes() {
+        let (state, _) = serving_state().await;
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        state.db.set_project_domains(id, &["app.example.com".into()]).unwrap();
+        for (bad, why) in [("localhost", "full domain name"), ("203.0.113.9", "full domain name"), ("a b.com", "not a valid"), ("", "not a valid"), ("APP.example.com", "belongs to a project")] {
+            let err = start_dashboard(&state, bad, Mode::Internal, None).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        assert!(start_dashboard(&state, "dash.example.com", Mode::LetsEncrypt, Some("nope".into())).is_err());
+        assert!(!state.https.progress().running);
+        // No DNS record: Let's Encrypt would only count it as a failure against the name.
+        fake(&state).no_dns.store(true, Relaxed);
+        start_dashboard(&state, "dash.example.com", Mode::LetsEncrypt, None).unwrap();
+        assert!(wait_job(&state).await.unwrap_err().contains("does not resolve"));
+        assert!(fake(&state).calls.lock().unwrap().is_empty() && dashboard_hosts(&state).is_empty());
     }
 
     #[tokio::test]

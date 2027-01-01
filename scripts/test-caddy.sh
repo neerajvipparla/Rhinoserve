@@ -59,6 +59,8 @@ XDG_DATA_HOME="$WORK/caddy-data" XDG_CONFIG_HOME="$WORK/caddy-config" "$CADDY" r
 CADDY_PID=$!
 for _ in $(seq 1 50); do curl -sk --max-time 2 -o /dev/null --resolve "dash.localhost:$S:127.0.0.1" "https://dash.localhost:$S/healthz" && break; sleep 0.2; done
 
+if curl -s --max-time 2 -o /dev/null http://127.0.0.1:2019/config/; then fail "Caddy's control port is open to every program here"; else pass "Caddy's control port is off"; fi
+
 # ---- a project ----
 curl -s -b "$JAR" -o /dev/null -d "name=echo&repo_url=$WORK/app&branch=main" "$BASE/projects"
 ID=$(api /api/v1/projects | json "[p['id'] for p in d if p['name']=='echo'][0]")

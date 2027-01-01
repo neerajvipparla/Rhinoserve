@@ -18,7 +18,7 @@ UNIT=rhinoserve-caddy; UNIT_FILE=/etc/systemd/system/$UNIT.service
 SOCK=/run/$UNIT/admin.sock
 CA=/var/lib/$UNIT/caddy/pki/authorities/local/root.crt
 SECRET=/etc/rhinoserve/e2e-secret
-SERVER_PID=""; THIEF=""
+SERVER_PID=""; THIEF=""; HANG=""
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 fail() {
@@ -39,7 +39,7 @@ for p in 80 443 8081 "$PORT"; do
 done
 
 cleanup() {
-  [ -n "$THIEF" ] && kill "$THIEF" 2>/dev/null || true
+  [ -n "$THIEF$HANG" ] && kill $THIEF $HANG 2>/dev/null || true
   [ -n "${ID:-}" ] && curl -s -b "$JAR" -o /dev/null --max-time 30 -X POST "$BASE/projects/$ID/delete" || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null && wait "$SERVER_PID" 2>/dev/null || true
   systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
@@ -86,8 +86,9 @@ rm -rf "$WORK"; mkdir -p "$WORK/app"
 git -C "$WORK/app" init -q -b main
 printf '{"name":"echo","version":"1.0.0","scripts":{"start":"node server.js"}}' >"$WORK/app/package.json"
 cat >"$WORK/app/server.js" <<'JS'
-// /dial?unix:/path or /dial?port: can this app open that connection?
+// /dial?unix:/path or /dial?port: can this app open that connection? /hang never finishes.
 require('http').createServer((req, res) => {
+  if (req.url === '/hang') return res.write('waiting\n');
   if (!req.url.startsWith('/dial?')) return res.end(JSON.stringify({ scheme: req.headers['x-forwarded-proto'], visitor: req.headers['x-forwarded-for'] }) + '\n');
   const to = decodeURIComponent(req.url.slice(6));
   const s = require('net').connect(to.startsWith('unix:') ? { path: to.slice(5) } : { port: Number(to), host: '127.0.0.1' });
@@ -173,8 +174,13 @@ api /https | has 'That did not work' && api /https | has 'Turn off HTTPS' && pas
 kill "$THIEF"; wait "$THIEF" 2>/dev/null || true; THIEF=""
 
 echo "turn off HTTPS"
+for _ in $(seq 1 60); do tls app.localhost / 2>/dev/null | has '"scheme":"https"' && break; sleep 0.5; done   # systemd restarts Caddy by itself
+curl -sN --max-time 120 --cacert "$CA" --resolve app.localhost:443:127.0.0.1 https://app.localhost/hang >/dev/null 2>&1 &
+HANG=$!; sleep 1; SECONDS=0
 res=$(disable)
 case "$res" in "HTTPS is off"*) pass "trying again works: $res";; *) fail "turning HTTPS off failed: $res";; esac
+[ "$SECONDS" -lt 30 ] && pass "a connection that never ends does not hold it up (${SECONDS}s)" || fail "turning HTTPS off took ${SECONDS}s"
+kill "$HANG" 2>/dev/null || true; wait "$HANG" 2>/dev/null || true; HANG=""
 [ "$(owner_of 80)" = rhinoserve ] && pass "Rhino Serve is back on port 80" || fail "port 80 belongs to '$(owner_of 80)'"
 plain app.localhost / | has '"scheme":"http"' && pass "the app answers over plain HTTP again" || fail "app unreachable after turning HTTPS off"
 if systemctl is-active --quiet "$UNIT" || systemctl is-enabled --quiet "$UNIT"; then fail "Caddy is still there"; else pass "Caddy is stopped and will not start at boot"; fi
@@ -188,22 +194,29 @@ tls app.localhost / | has '"scheme":"https"' && pass "the app answers over HTTPS
 [ "$(tls dash.localhost /login -o /dev/null -w '%{http_code}')" = 200 ] && pass "the dashboard answers on its own name" || fail "no dashboard over HTTPS"
 [ "$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -d 'domains=dash.localhost' "$BASE/projects/$ID/domains")" = 400 ] && pass "a project cannot take the dashboard's name" || fail "a project took the dashboard's name"
 
-# ---- an older server: closed folders, and a Caddy controlled over TCP ----
-echo "repair a server set up by an older version"
+# ---- servers set up by an older version ----
+https_back() { # after start_server: HTTPS comes back by itself
+  res=$(wait_job)
+  case "$res" in "HTTPS is on"*) pass "$res";; *) fail "HTTPS did not come back: $res";; esac
+  tls app.localhost / | has '"scheme":"https"' && tls dash.localhost /login | has 'assword' && pass "the app and the dashboard answer over HTTPS" || fail "HTTPS does not answer after the restart"
+}
+echo "repair the folders an older version left closed"
+stop_server
+chmod 700 /opt/rhinoserve /opt/rhinoserve/caddy /etc/rhinoserve /etc/rhinoserve/caddy; chmod 600 /etc/rhinoserve/caddy/Caddyfile "$UNIT_FILE"; chmod 644 "$SECRET"
+if systemctl restart "$UNIT" 2>/dev/null; then fail "Caddy started although it should not be able to read its files"; else pass "with the permissions umask 077 gives them, Caddy cannot start"; fi
+start_server; https_back
+check_modes; pass "the permissions are repaired"
+if as_nobody cat "$SECRET" 2>/dev/null; then fail "the repair exposed a secret"; else pass "the secret is still private"; fi
+
+echo "replace a running Caddy that is controlled over TCP"
 stop_server
 sed -i '/RuntimeDirectory/d' "$UNIT_FILE"
 sed -i '/^\tadmin /d' /etc/rhinoserve/caddy/Caddyfile
 systemctl daemon-reload && systemctl restart "$UNIT"
 for _ in $(seq 1 20); do [ -n "$(owner_of 2019)" ] && break; sleep 0.5; done
 [ "$(owner_of 2019)" = caddy ] || fail "could not set up the old situation"
-chmod 700 /opt/rhinoserve /opt/rhinoserve/caddy /etc/rhinoserve /etc/rhinoserve/caddy; chmod 600 /etc/rhinoserve/caddy/Caddyfile "$UNIT_FILE"; chmod 644 "$SECRET"
-start_server
-res=$(wait_job)
-case "$res" in "HTTPS is on"*) pass "$res";; *) fail "HTTPS did not come back: $res";; esac
-check_modes; pass "the permissions are repaired"
+start_server; https_back
 [ -z "$(owner_of 2019)" ] && [ -S "$SOCK" ] && pass "the open control port is gone" || fail "Caddy still listens on port 2019"
-if as_nobody cat "$SECRET" 2>/dev/null; then fail "the repair exposed a secret"; else pass "the secret is still private"; fi
-tls app.localhost / | has '"scheme":"https"' && tls dash.localhost /login | has 'assword' && pass "the app and the dashboard answer over HTTPS" || fail "HTTPS does not answer after the restart"
 
 echo
 echo "all HTTPS checks passed"
