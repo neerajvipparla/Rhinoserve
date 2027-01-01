@@ -108,6 +108,16 @@ pub async fn enable(State(state): State<AppState>, AuthUser(user): AuthUser, Cli
     Ok(Redirect::to("/https").into_response())
 }
 
+/// Get Caddy without turning anything on.
+pub async fn install(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
+    if let Err(e) = https::start_install(&state) {
+        let page = render(&state, &user, Some(&e), None, None).await?;
+        return Ok(html_status(StatusCode::BAD_REQUEST, page));
+    }
+    state.audit(&user.username, &ip, "https.install", "https", "");
+    Ok(Redirect::to("/https").into_response())
+}
+
 pub async fn disable(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
     if let Err(e) = https::start_disable(&state) {
         let page = render(&state, &user, Some(&e), None, None).await?;
@@ -261,7 +271,14 @@ pub fn view(d: &PageData) -> Markup {
                         @match (&v.host.installed, v.host.running) {
                             (Some(ver), true) => { (badge("success", "running")) " " span.muted { (ver) } }
                             (Some(ver), false) => { (badge("outline", "installed")) " " span.muted { (ver) } }
-                            (None, _) => { (badge("outline", "not installed")) " " span.muted { "Rhino Serve downloads it when you turn HTTPS on" } }
+                            (None, _) => {
+                                (badge("outline", "not installed")) " " span.muted { "Download it now, or turn HTTPS on and Rhino Serve downloads it first." }
+                                @if v.host.can_manage {
+                                    form method="post" action="/https/install" style="margin-top:.5rem" {
+                                        button.btn.outline.sm type="submit" disabled[v.running_job] { "Download Caddy" }
+                                    }
+                                }
+                            }
                         }
                     }
                     dt { "Visitors connect to" }
@@ -300,8 +317,14 @@ pub fn view(d: &PageData) -> Markup {
                     }
                     p.help {
                         "Before you start: each domain's DNS must point at this server (or at Cloudflare), and ports "
-                        code { "80" } " and " code { "443" } " must be free on this machine and open in your firewall or cloud security group. "
+                        code { (http_port) } " and " code { (https_port) } " must be free on this machine and open in your firewall or cloud security group. "
                         "Rhino Serve checks the ports first and puts everything back if anything fails."
+                    }
+                    @if (http_port, https_port) != (80, 443) {
+                        p.help {
+                            "On your own computer, choose the private certificate authority: Let's Encrypt and Cloudflare only work on a server that the internet can reach. "
+                            "Your apps are then at " code { "https://<project>.localhost:" (https_port) } ", and the browser warns about the certificate."
+                        }
                     }
                 }))
             }
@@ -474,6 +497,30 @@ mod tests {
         assert!(!page.contains("panel.example.com shows") && page.contains("name=\"dashboard\""), "{page}");
         let audit = s.db.recent_audit(10, None).unwrap();
         assert!(["panel.example.com", "removed"].iter().all(|d| audit.iter().any(|e| e.action == "https.dashboard" && e.detail == *d)));
+    }
+
+    #[tokio::test]
+    async fn caddy_can_be_downloaded_without_turning_https_on() {
+        let s = state();
+        let u = user(&s);
+        let page = async || render(&s, &u, None, None, None).await.ok().unwrap().into_string();
+        assert!(!page().await.contains("Download Caddy"), "there is one already");
+        let Host::Fake(f) = &s.https.host else { unreachable!() };
+        f.missing.store(true, Relaxed);
+        assert!(page().await.contains("action=\"/https/install\""));
+        let r = install(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into())).await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        for _ in 0..200 {
+            if !s.https.view(&s).await.running_job {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let after = page().await;
+        assert!(after.contains("Caddy v2.10.0 is ready") && !after.contains("Download Caddy") && after.contains("Turn on HTTPS"), "{after}");
+        assert_eq!(*f.calls.lock().unwrap(), ["install"], "nothing else was touched");
+        assert!(!Settings::load(&s.db).enabled);
+        assert!(s.db.recent_audit(10, None).unwrap().iter().any(|e| e.action == "https.install"));
     }
 
     #[tokio::test]

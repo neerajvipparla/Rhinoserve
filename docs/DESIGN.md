@@ -876,7 +876,9 @@ Where the code differs from, or narrows, the design above:
     the page says so and refuses to continue (and `rhinoserve caddy-config` is the way to feed that Caddy).
     The page also explains why it cannot manage Caddy on a machine that is not Linux, not systemd, or
     where rhinoserve is not root. In `--dev` mode Caddy is a child process on high ports
-    (`RHINOSERVE_CADDY_BIN`, `RHINOSERVE_DEV_CADDY_PORTS=http:https`), so the whole flow runs on a laptop.
+    (`RHINOSERVE_DEV_CADDY_PORTS=http:https`), so the whole flow runs on a laptop. It is the one in
+    `RHINOSERVE_CADDY_BIN`, or else the downloaded one in the data directory, or else `caddy` on the `PATH`.
+  - **Download Caddy** on the page gets the program and changes nothing else. Turning HTTPS on does it too.
   - **Domain check** (`domaincheck.rs`, the *Check* button; only names Rhino Serve serves, so it cannot be
     used to scan elsewhere). Looks up DNS (this server / Cloudflare / elsewhere / not found, using this
     machine's public address and Cloudflare's ranges), then makes a real HTTP and HTTPS request for

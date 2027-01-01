@@ -39,12 +39,14 @@ use tokio::task::JoinHandle;
 
 /// The Caddy release rhinoserve downloads. This is the version the integration tests run against.
 pub const CADDY_VERSION: &str = "2.10.0";
-/// The SHA-512 of that release's Linux archives, by architecture. Built in rather than fetched next
+/// The SHA-512 of that release's archives, by system and architecture (the Mac ones are for `--dev`). Built in rather than fetched next
 /// to the archive, where whoever replaced one could replace the other. Change them together with
 /// the version, from `caddy_<version>_checksums.txt` on Caddy's release page.
-const CADDY_SHA512: [(&str, &str); 2] = [
-    ("amd64", "626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9"),
-    ("arm64", "6d100bfd609e8cfe6a51afe1b86066ac68f53ac56670c74a7d7537d93c643aa7f0e82b9f3083218eee1d369a427bfcdafcb445c7a730f9fc0ddf546401d95484"),
+const CADDY_SHA512: [(&str, &str); 4] = [
+    ("linux_amd64", "626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9"),
+    ("linux_arm64", "6d100bfd609e8cfe6a51afe1b86066ac68f53ac56670c74a7d7537d93c643aa7f0e82b9f3083218eee1d369a427bfcdafcb445c7a730f9fc0ddf546401d95484"),
+    ("mac_amd64", "2c4890f45bf750a73f5114b383e18fd77f58298cdb0cf5f67672e0f8c56e73fad938c20f18f0a154d6d03a1eba5e1835ad047edd1b6c1253d6c857b4fec539a8"),
+    ("mac_arm64", "05c4d572ca0283620740ec9c188ad4c8ac36a725ee55e9b39457d7b3c11decc8588d648fafbb4116f35fdec8497d606afffafee3ab3cb367fd33505bf5aea9ba"),
 ];
 /// Where Rhino Serve's own proxy listens (on loopback) while Caddy fronts it. Every site's requests
 /// arrive here, the dashboard's sign-ins included, so it must be a port below 1024: a hosted app
@@ -185,10 +187,11 @@ pub fn release_arch(uname_m: &str) -> Option<&'static str> {
     }
 }
 
-/// (URL, expected SHA-512) of the pinned release's archive.
-fn release(arch: &str) -> Option<(String, &'static str)> {
-    let (_, sha512) = CADDY_SHA512.iter().find(|(a, _)| *a == arch)?;
-    Some((format!("https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"), sha512))
+/// (URL, expected SHA-512) of the pinned release's archive, for `linux` or `mac`.
+fn release(system: &str, arch: &str) -> Option<(String, &'static str)> {
+    let name = format!("{system}_{arch}");
+    let (_, sha512) = CADDY_SHA512.iter().find(|(n, _)| *n == name)?;
+    Some((format!("https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_{name}.tar.gz"), sha512))
 }
 
 pub fn sha512_hex(bytes: &[u8]) -> String {
@@ -325,10 +328,24 @@ pub struct HostStatus {
 }
 
 pub struct ChildCaddy {
-    bin: PathBuf,
+    /// What `RHINOSERVE_CADDY_BIN` says. Nothing is downloaded then.
+    chosen: Option<PathBuf>,
     dir: PathBuf,
     ports: (u16, u16),
     child: tokio::sync::Mutex<Option<tokio::process::Child>>,
+}
+
+impl ChildCaddy {
+    /// Where a downloaded one goes.
+    fn own(&self) -> PathBuf {
+        self.dir.join("bin/caddy")
+    }
+
+    /// The one to run: the chosen one, the downloaded one, or else whatever `caddy` is on this computer.
+    fn bin(&self) -> PathBuf {
+        let own = self.own();
+        self.chosen.clone().unwrap_or_else(|| if own.exists() { own } else { "caddy".into() })
+    }
 }
 
 #[cfg(test)]
@@ -336,6 +353,8 @@ pub struct ChildCaddy {
 pub struct FakeHost {
     pub calls: Mutex<Vec<String>>,
     pub fail_apply: AtomicBool,
+    /// No Caddy until `install`.
+    pub missing: AtomicBool,
     pub running: AtomicBool,
     pub ports: (u16, u16),
     /// Another program grabs this address the moment Caddy stops.
@@ -421,8 +440,8 @@ impl Host {
                     Some((h.parse().ok()?, s.parse().ok()?))
                 })
                 .unwrap_or((8088, 8443));
-            let bin = std::env::var_os("RHINOSERVE_CADDY_BIN").map_or_else(|| PathBuf::from("caddy"), PathBuf::from);
-            Host::Child(Box::new(ChildCaddy { bin, dir: root.join("caddy"), ports, child: tokio::sync::Mutex::new(None) }))
+            let chosen = std::env::var_os("RHINOSERVE_CADDY_BIN").map(PathBuf::from);
+            Host::Child(Box::new(ChildCaddy { chosen, dir: root.join("caddy"), ports, child: tokio::sync::Mutex::new(None) }))
         } else {
             Host::Systemd
         }
@@ -476,11 +495,12 @@ impl Host {
                 s
             }
             Host::Child(c) => {
-                let installed = caddy_version(&c.bin).await;
+                let installed = caddy_version(&c.bin()).await;
+                let blocker = c.chosen.as_ref().filter(|_| installed.is_none()).map(|bin| format!("RHINOSERVE_CADDY_BIN is set to {}, which is not a Caddy that runs here. Correct it, or remove it and Rhino Serve downloads one", bin.display()));
                 let running = c.child.lock().await.as_mut().is_some_and(|ch| ch.try_wait().ok().flatten().is_none());
                 HostStatus {
-                    can_manage: installed.is_some(),
-                    blocker: installed.is_none().then(|| format!("no Caddy found: set RHINOSERVE_CADDY_BIN to a caddy binary ({} is not one)", c.bin.display())),
+                    can_manage: blocker.is_none(),
+                    blocker,
                     installed,
                     running,
                 }
@@ -489,7 +509,7 @@ impl Host {
             Host::Fake(f) => HostStatus {
                 can_manage: true,
                 blocker: None,
-                installed: Some("v2.10.0".into()),
+                installed: (!f.missing.load(Ordering::Relaxed)).then(|| "v2.10.0".into()),
                 running: f.running.load(Ordering::Relaxed),
             },
         }
@@ -498,17 +518,18 @@ impl Host {
     /// Make sure there is a Caddy binary to run.
     pub async fn install(&self, log: &Log) -> Result<()> {
         match self {
-            Host::Systemd => install_release(log).await,
-            Host::Child(c) => match caddy_version(&c.bin).await {
+            Host::Systemd => install_release(Path::new(SYSTEMD_BIN), log).await,
+            Host::Child(c) => match caddy_version(&c.bin()).await {
                 Some(v) => {
-                    log.line(&format!("using Caddy {v} at {}", c.bin.display()));
+                    log.line(&format!("using Caddy {v} at {}", c.bin().display()));
                     Ok(())
                 }
-                None => bail!("no Caddy binary at {} (dev mode does not download one)", c.bin.display()),
+                None => install_release(&c.own(), log).await,
             },
             #[cfg(test)]
             Host::Fake(f) => {
                 f.calls.lock().unwrap().push("install".into());
+                f.missing.store(false, Ordering::Relaxed);
                 Ok(())
             }
         }
@@ -518,7 +539,7 @@ impl Host {
     pub async fn validate(&self, caddyfile: &str, log: &Log) -> Result<()> {
         let (bin, dir) = match self {
             Host::Systemd => (PathBuf::from(SYSTEMD_BIN), Path::new(SYSTEMD_BIN_DIR).join("check")),
-            Host::Child(c) => (c.bin.clone(), c.dir.join("check")),
+            Host::Child(c) => (c.bin(), c.dir.join("check")),
             #[cfg(test)]
             Host::Fake(f) => {
                 f.calls.lock().unwrap().push("validate".into());
@@ -588,7 +609,7 @@ impl Host {
                     let _ = old.kill().await;
                 }
                 let logfile = std::fs::OpenOptions::new().create(true).append(true).open(c.dir.join("caddy.log"))?;
-                let child = Command::new(&c.bin)
+                let child = Command::new(c.bin())
                     .args(["run", "--adapter", "caddyfile", "--config"])
                     .arg(&cfg)
                     .env("XDG_DATA_HOME", c.dir.join("data"))
@@ -724,18 +745,19 @@ fn last_error(journal: &str) -> Option<&str> {
     journal.lines().rev().map(str::trim).find(|l| l.starts_with("Error") || l.contains("\"level\":\"error\""))
 }
 
-/// Download, verify and install Caddy under /opt/rhinoserve.
-async fn install_release(log: &Log) -> Result<()> {
+/// Download, verify and install Caddy at `dest`, in a folder of its own or of Rhino Serve's programs.
+async fn install_release(dest: &Path, log: &Log) -> Result<()> {
+    let dir = dest.parent().context("Caddy needs a folder")?;
     // Also takes away anyone else's permission to write there, before anything is put in it.
-    let_through(Path::new(SYSTEMD_BIN_DIR))?;
-    if let Some(v) = caddy_version(Path::new(SYSTEMD_BIN)).await
+    let_through(dir)?;
+    if let Some(v) = caddy_version(dest).await
         && parse_caddy_version(&v).is_some_and(|(maj, min, _)| (maj, min) >= (2, 7)) {
             log.line(&format!("Caddy {v} is already installed"));
             return Ok(());
         }
     let (_, uname) = run(Command::new("uname").arg("-m")).await?;
-    let (url, sha512) = release_arch(&uname).and_then(release).ok_or_else(|| anyhow!("there is no Caddy download for this CPU ({})", uname.trim()))?;
-    let work = Path::new(SYSTEMD_BIN_DIR).join("download");
+    let (url, sha512) = release_arch(&uname).and_then(|arch| release(if cfg!(target_os = "macos") { "mac" } else { "linux" }, arch)).ok_or_else(|| anyhow!("there is no Caddy download for this CPU ({})", uname.trim()))?;
+    let work = dir.join("download");
     fresh_private_dir(&work)?;
     let result = async {
         log.line(&format!("downloading {url}"));
@@ -744,7 +766,7 @@ async fn install_release(log: &Log) -> Result<()> {
         if !ok {
             bail!("could not download {url}: {}", out.trim());
         }
-        let v = install_archive(&archive, sha512, &work, Path::new(SYSTEMD_BIN)).await?;
+        let v = install_archive(&archive, sha512, &work, dest).await?;
         log.line(&format!("the download is genuine; installed Caddy {v}"));
         Ok(())
     }
@@ -1304,6 +1326,22 @@ fn spawn_job(state: &AppState, steps: impl Future<Output = Result<String>> + Sen
     });
 }
 
+/// Only get Caddy, in the background: nothing that visitors use changes. Turning HTTPS on does this too.
+pub fn start_install(state: &AppState) -> Result<(), String> {
+    state.https.begin()?;
+    let s = state.clone();
+    spawn_job(state, async move {
+        let (host, log) = (&s.https.host, &s.https.log);
+        if let Some(why) = host.status().await.blocker {
+            bail!(why);
+        }
+        host.install(log).await?;
+        let version = host.status().await.installed.context("Caddy was downloaded but does not run")?;
+        Ok(format!("Caddy {version} is ready. HTTPS is still off: turn it on below."))
+    });
+    Ok(())
+}
+
 /// Start turning HTTPS on in the background. The page polls the log.
 pub fn start_enable(state: &AppState, mode: Mode, email: Option<String>) -> Result<(), String> {
     if let Some(e) = &email {
@@ -1431,10 +1469,10 @@ mod tests {
 
     #[test]
     fn every_supported_machine_has_a_pinned_download() {
-        for (uname, arch) in [("x86_64\n", "amd64"), ("aarch64", "arm64")] {
+        for (system, uname, arch) in [("linux", "x86_64\n", "amd64"), ("linux", "aarch64", "arm64"), ("mac", "x86_64", "amd64"), ("mac", "arm64\n", "arm64")] {
             assert_eq!(release_arch(uname), Some(arch));
-            let (url, sha512) = release(arch).unwrap();
-            assert_eq!(url, format!("https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"));
+            let (url, sha512) = release(system, arch).unwrap();
+            assert_eq!(url, format!("https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_{system}_{arch}.tar.gz"));
             assert!(sha512.len() == 128 && sha512.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         }
         assert_eq!(release_arch("riscv64"), None);
@@ -1451,6 +1489,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn on_a_laptop_a_chosen_caddy_comes_first_and_then_the_downloaded_one() {
+        let dir = scratch("laptop");
+        let caddy = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "#!/bin/sh\necho v2.10.0 h1:x\n").unwrap();
+            set_mode(path, 0o755).unwrap();
+        };
+        let child = |chosen: Option<PathBuf>| ChildCaddy { chosen, dir: dir.join("caddy"), ports: (1, 2), child: tokio::sync::Mutex::new(None) };
+        assert_eq!(child(None).bin(), Path::new("caddy"), "one that is on this computer already is used");
+        caddy(&child(None).own());
+        assert_eq!(child(None).bin(), dir.join("caddy/bin/caddy"));
+
+        let mine = dir.join("mine");
+        let status = Host::Child(Box::new(child(Some(mine.clone())))).status().await;
+        assert!(!status.can_manage && status.blocker.unwrap().contains("RHINOSERVE_CADDY_BIN"), "a wrong choice is not replaced in silence");
+        caddy(&mine);
+        let status = Host::Child(Box::new(child(Some(mine)))).status().await;
+        assert_eq!((status.can_manage, status.installed.as_deref()), (true, Some("v2.10.0")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2015,7 +2075,7 @@ mod tests {
     async fn a_caddy_that_only_gets_one_of_its_ports_is_not_taken_for_a_working_one() {
         let (http, tls) = (free(), free());
         let dir = scratch("ready");
-        let host = Host::Child(Box::new(ChildCaddy { bin: "caddy".into(), dir: dir.clone(), ports: (http.port(), tls.port()), child: tokio::sync::Mutex::new(None) }));
+        let host = Host::Child(Box::new(ChildCaddy { chosen: None, dir: dir.clone(), ports: (http.port(), tls.port()), child: tokio::sync::Mutex::new(None) }));
         let log = Log::new(dir.join("setup.log"));
         // Another program has the HTTP port; Caddy opens the other one and gives up a moment later.
         let _other = listen(http).await.unwrap();
