@@ -1115,7 +1115,9 @@ mod tests {
         let log = log_of(&state, p, second);
         assert!(log.contains("may not fit on the server. Building it needs about 450 MB, and 150 MB of memory is free now.") && log.contains("upload the finished build"), "{log}");
 
-        // The pages and the API say the same.
+        // The pages and the API say the same. An app is live a moment before its deploy has cleaned up,
+        // and until then its folders are left for the next time.
+        drop(state.project_lock(p).lock().await);
         measure_folders(&state).await.unwrap();
         let me = Client::new(&state, "192.0.2.1").signed_in().await;
         let page = async |path: &str| text(me.get(path).await).await;
