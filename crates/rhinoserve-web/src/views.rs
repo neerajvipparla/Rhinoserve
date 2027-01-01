@@ -17,6 +17,16 @@ pub fn app_url(host: &str, port: u16) -> String {
     format!("http://{host}:{port}")
 }
 
+/// Where visitors reach a project: its domain, else its fixed public port. Never the port of the
+/// release itself: that one changes with every deploy, a firewall should block it, and a browser
+/// would send the dashboard's sign-in cookie straight to the app.
+fn visitor_url(host: &str, proxy: Option<PublicAddr>, domains: &[String], public_port: Option<u16>) -> Option<String> {
+    match (proxy, domains.first()) {
+        (Some(proxy), Some(domain)) => Some(public_url(domain, proxy)),
+        _ => public_port.map(|port| app_url(host, port)),
+    }
+}
+
 /// How visitors reach the apps: through the proxy over HTTP, or through Caddy over HTTPS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicAddr {
@@ -63,6 +73,8 @@ pub fn login(error: Option<&str>, no_users: bool) -> Markup {
 
 pub struct ProjectRow {
     pub project: Project,
+    /// Its fixed public port, if that is really open.
+    pub open_port: Option<u16>,
     pub current: Option<Deploy>,
     pub latest: Option<Deploy>,
     pub domains: Vec<String>,
@@ -163,12 +175,10 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
                                     td.num { @if let Some(t) = r.totals.as_ref().filter(|t| t.req > 0) { (fmt_pct_of(t.s5xx, t.req)) } @else { span.muted { "—" } } }
                                     td.num { @if let Some(ms) = r.totals.as_ref().and_then(|t| t.worst_p95_ms) { (fmt_ms(ms)) } @else { span.muted { "—" } } }
                                     td {
-                                        @if let Some(Deploy { port: Some(port), status: s, .. }) = &r.current {
-                                            @if s == status::LIVE {
-                                                @match (v.proxy_port, r.domains.first()) {
-                                                    (Some(pp), Some(domain)) => { a href=(public_url(domain, pp)) { (public_url(domain, pp)) } }
-                                                    _ => { a href=(app_url(v.host, *port)) { (app_url(v.host, *port)) } }
-                                                }
+                                        @if r.current.as_ref().is_some_and(|d| d.status == status::LIVE) {
+                                            @match visitor_url(v.host, v.proxy_port, &r.domains, r.open_port) {
+                                                Some(url) => { a href=(url) { (url) } }
+                                                None => { span.muted { "no domain yet" } }
                                             }
                                         }
                                     }
@@ -279,6 +289,14 @@ pub fn project(v: &ProjectPage) -> Markup {
     let live = current.filter(|d| d.status == status::LIVE);
     let stopped = current.is_some_and(|d| d.status == status::STOPPED);
     let stopped_on_purpose = current.is_some_and(|d| d.stopped_on_purpose());
+    let open_port = match &v.public_port {
+        crate::ports::PortStatus::Listening(addr) => Some(addr.port()),
+        _ => None,
+    };
+    let live_url = visitor_url(v.host, v.proxy_port, v.domains, open_port);
+    let other_urls = (v.domains.iter().filter_map(|d| Some(public_url(d, v.proxy_port?))))
+        .chain(open_port.map(|port| app_url(v.host, port)))
+        .skip(usize::from(live.is_some()));
     page(&p.name, Some(v.user), Nav::Projects, busy, html! {
         @match v.parent {
             Some(parent) => { a.crumb href=(format!("/projects/{}", parent.id)) { (icon("back")) (parent.name) } }
@@ -319,15 +337,18 @@ pub fn project(v: &ProjectPage) -> Markup {
         div.stack {
             @if live.is_some() || (v.proxy_port.is_some() && !v.domains.is_empty()) {
                 div.row.small {
-                    @if let Some(Deploy { port: Some(port), .. }) = live {
-                        span { "Live at " (ext_link(&app_url(v.host, *port))) " " span.muted { "(direct port)" } }
+                    @if let Some(d) = live {
+                        @match &live_url {
+                            Some(url) => { span { "Live at " (ext_link(url)) } }
+                            None => { span {
+                                "Live, but visitors cannot reach it yet: "
+                                @if v.proxy_port.is_none() { "the proxy is off. Start rhinoserve with " code { "--proxy-bind 0.0.0.0:80" } "." }
+                                @else { "no domain is set and no public port is open. Add one below." }
+                                @if let Some(port) = d.port { " On the server itself it answers at " code { "127.0.0.1:" (port) } "." }
+                            } }
+                        }
                     }
-                    @if let Some(proxy_port) = v.proxy_port {
-                        @for d in v.domains { span { "Served at " (ext_link(&public_url(d, proxy_port))) } }
-                    }
-                    @if let crate::ports::PortStatus::Listening(addr) = &v.public_port {
-                        span { "Also at " (ext_link(&format!("http://{}:{}", v.host, addr.port()))) " " span.muted { "(public port)" } }
-                    }
+                    @for url in other_urls { span { "Also at " (ext_link(&url)) } }
                 }
             }
             (stats_row(v))
@@ -689,10 +710,11 @@ fn previews_section(v: &ProjectPage) -> Markup {
                                 td.mono { (r.project.branch) }
                                 td { @if let Some(d) = &r.latest { (status_badge(&d.status)) } @else { span.muted { "—" } } }
                                 td {
-                                    @match (v.proxy_port, r.domains.first(), r.live_port) {
-                                        (Some(pp), Some(domain), Some(_)) => { a href=(public_url(domain, pp)) { (public_url(domain, pp)) } }
-                                        (_, _, Some(port)) => { a href=(app_url(v.host, port)) { (app_url(v.host, port)) } }
-                                        _ => {}
+                                    @if r.live_port.is_some() {
+                                        @match visitor_url(v.host, v.proxy_port, &r.domains, None) {
+                                            Some(url) => { a href=(url) { (url) } }
+                                            None => { span.muted { "no domain yet" } }
+                                        }
                                     }
                                 }
                                 td.num {

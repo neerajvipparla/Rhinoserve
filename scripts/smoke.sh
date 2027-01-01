@@ -395,8 +395,8 @@ expect "a wrong secret is rejected with 401" "$(hook "$AID" push "$body" wrong-s
 expect "a missing signature header is rejected with 401" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H 'Content-Type: application/json' --data-binary "$body" "$BASE/hooks/github/$AID")" '*\[401\]'
 sig=$(printf '%s' "$body" | sign "$SECRET")
 expect "a valid signature over a different body is rejected" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H "X-Hub-Signature-256: $sig" -H 'Content-Type: application/json' --data-binary "${body}x" "$BASE/hooks/github/$AID")" '*\[401\]'
-expect "a project without a webhook secret is a 404" "$(hook "$SID" push "$body")" '*\[404\]'
-expect "an unknown project is a 404" "$(hook 99999 push "$body")" '*\[404\]'
+expect "a project without a webhook secret is refused just like a wrong signature" "$(hook "$SID" push "$body")" '*\[401\]'
+expect "and so is an unknown project" "$(hook 99999 push "$body")" '*\[401\]'
 expect "a form-encoded delivery gets a 415 telling you what to change" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H "X-Hub-Signature-256: $sig" -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$body" "$BASE/hooks/github/$AID")" '*application/json*\[415\]'
 expect "ping answers pong" "$(hook "$AID" ping '{"zen":"hi"}')" '*pong*\[200\]'
 expect "other events are ignored" "$(hook "$AID" issues '{"action":"opened"}')" '*ignored*\[200\]'
@@ -457,7 +457,7 @@ curl -s -b "$JAR" -o /dev/null --data-urlencode 'preview_env=PREVIEW_ONLY=from-p
 out=$(hook "$AID" push "$(push_body feature/x "$(head_of feature/x)")")
 expect "a push to a new branch creates a preview" "$out" '*auto-app-feature-x*"deploying"*\[202\]'
 XID=$(wait_project auto-app-feature-x) && pass "preview auto-app-feature-x is live" || fail "preview did not go live: $XID"
-expect "a preview has no webhook endpoint of its own (404)" "$(hook "$XID" push "$(push_body feature/x "$(head_of feature/x)")")" '*\[404\]'
+expect "a preview has no webhook endpoint of its own" "$(hook "$XID" push "$(push_body feature/x "$(head_of feature/x)")")" '*\[401\]'
 PX=feature-x-auto-app.pv.localhost
 via "$PX" / | has 'auto PREVIEW-x from-preview-env' && pass "the preview serves its own branch at $PX, with the preview variables" || fail "preview content wrong: $(via "$PX" /)"
 via auto.localhost / | has 'auto v4 -' && pass "production is unaffected by the preview" || fail "production changed"
@@ -666,7 +666,7 @@ out=$(pp_post -d "port=$XPORT")
 port_open "$XPORT" && pass "the port is really listening on the machine" || fail "nothing listens on $XPORT"
 direct "$XPORT" / | has 'port v1' && pass "requests by IP and port (any host) reach the project's live release" || fail "public port does not serve the project"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: some.unrelated.name' "http://127.0.0.1:$XPORT/")" = 200 ] && pass "whatever Host a client sends, it goes to this project" || fail "host header changed the routing"
-api "/projects/$PRJ" | has "Also at" && api "/projects/$PRJ" | has ":$XPORT" && pass "the project page links to it" || fail "project page does not show the public port"
+api "/projects/$PRJ" | has "Live at" && api "/projects/$PRJ" | has ":$XPORT" && pass "the project page links to it" || fail "project page does not show the public port"
 api "/api/v1/projects" | has "public_port" && pass "(the API lists it)" || true
 
 # Another project cannot take the same port; a port something else holds is refused and the old one kept.
@@ -942,7 +942,7 @@ out=$(page /); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'node-app' && ech
   && echo "$out" | has "http://node.localhost:$PPORT" && echo "$out" | has 'rel="icon"' \
   && pass "dashboard lists the projects, links their domains, and declares a favicon" || fail "dashboard page wrong"
 out=$(page "/projects/$NID"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'Deploy main' && echo "$out" | has 'GREETING=hello world' \
-  && echo "$out" | has 'node.localhost' && echo "$out" | has "Served at" && echo "$out" | has "Roll back" \
+  && echo "$out" | has 'node.localhost' && echo "$out" | has "Live at" && echo "$out" | has "Roll back" \
   && pass "project page shows deploys, variables, domains and a rollback button" || fail "project page wrong"
 out=$(page "/projects/$NID/deploys/$D3"); [ "${out##*$'\n'}" = 200 ] && echo "$out" | has 'EventSource' \
   && pass "deploy page renders" || fail "deploy page wrong"
