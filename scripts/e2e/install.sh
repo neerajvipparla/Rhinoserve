@@ -161,6 +161,7 @@ deploy_app() { # sets ID, DEPLOY, PORT
 visitor() { curl -s --max-time 3 -H 'Host: app.localhost' http://127.0.0.1/; }
 visitor_gets_app() { for _ in $(seq 1 60); do visitor | has '^app ' && return 0; sleep 0.5; done; return 1; }
 healthy() { [ "$(curl -s "$BASE/healthz")" = ok ] && systemctl is-active --quiet rhinoserve; }
+no_dbus() { unshare --mount sh -c 'mount -t tmpfs none /run/dbus && exec "$@"' sh "$@"; } # as on a minimal Debian
 schema() { python3 -c "import sqlite3; print(sqlite3.connect('$DATA/rhinoserve.db').execute('PRAGMA user_version').fetchone()[0])"; }
 
 echo "install"
@@ -168,6 +169,8 @@ echo "$(printf '0%.0s' $(seq 64))  $ARCHIVE" >"$WORK/www/download/v$V1/SHA256SUM
 if sh -s -- --no-swap <"$WORK/install.sh" >"$WORK/out" 2>&1; then fail "a download with the wrong checksum was installed"; fi
 check "a download with the wrong checksum is refused" has 'does not match' <"$WORK/out"
 [ ! -e "$BIN" ] && [ ! -e "$DATA" ] && pass "and nothing was installed" || fail "something was installed"
+if no_dbus "$WORK/v1" install --no-swap >"$WORK/out" 2>&1; then fail "installed without D-Bus"; fi
+has 'install -y dbus' <"$WORK/out" && [ ! -e "$BIN" ] && [ ! -e "$DATA" ] && [ ! -e /etc/rhinoserve ] && pass "without D-Bus it names the package to install, and changes nothing" || fail "D-Bus: $(ls -d $BIN $DATA /etc/rhinoserve 2>&1)"
 publish "$V1" "$WORK/v1"
 # With the PATH that `su` (without `-`) leaves root with on Debian: no folder with useradd in it.
 SU_PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games
@@ -210,11 +213,18 @@ echo "update"
 publish "$V2" "$WORK/v2"
 "$BIN" update --check >"$WORK/out" 2>&1 || fail "update --check failed"
 check "--check names the new version and installs nothing" has "Version $V2 is available" <"$WORK/out"; [ "$(version)" = "$V1" ] || fail "--check installed it"
+before=$(main_pid rhinoserve)
+if no_dbus "$BIN" update >"$WORK/out" 2>&1 </dev/null; then fail "updated without D-Bus"; fi
+has 'install -y dbus' <"$WORK/out" && [ "$(version)" = "$V1" ] && [ "$(main_pid rhinoserve)" = "$before" ] && pass "without D-Bus an update is refused before the service is stopped" || fail "D-Bus: version $(version)"
 "$BIN" update >"$WORK/out" 2>&1 </dev/null || fail "the update failed"
 cat "$WORK/out"
 [ "$(version)" = "$V2" ] && healthy && pass "version $V2 is installed and running" || fail "version is $(version)"
 [ "$("$DATA/previous/rhinoserve" --version)" = "rhinoserve $V1" ] && [ "$(mode $DATA/previous) $(mode $DATA/previous/rhinoserve.db)" = "700 600" ] && pass "version $V1 and its database are kept, for root only" || fail "no previous version"
 check "sign-in works as before" login
+# What a power cut just before the last step leaves behind. The server may have worked like that for weeks.
+mv "$DATA/previous" "$DATA/updating"; before=$(main_pid rhinoserve)
+"$BIN" update >"$WORK/out" 2>&1 </dev/null || fail "could not finish the update"
+has "version $V2 works, so it stays" <"$WORK/out" && [ "$(version)" = "$V2" ] && [ "$(main_pid rhinoserve)" = "$before" ] && [ -e "$DATA/previous/rhinoserve" ] && [ ! -e "$DATA/updating" ] && pass "an update that was cut short but works stays, and is not restarted" || fail "$(cat "$WORK/out"; ls -A $DATA)"
 
 echo "an update that is broken"
 publish "$V3" "$WORK/v3"; before=$(schema)
@@ -243,10 +253,24 @@ lost=$(grep -c LOST "$WORK/answers" || true); total=$(wc -l <"$WORK/answers")
 [ "$lost" = 0 ] && [ "$total" -gt 50 ] && [ "$(main_pid "rhinoserve-$DEPLOY")" = "$APP_PID" ] && pass "the app answered all $total times, from the same process, through every restart" || fail "the app did not answer $lost of $total times"
 
 echo "a damaged database"
-systemctl stop rhinoserve; rm -f "$DATA"/rhinoserve.db-*; head -c 20000 /dev/urandom >"$DATA/rhinoserve.db"
+systemctl stop rhinoserve
+# One bad page, as after a bad sector. The file still opens, and its first page is fine.
+python3 - "$DATA/rhinoserve.db" <<'EOF2'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+size, page = db.execute("PRAGMA page_size").fetchone()[0], db.execute("SELECT rootpage FROM sqlite_master WHERE name = 'users'").fetchone()[0]
+db.close()
+with open(sys.argv[1], "r+b") as f:
+    f.seek((page - 1) * size); f.write(bytes(size))
+db = sqlite3.connect(sys.argv[1])
+assert db.execute("PRAGMA user_version").fetchone()[0] > 0
+db.close()
+EOF2
 if "$BIN" update --rollback >"$WORK/out" 2>&1 </dev/null; then fail "replaced the database without asking"; fi
 check "going back says that the database cannot be read, and asks" has 'cannot be read' <"$WORK/out"
 "$BIN" update --rollback --yes >"$WORK/out" 2>&1 </dev/null || fail "could not go back"
+cat "$WORK/out"
 [ "$(version)" = "$V2" ] && healthy && login && visitor_gets_app && pass "version $V2 is back with the copy of the database, and the app is there" || fail "version $(version)"
 
 echo "swap"
