@@ -115,9 +115,17 @@ workers() { units "rhinoserve-worker-$1-*.service"; }
 main_pid() { systemctl show -p MainPID --value "$1"; }
 slice_max() { systemctl show -p MemoryMax --value "rhinoserve-$1.slice"; }
 runs() { sql "SELECT id, ok, skipped, detail FROM job_runs WHERE project_id=$1 AND job='$2' ORDER BY id"; }
+limits() { ls /run/systemd/system.control 2>/dev/null | grep '^rhinoserve-[0-9]*\.slice\.d$' || true; } # projects with a limit set
+ours() { units 'rhinoserve-[0-9]*' 'rhinoserve-build-*' 'rhinoserve-worker-*' 'rhinoserve-job-*'; } # not Caddy, which other tests use
+nothing() { [ -z "$1" ] || { echo "    left: $(tr '\n' ' ' <<<"$1")"; return 1; }; }
 kept() { cat "$DATA/projects/$1/keep/$2" 2>/dev/null; }
 
 clean_machine
+# Tests that ran before this one clear their projects away by force, so the limits of those are still set.
+# Only here: what this test finds at its end comes from its own projects.
+echo "limits from before this test: $(limits | tr '\n' ' ')"
+for dir in $(limits); do rm -rf "/run/systemd/system.control/$dir"; done
+systemctl daemon-reload
 printf 'password123' | "$BIN" --data-dir "$DATA" init --username admin --password-stdin >/dev/null
 start_server
 curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/login"
@@ -303,13 +311,14 @@ check "stopping a project stops its workers" [ -z "$(workers "$H")$(units "rhino
 inside shop "ln -s $VICTIM uploads/out; (setsid sleep 7474 >/dev/null 2>&1 &)" >/dev/null # with our output it would hold up the answer
 run_job long >/dev/null
 check "(precondition) a job and a process of its own are running" soon eval '[ -n "$(units "rhinoserve-job-'"$S"'-*long*")" -a -n "$(pgrep -f "sleep 7474")" ]'
+check "(precondition) the projects have a limit set" has "rhinoserve-$S.slice.d" <<<"$(limits)"
 post "$BASE/projects/$S/delete" >/dev/null
 post "$BASE/projects/$H/delete" >/dev/null
 post "$BASE/projects/$L/delete" >/dev/null
-check "no unit, slice or timer is left" [ -z "$(units 'rhinoserve-*')$(systemctl list-timers --all --no-legend 'rhinoserve*')" ]
+check "no unit, slice or timer is left" nothing "$(ours; systemctl list-timers --all --no-legend 'rhinoserve*')"
 check "no process is left" [ -z "$(ps -eo user:20,pid,args | grep -E '^sv-' || true)$(pgrep -f 'sleep 7474|worker\.sh|hog\.py' || true)" ]
 check "no user, no files, no variables" [ -z "$(grep '^sv-' /etc/passwd || true)$(ls "$DATA/projects")$(ls "$DATA/env")" ]
-check "no limit is left for the next project with the same number" [ -z "$(ls /run/systemd/system.control 2>/dev/null | grep rhinoserve || true)" ]
+check "no limit is left for the next project with the same number" nothing "$(limits)"
 check "what the links in kept folders point to is still there" [ "$(ls "$VICTIM")" = secret ]
 stop_server TERM
 
