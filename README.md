@@ -251,7 +251,7 @@ rhinoserve --database-url-file /etc/rhinoserve/db-url db import-sqlite   # copy 
 ```
 
 - Prefer the file or the environment variable over `--database-url`: arguments are visible in `ps`.
-- Remote hosts default to `sslmode=require` (encrypted, certificate not verified). For a verified connection use `?sslmode=verify-full`, plus `&sslrootcert=/path/ca.crt` for a private CA.
+- Remote hosts default to `sslmode=require` (encrypted, certificate not verified; with `channel_binding=require`, as in Neon's addresses, it is verified). For a verified connection use `?sslmode=verify-full`, plus `&sslrootcert=/path/ca.crt` for a private CA.
 - **Supabase:** use the direct connection or the session pooler (port 5432). The transaction pooler (6543) does not work, because Rhino Serve relies on prepared statements and a session-level lock.
 - One Rhino Serve per database (or per schema). A second `serve` refuses to start.
 - Keep Rhino Serve and the database in the same region: every dashboard page runs queries.

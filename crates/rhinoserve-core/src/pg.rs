@@ -281,7 +281,7 @@ impl PgTarget {
             postgres::config::Host::Tcp(h) => is_local(h),
             postgres::config::Host::Unix(_) => true,
         });
-        let tls = match mode.as_deref() {
+        let mut tls = match mode.as_deref() {
             Some("disable") => Tls::Disable,
             Some("allow" | "prefer") => Tls::Prefer,
             Some("require") => Tls::Require,
@@ -291,6 +291,12 @@ impl PgTarget {
             None if local => Tls::Prefer,
             None => Tls::Require,
         };
+        // Neon's addresses ask for channel binding, which the TLS library here does not offer, so none of
+        // them would connect. It proves that this is the right server; checking the certificate does too.
+        if config.get_channel_binding() == postgres::config::ChannelBinding::Require && tls != Tls::Disable {
+            config.channel_binding(postgres::config::ChannelBinding::Prefer);
+            tls = Tls::Verify;
+        }
         if config.get_connect_timeout().is_none() {
             config.connect_timeout(Duration::from_secs(10));
         }
@@ -421,6 +427,18 @@ pub struct PgCheck {
     host: String,
 }
 
+/// The address without options the driver does not know, such as Prisma's `pgbouncer=true`, and without
+/// channel binding, which the TLS library here does not offer. They are for the app, which gets the
+/// address as it was typed.
+fn without_app_options(url: &str) -> String {
+    let Some((server, options)) = url.split_once('?') else { return url.to_string() };
+    let unknown = |e: &tokio_postgres::Error| e.source().is_some_and(|why| why.to_string().starts_with("unknown option"));
+    let kept = options.split('&').filter(|option| {
+        !option.starts_with("channel_binding=") && !tokio_postgres::Config::from_str(&format!("postgresql://h/?{option}")).is_err_and(|e| unknown(&e))
+    });
+    format!("{server}?{}", kept.collect::<Vec<_>>().join("&"))
+}
+
 impl PgCheck {
     pub fn parse(url: &str) -> std::result::Result<Self, String> {
         let url = url.trim();
@@ -430,8 +448,7 @@ impl PgCheck {
         if url.contains("[YOUR-PASSWORD]") || url.contains("[YOUR_PASSWORD]") {
             return Err("The address still says [YOUR-PASSWORD]. Put your database password there, without the brackets.".into());
         }
-        let (rest, _, root) = split_options(url);
-        if root.is_some() {
+        if split_options(url).2.is_some() {
             return Err("The address names a certificate file (sslrootcert), which cannot be used here. Take that part out.".into());
         }
         let unreadable = || "That address cannot be read. If the password has characters such as @ / ? # or %, write them in percent form: @ is %40, / is %2F, ? is %3F, # is %23 and % is %25.".to_string();
@@ -441,12 +458,16 @@ impl PgCheck {
         if typed.matches('@').count() > 1 || (typed.contains('@') && !server.contains('@')) {
             return Err(unreadable());
         }
-        let target = PgTarget::parse(url).map_err(|_| unreadable())?;
-        let mut config = tokio_postgres::Config::from_str(&rest).map_err(|_| unreadable())?;
+        let url = without_app_options(url);
+        let target = PgTarget::parse(&url).map_err(|_| unreadable())?;
+        let mut config = tokio_postgres::Config::from_str(&split_options(&url).0).map_err(|_| unreadable())?;
         let host = match config.get_hosts() {
             [tokio_postgres::config::Host::Tcp(host)] if !host.is_empty() && config.get_hostaddrs().is_empty() && config.get_ports().len() <= 1 => host.clone(),
             _ => return Err("The address must name one database server, such as db.example.com:5432.".into()),
         };
+        if config.get_password().is_none_or(|password| password.is_empty()) {
+            return Err("There is no password in that address. Put your database password in, after the user name and a colon: postgresql://user:password@host.".into());
+        }
         config.application_name("rhinoserve");
         config.ssl_mode(match target.tls {
             Tls::Disable => tokio_postgres::config::SslMode::Disable,
@@ -494,7 +515,9 @@ impl PgCheck {
     fn explain(&self, e: &tokio_postgres::Error) -> String {
         if let Some(db) = e.as_db_error() {
             return match db.code().code() {
-                "28P01" | "28000" => "The database refused the user name or the password.".into(),
+                "28P01" => "The database refused the user name or the password.".into(),
+                // Mostly "no pg_hba.conf entry": nobody has looked at the password yet.
+                "28000" => "The database does not let this server in with these details. Check at your provider which addresses are allowed in, whether it wants an encrypted connection (sslmode=require), and the user name.".into(),
                 "3D000" => "The server answered, but it has no database of that name.".into(),
                 "53300" => "The server answered, but it has no free connections left. Close some, or use your provider's pooled address.".into(),
                 // What it says helps ("Tenant or user not found"), unless it quotes the password.
@@ -789,6 +812,7 @@ mod tests {
 
         for (reply, expect) in [
             (error_reply("28P01", "password authentication failed"), "refused the user name or the password"),
+            (error_reply("28000", "no pg_hba.conf entry for host \"203.0.113.9\", user \"u\""), "which addresses are allowed in"),
             (error_reply("3D000", "database does not exist"), "no database of that name"),
             (error_reply("XX000", "Tenant or user not found"), "Tenant or user not found"),
             (error_reply("XX000", "bad password s3cret"), "(code XX000)"),
@@ -817,8 +841,35 @@ mod tests {
         assert_eq!(PgCheck::parse(&url).unwrap().run(limit, |_| true).await, Ok(()));
         let (server, options) = url.rsplit_once('/').unwrap();
         let options = options.split_once('?').map_or("", |(_, o)| o);
+        // What Neon gives out, and what Prisma wants in the address.
+        for more in ["channel_binding=require", "pgbouncer=true&connection_limit=1&schema=public"] {
+            let url = format!("{url}{}{more}", if options.is_empty() { '?' } else { '&' });
+            assert_eq!(PgCheck::parse(&url).unwrap().run(limit, |_| true).await, Ok(()), "{more}");
+        }
         let why = PgCheck::parse(&format!("{server}/no_such_database?{options}")).unwrap().run(limit, |_| true).await.unwrap_err();
         assert!(why.contains("no database of that name"), "{why}");
+    }
+
+    #[test]
+    fn options_for_the_app_do_not_make_an_address_unreadable_and_a_missing_password_is_named() {
+        let check = PgCheck::parse("postgresql://u:s3cret@db.example.com/app?pgbouncer=true&sslmode=verify-full&channel_binding=require&connect_timeout=5&schema=public").unwrap();
+        assert_eq!((check.target.tls, check.config.get_connect_timeout()), (Tls::Verify, Some(&Duration::from_secs(5))), "the rest still counts");
+        assert!(check.config.get_channel_binding() == tokio_postgres::config::ChannelBinding::Prefer);
+        assert!(PgCheck::parse("postgresql://u:p@db.example.com/app?schema=public").is_ok(), "nothing but options for the app");
+        // No stricter than the app's own library: it does not check the certificate for this either.
+        assert_eq!(PgCheck::parse("postgresql://u:p@db.example.com/app?sslmode=require&channel_binding=require").unwrap().target.tls, Tls::Require);
+        for none in ["postgresql://u@db.example.com/app", "postgresql://u:@db.example.com/app", "postgresql://db.example.com/app?user=u"] {
+            assert!(PgCheck::parse(none).err().unwrap().contains("no password in that address"), "{none}");
+        }
+    }
+
+    #[test]
+    fn an_own_database_that_asks_for_channel_binding_gets_its_certificate_checked_instead() {
+        for options in ["sslmode=require&channel_binding=require", "channel_binding=require"] {
+            let target = PgTarget::parse(&format!("postgresql://u:p@ep-x.neon.tech/app?{options}")).unwrap();
+            assert!(target.tls == Tls::Verify && target.config.get_channel_binding() == postgres::config::ChannelBinding::Prefer, "{options}");
+        }
+        assert_eq!(PgTarget::parse("postgresql://u:p@ep-x.neon.tech/app?sslmode=require").unwrap().tls, Tls::Require);
     }
 
     /// The time limit covers every step, because a server can stop answering at any of them.
