@@ -733,7 +733,7 @@ fn log_owner(name: &str) -> Option<i64> {
 pub async fn stop_project(state: &AppState, project_id: i64) -> Result<()> {
     let lock = state.project_lock(project_id);
     let _guard = lock.lock().await;
-    let project = state.db.get_project(project_id)?.context("project not found")?;
+    let project = state.db.find_project(project_id)?.context("project not found")?;
     let current = project.current_deploy_id.context("this project has no release running")?;
     let deploy = state.db.get_deploy(current)?.context("live deploy row is missing")?;
     if deploy.status != status::LIVE {
@@ -830,12 +830,6 @@ pub async fn reconcile(state: &AppState) {
     // Listed before anything is deployed again, so it cannot include a release being made.
     let stale = stale_releases(state, &projects);
     let (cleaning, ids) = (state.clone(), projects.iter().map(|p| p.id).collect::<Vec<_>>());
-    tokio::spawn(async move {
-        remove_dirs(stale).await;
-        for id in ids {
-            prune(&cleaning, id, &cleaning.project_lock(id).lock().await).await;
-        }
-    });
     // What to bring back: each project's current release, unless the user stopped it.
     let mut relaunch_these = Vec::new();
     for project in projects {
@@ -871,6 +865,14 @@ pub async fn reconcile(state: &AppState) {
             }
         });
     }
+    // Only now that every app to bring back has its project's lock: clearing out takes the same one, and
+    // a big release directory would keep visitors waiting.
+    tokio::spawn(async move {
+        remove_dirs(stale).await;
+        for id in ids {
+            prune(&cleaning, id, &cleaning.project_lock(id).lock().await).await;
+        }
+    });
     for d in queued {
         append_log(&state.paths.build_log(d.project_id, d.id), "Rhino Serve was restarted; this deploy is in the queue again");
         spawn_deploy(state, d.project_id, d.id);
@@ -1166,12 +1168,16 @@ mod tests {
         stopped_builds: std::sync::Mutex<Vec<i64>>,
         builds_go_on: std::sync::Mutex<bool>,
         user_stays: std::sync::Mutex<bool>,
+        watched: std::sync::Mutex<PathBuf>,
+        /// Whether `watched` existed when an app was started.
+        there_at_start: std::sync::Mutex<Option<bool>>,
     }
 
     #[async_trait::async_trait]
     impl rhinoserve_run::Runner for TroubledRunner {
         async fn start(&self, spec: StartSpec) -> Result<rhinoserve_run::Started> {
             self.limits.lock().unwrap().push(spec.memory_mb);
+            *self.there_at_start.lock().unwrap() = Some(self.watched.lock().unwrap().exists());
             self.dev.start(spec).await
         }
         async fn stop(&self, instance: i64, grace: Duration) {
@@ -1179,6 +1185,10 @@ mod tests {
         }
         async fn is_running(&self, _: i64) -> bool {
             false
+        }
+        async fn running_instances(&self) -> Vec<i64> {
+            tokio::time::sleep(Duration::from_millis(300)).await; // systemd has a lot to do after a restart
+            Vec::new()
         }
         async fn stop_all(&self) {
             self.dev.stop_all().await;
@@ -1371,6 +1381,29 @@ mod tests {
         assert_eq!(deploy_row(&state, d).status, status::FAILED);
         assert!(release.exists(), "the proxy starts only after this, and apps are down until then");
         until("they are gone", || !release.exists()).await;
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_apps_come_first_and_clearing_out_waits() {
+        let runner = std::sync::Arc::new(TroubledRunner::default());
+        let state = crate::state::test_state_with_runner(runner.clone());
+        let p = state.db.create_project("api", "/r", "main").unwrap();
+        let plan = r#"{"stack":"static","install":null,"build":[],"run":{"kind":"static","dir":".","spa":false},"health":null}"#;
+        // One release more than is kept: a power cut came between going live and clearing out.
+        let releases: Vec<PathBuf> = (0..=KEEP_RELEASES)
+            .map(|_| {
+                let d = state.db.create_deploy(p, "main", "test").unwrap();
+                state.db.set_deploy_plan(d, plan).unwrap();
+                state.db.promote_deploy(p, d).unwrap();
+                std::fs::create_dir_all(state.paths.release_dir(p, d)).unwrap();
+                state.paths.release_dir(p, d)
+            })
+            .collect();
+        *runner.watched.lock().unwrap() = releases[0].clone();
+        reconcile(&state).await;
+        until("the app was started", || runner.there_at_start.lock().unwrap().is_some()).await;
+        assert_eq!(*runner.there_at_start.lock().unwrap(), Some(true), "clearing out holds the project's lock, so the app would have waited for it");
+        until("it is cleared out", || !releases[0].exists()).await;
     }
 
     #[tokio::test]

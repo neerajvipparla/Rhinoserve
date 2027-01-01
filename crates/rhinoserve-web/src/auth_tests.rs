@@ -899,7 +899,19 @@ async fn a_project_with_a_damaged_secret_is_cleaned_up_at_the_start_and_can_be_d
     }
 
     let path = format!("/projects/{broken}");
-    assert!(text(owner.get(&path).await).await.contains(&format!("action=\"{path}/delete\"")), "its page has the button");
+    let page = text(owner.get(&path).await).await;
+    assert!(page.contains(&format!("action=\"{path}/delete\"")), "its page has the button");
+    assert!(page.contains("also deletes its branch previews") && !page.contains("/stop"), "nothing of it runs: {page}");
+
+    // It can be stopped as well, which needs none of its secrets.
+    state.db.promote_deploy(broken, interrupted).unwrap();
+    state.proxy.set_upstream(broken, Some(rhinoserve_proxy::Upstream::new(interrupted, 1)), None);
+    assert!(text(owner.get(&path).await).await.contains(&format!("action=\"{path}/stop\"")));
+    assert_eq!(owner.post(&format!("{path}/stop"), "").await.status(), StatusCode::SEE_OTHER);
+    assert!(state.proxy.upstream_of(broken).is_none() && state.db.get_deploy(interrupted).unwrap().unwrap().stopped_on_purpose());
+    let again = owner.post(&format!("{path}/stop"), "").await;
+    assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+    assert!(text(again).await.contains("only a running project can be stopped"));
     let res = owner.post(&format!("{path}/delete"), "").await;
     assert_eq!((res.status(), location(&res)), (StatusCode::SEE_OTHER, "/"));
     assert_eq!(state.db.list_projects().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), [good]);

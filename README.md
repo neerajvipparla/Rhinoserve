@@ -53,7 +53,7 @@ are deleted.
 | To build | Rust 1.85+ |
 | To run | `git`, and `curl` (alert and Doppler delivery shell out to it) |
 | Dev mode (`--dev`) | macOS or Linux. Apps run as plain child processes. |
-| Production mode | Linux with systemd, running as root. Without `--dev`, `serve` refuses to start otherwise. |
+| Production mode | Linux with systemd, running as root. Without `--dev`, `serve` refuses to start otherwise. Builds also need the D-Bus system bus (on Debian and Ubuntu: the `dbus` package); without it, live apps keep running and deploys fail with a message that says so. |
 | Your apps | Their toolchains (`node`, `go`, `cargo`, ...) must be on the system `PATH` |
 
 ## Quickstart (local, dev mode)

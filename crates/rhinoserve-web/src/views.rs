@@ -297,12 +297,7 @@ pub fn project(v: &ProjectPage) -> Markup {
             }
             div.actions {
                 a.btn.outline href=(format!("/projects/{}/logs", p.id)) { (icon("terminal")) "Logs" }
-                @if live.is_some() {
-                    form method="post" action=(format!("/projects/{}/stop", p.id))
-                        onsubmit="return confirm('Stop this project? Its app goes offline until you deploy again.')" {
-                        button.btn.outline type="submit" { (icon("stop")) "Stop" }
-                    }
-                }
+                @if live.is_some() { (stop_project_form(p.id)) }
                 form method="post" action=(format!("/projects/{}/deploy", p.id)) {
                     button.btn type="submit" { (icon("play")) "Deploy " (p.branch) }
                 }
@@ -959,15 +954,29 @@ fn delete_project_form(id: i64) -> Markup {
     }
 }
 
-/// In place of the page of a project that has a secret which cannot be read. Deleting it still works.
-pub fn damaged_project(user: &str, p: &Project, why: &str) -> Markup {
+fn stop_project_form(id: i64) -> Markup {
+    html! {
+        form method="post" action=(format!("/projects/{id}/stop"))
+            onsubmit="return confirm('Stop this project? Its app goes offline until you deploy again.')" {
+            button.btn.outline type="submit" { (icon("stop")) "Stop" }
+        }
+    }
+}
+
+/// In place of the page of a project that has a secret which cannot be read. Stopping and deleting it
+/// still work.
+pub fn damaged_project(user: &str, p: &Project, running: bool, why: &str) -> Markup {
     page(&p.name, Some(user), Nav::None, false, html! {
         div.auth { div.card {
             div.card-header { h1.card-title style="font-size:20px" { (p.name) } p.card-description { "Something stored here is damaged: " (why) "." } }
-            div.card-content { div.row {
-                a.btn.outline href="/" { (icon("back")) "Back to the dashboard" }
-                (delete_project_form(p.id))
-            } }
+            div.card-content {
+                div.row {
+                    a.btn.outline href="/" { (icon("back")) "Back to the dashboard" }
+                    @if running { (stop_project_form(p.id)) }
+                    (delete_project_form(p.id))
+                }
+                @if p.parent_id.is_none() { p.help { "Deleting this project also deletes its branch previews." } }
+            }
         } }
     })
 }

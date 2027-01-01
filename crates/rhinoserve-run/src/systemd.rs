@@ -102,6 +102,19 @@ pub struct SystemdRunner {
     cgroups: std::sync::Mutex<std::collections::HashMap<i64, PathBuf>>,
 }
 
+const BUS: &str = "/run/dbus/system_bus_socket";
+
+/// `systemd-run --wait`, which runs the builds, hears about their end over D-Bus. Nothing else does.
+fn check_bus(socket: &Path) -> Result<()> {
+    if !socket.exists() {
+        bail!(
+            "the D-Bus system bus is not running, and builds need it. Install and start it \
+             (on Debian and Ubuntu: the `dbus` package), then deploy again"
+        );
+    }
+    Ok(())
+}
+
 pub fn unit_name(instance: i64) -> String {
     format!("rhinoserve-{instance}")
 }
@@ -148,12 +161,9 @@ impl SystemdRunner {
                 bail!("`{tool}` was not found on PATH");
             }
         }
-        // `systemd-run --wait`, which runs the builds, hears about their end over D-Bus.
-        if !Path::new("/run/dbus/system_bus_socket").exists() {
-            bail!(
-                "the D-Bus system bus is not running, and builds need it; install and start it \
-                 (on Debian and Ubuntu: the `dbus` package), then start Rhino Serve again"
-            );
+        // Not worth keeping every site offline for: only new versions need it.
+        if let Err(e) = check_bus(Path::new(BUS)) {
+            tracing::warn!("{e}. Until then every deploy that has something to build fails. Apps that are live are not affected");
         }
         if root.to_string_lossy().contains(char::is_whitespace) {
             bail!("the data directory must not contain whitespace when running under systemd");
@@ -424,6 +434,7 @@ fn parse_end(show: &str) -> Option<StepEnd> {
 /// Run a `--wait` unit to its end. When this returns, systemd has ended everything the unit
 /// started. Dropping it leaves the unit running.
 async fn run_to_end(name: &str, args: &[String], timeout: Duration) -> Result<StepEnd> {
+    check_bus(Path::new(BUS))?;
     let unit = format!("{name}.service");
     let mut tries = 0;
     let out = loop {
@@ -886,6 +897,16 @@ mod tests {
         let unlimited = build_args(&BuildStep { timeout: Duration::from_millis(3), ..step("x") }, &sandbox(), Path::new("/e"), None);
         assert!(!unlimited.iter().any(|a| a.starts_with("Memory")));
         assert!(unlimited.contains(&"TimeoutStartSec=1".to_string()), "0 would switch the time limit off");
+    }
+
+    #[test]
+    fn a_build_without_d_bus_says_what_to_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("system_bus_socket");
+        let why = check_bus(&socket).unwrap_err().to_string();
+        assert!(why.contains("the D-Bus system bus is not running") && why.contains("`dbus` package"), "{why}");
+        std::fs::write(&socket, "").unwrap();
+        check_bus(&socket).unwrap();
     }
 
     #[test]

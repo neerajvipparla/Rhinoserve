@@ -427,7 +427,7 @@ impl Db {
                 names(&bad)
             ),
             // Left as it is, the next value to be damaged would stop the start.
-            KeyFit::Unsure => notes.push(format!("the mark that shows which key belongs here was damaged. {} reads everything else, so the mark was written again", path.display())),
+            KeyFit::Unsure => notes.push(format!("the mark that shows which key belongs here is damaged, or from another server. {} reads everything else, so the mark was written again", path.display())),
             _ if !bad.is_empty() => notes.push(format!(
                 "{} stored secret(s) cannot be read, though others can: {}. They are damaged, or encrypted with another key. They were left as they are, and what needs them fails until this is solved. `rhinoserve key clear-unreadable` says how",
                 bad.len(),
@@ -1061,7 +1061,7 @@ mod tests {
             db.with(|c| Ok(c.execute("UPDATE settings SET value = ?2 WHERE key = ?1", params![KEY_CHECK, damaged])?)).unwrap();
             let before = others(&db);
             let (open, notes) = db.clone().unlock(&key).unwrap();
-            assert_eq!(notes.iter().filter(|n| n.contains("the mark was written again")).count(), said, "{notes:?}");
+            assert_eq!(notes.iter().filter(|n| n.contains("is damaged, or from another server") && n.contains("the mark was written again")).count(), said, "{notes:?}");
             assert_eq!(open.get_setting(KEY_CHECK).unwrap().as_deref(), Some("ok"));
             assert_eq!(others(&db), before);
             assert!(db.clone().unlock(&key).unwrap().1.is_empty(), "and that is the end of it");

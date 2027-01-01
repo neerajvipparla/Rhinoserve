@@ -778,7 +778,7 @@ async fn project_page(
 ) -> Res {
     let p = state.db.find_project(id)?.ok_or(AppError::NotFound)?;
     if let Some(why) = &p.unreadable {
-        return Ok(html_status(StatusCode::INTERNAL_SERVER_ERROR, views::damaged_project(&user.username, &p, why)));
+        return Ok(html_status(StatusCode::INTERNAL_SERVER_ERROR, views::damaged_project(&user.username, &p, state.proxy.upstream_of(id).is_some(), why)));
     }
     let hours = q.routes.filter(|h| ROUTE_WINDOWS.contains(h)).unwrap_or(24);
     Ok(html(render_project_in(&state, &user, &p, &headers, None, None, hours)?))
@@ -1146,13 +1146,14 @@ async fn stop_project(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Res {
-    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    let p = state.db.find_project(id)?.ok_or(AppError::NotFound)?;
     match deploy::stop_project(&state, id).await {
         Ok(()) => {
             let kind = if p.parent_id.is_some() { "preview.stop" } else { "project.stop" };
             state.audit(&user.username, &ip, kind, &p.name, "");
             Ok(Redirect::to(&format!("/projects/{id}")).into_response())
         }
+        Err(e) if p.unreadable.is_some() => Ok(html_status(StatusCode::BAD_REQUEST, views::error_page(Some(&user.username), 400, &format!("{e:#}.")))),
         Err(e) => Ok(html_status(
             StatusCode::BAD_REQUEST,
             render_project(&state, &user, &p, &headers, Some(&format!("{e:#}")))?,

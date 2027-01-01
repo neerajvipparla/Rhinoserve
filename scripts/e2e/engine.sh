@@ -219,8 +219,25 @@ clean_machine
 echo "a machine without D-Bus"
 no_dbus() { timeout 20 unshare --mount sh -c 'mount -t tmpfs none /run/dbus && exec "$@"' sh "$@" 2>&1 || true; }
 check "(precondition) systemd-run cannot wait for a unit there" has 'Failed to connect' <<<"$(no_dbus systemd-run --wait --quiet true)"
-check "the server does not start there, and says what is missing" has 'the D-Bus system bus is not running' \
-  <<<"$(no_dbus "$BIN" --data-dir "$WORK/no-dbus" serve --bind "127.0.0.1:$PORT" --no-repos-dir)"
+# Its server starts, so that live apps stay up, and only a build fails.
+mkdir "$WORK/no-dbus-app" && git -C "$WORK/no-dbus-app" init -q -b main
+printf '[app]\nstart = "sleep 1"\n[build]\ncommands = ["true"]\n' >"$WORK/no-dbus-app/rhinoserve.toml"
+git -C "$WORK/no-dbus-app" add -A && git -C "$WORK/no-dbus-app" -c user.name=t -c user.email=t@t commit -q -m x
+NO_DBUS=/srv/rhinoserve-e2e-no-dbus; rm -rf "$NO_DBUS"
+printf 'password123' | "$BIN" --data-dir "$NO_DBUS" init --username admin --password-stdin >/dev/null
+unshare --mount sh -c 'mount -t tmpfs none /run/dbus && exec "$@"' sh \
+  "$BIN" --data-dir "$NO_DBUS" serve --bind "127.0.0.1:$PORT" --poll-interval 0 --no-repos-dir >"$WORK/no-dbus.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 100); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+check "the server starts there, with a warning" has 'the D-Bus system bus is not running' <"$WORK/no-dbus.log"
+curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/login"
+curl -s -b "$JAR" -o /dev/null -d "name=app&repo_url=$WORK/no-dbus-app&branch=main" "$BASE/projects"
+post "$BASE/projects/1/deploy" >/dev/null
+for _ in $(seq 1 100); do [ "$(api /api/v1/deploys/1 | json 'd["status"]')" != failed ] || break; sleep 0.1; done
+check "a build there fails, and says what to install" has 'Install and start it (on Debian and Ubuntu: the `dbus` package), then deploy again' <<<"$(api /api/v1/deploys/1)"
+post "$BASE/projects/1/delete" >/dev/null
+stop_server TERM
+rm -rf "$NO_DBUS"
 
 sign_up "$DATA"
 
