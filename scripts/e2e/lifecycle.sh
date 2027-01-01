@@ -67,7 +67,7 @@ for row in sqlite3.connect(sys.argv[1], timeout=10).execute(sys.argv[2]): print(
 PY
 }
 start_server() {
-  RHINOSERVE_BEFORE_DEPLOY_TIMEOUT_SECS=5 "$BIN" --data-dir "$DATA" serve --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --poll-interval 0 --no-repos-dir >>"$WORK/server.log" 2>&1 &
+  RHINOSERVE_BEFORE_DEPLOY_TIMEOUT_SECS=5 RHINOSERVE_BUILD_MEMORY_MB=300 "$BIN" --data-dir "$DATA" serve --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --poll-interval 0 --no-repos-dir >>"$WORK/server.log" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 100); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && return; sleep 0.1; done
   fail "the server did not start"
@@ -279,6 +279,12 @@ a = "exec python3 -c 'import time; b = bytearray(50 << 20); [b.__setitem__(i, 1)
 TOML
 H=$(create hog)
 post --data-urlencode "env=BALLAST_MB=45" -d "memory=160&branch=main" "$BASE/projects/$H/settings" >/dev/null
+# As if it had been measured two hours ago, or "will it fit" would only guess.
+python3 - "$DATA/rhinoserve.db" "$H" <<'PY'
+import sqlite3, sys, time
+with sqlite3.connect(sys.argv[1], timeout=10) as db:
+    db.execute("INSERT INTO metrics_1m (scope, ts, mem_bytes) VALUES (?, ?, ?)", ("p:" + sys.argv[2], int(time.time()) - 7200, 100 << 20))
+PY
 D7=$(deploy "$H"); goes_live "$D7"
 check "app and worker fit under it" soon eval 'has full <"'"$DATA/projects/$H/logs/worker-$D7-a.log"'"'
 check "the limit is the project's" [ "$(slice_max "$H")" = $((160 * MB)) ]
@@ -298,6 +304,9 @@ between() { echo "    $(($2 / MB)) MB, expected $1 to $3"; [ "$2" -ge $(($1 * MB
 check "the memory of the server is the kernel's number" [ "$(api /api/v1/server | json "d['memory']['total']//1024")" = "$(awk '$1=="MemTotal:"{print $2}' /proc/meminfo)" ]
 check "app and worker count together, against the limit they share" between 95 "$(fit "$H" memory_now)" 145
 check "with the limit they have" [ "$(fit "$H" memory_limit)" = $((160 * MB)) ]
+for _ in $(seq 1 70); do [ "$(fit "$H" measured_secs)" -ge 3600 ] && break; sleep 1; done # it is read once a minute
+WHY=$(fit "$H" deploy); echo "    $WHY"
+check "only the app runs twice during a deploy, not its worker" between 35 "$(($(sed -nE 's/.*next to the old one\. It needs about ([0-9]+) MB.*/\1/p' <<<"$WHY") * MB))" 85
 NOW=$(fit "$H" memory_now)
 inside hog 'dd if=/dev/zero of=big bs=1M count=100 conv=fsync 2>&1' >/dev/null
 CACHED=$(cat "/sys/fs/cgroup/rhinoserve.slice/rhinoserve-$H.slice/memory.current")
@@ -307,8 +316,21 @@ check "files that are only kept in memory are not counted" between $((NOW / MB -
 inside hog 'rm big' >/dev/null
 check "an app that has been up for minutes has a highest use" between 5 "$(fit "$S" memory_highest | sed 's/None/0/')" 200
 printf '[build]\ncommands = ["python3 fill.py"]\n' >>"$WORK/hog/rhinoserve.toml"
+cat >"$WORK/hog/fill.py" <<'PY'
+import time
+held = []
+for _ in range(900): held.append(b"x" * (1 << 20)); time.sleep(0.005) # more than a build may use, with swap too
+PY
+commit hog
+DO=$(deploy "$H")
+check "a build that needs more than it may use fails" fails "$DO"
+says "with the reason" "$DO" 'ran out of memory. Either it reached the 300 MB'
+check "how much it had is known" between 200 "$(fit "$H" build_ran_out | sed 's/None/0/')" 620
+check "so the next one is not expected to fit" has "'fits': 'no', 'about': 'build', 'why': 'The last build seems to have run out of memory" <<<"$(fit "$H" deploy)"
 echo 'import time; b = bytearray(150 << 20); [b.__setitem__(i, 1) for i in range(0, len(b), 4096)]; time.sleep(2)' >"$WORK/hog/fill.py"; commit hog
 DB=$(deploy "$H"); goes_live "$DB"
+check "its log says so, and it goes on" has 'this may not fit on the server. The last build seems to have run out of memory' <<<"$(build_log "$H" "$DB")"
+check "once a build got to its end, that is forgotten" [ "$(fit "$H" build_ran_out)" = None ]
 check "what a build needed is known" between 150 "$(fit "$H" build_highest | sed 's/None/0/')" 200
 
 # Each of them stays below the limit by itself, even with swap. Together they do not.

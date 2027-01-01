@@ -611,9 +611,15 @@ Where the code differs from, or narrows, the design above:
     and the new release next to the old one. A new or stopped app is checked against what is left with
     every running app at its highest of 7 days. Both also against the disk. "Yes" leaves a tenth of the
     memory to the system. "Tight" goes into that tenth, or needs swap (at most half of the memory
-    counts), or depends on a guess. "No" is the rest, and the only one that warns. The needs of a build
-    are sampled four times a second and kept as the metrics scope `b:<project>`. Folders are measured
-    with `du` in the background, a project at a time, once a day and after each deploy.
+    counts), or depends on a guess. "No" is the rest, and the only one that warns. During a deploy only
+    the app runs twice, so what its workers and jobs use is left out there. What was measured includes
+    swap, so it can be up to twice a limit, which holds for memory and swap separately. The needs of a
+    build are sampled four times a second and kept as the metrics scope `b:<project>`, the newest for as
+    long as the project exists. If a build runs out of memory, what it had goes to `o:<project>`, and the
+    answer is "No" until a build gets to its end. What a preview was not measured for is taken from its
+    project. Folders are measured with `du` in the background, a project at a time, once a day and after
+    each deploy. The highest numbers are read at most once a minute, everything else for every answer.
+    The log of a deploy does not name other projects.
   - **Dev-mode caveat:** on Linux, `ps` reports CPU time to whole seconds, so dev-mode CPU there is
     coarse; systemd mode is exact.
   - **Request metrics:** the proxy counts every request it handles, per project, with lock-free
