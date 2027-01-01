@@ -45,29 +45,16 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         .await
         .with_context(|| format!("binding {bind}"))?;
     tracing::info!("dashboard listening on http://{bind}");
-    if let Some(host) = &state.opts.dashboard_host {
+    for host in https::dashboard_hosts(&state) {
         let port = dashboard.local_addr()?.port();
         state.proxy.set_upstream(DASHBOARD, Some(Upstream::new(0, port)), None);
         tracing::info!("dashboard also served through the proxy on host {host}");
     }
-    // Where the proxy listens: loopback if HTTPS through Caddy is on (Caddy has the public ports),
-    // otherwise `--proxy-bind`. It can move later, without a restart.
     if state.opts.trust_local_proxy {
         state.proxy.trust_local_forwarding(true);
     }
-    let https_on = https::Settings::load(&state.db).enabled;
-    if let Some(addr) = https::startup_proxy_addr(&state)
-        && let Err(e) = state.proxy_ctl.bind(state.proxy.clone(), Some(addr)).await {
-            match state.opts.proxy_bind.filter(|_| https_on) {
-                // HTTPS was on but its loopback port is taken: serve on --proxy-bind rather than not at all.
-                Some(fallback) => {
-                    tracing::error!("{e:#}; falling back to {fallback}");
-                    state.proxy_ctl.bind(state.proxy.clone(), Some(fallback)).await.with_context(|| format!("binding proxy on {fallback}"))?;
-                }
-                None => return Err(e.context(format!("binding proxy on {addr}"))),
-            }
-        }
-    https::startup(&state).await;
+    // The proxy can move later, without a restart, when HTTPS is turned on or off.
+    https::startup(&state).await?;
 
     // Projects with a fixed public port get their listeners now (failures are logged and shown on
     // the project page; they never stop rhinoserve from starting).

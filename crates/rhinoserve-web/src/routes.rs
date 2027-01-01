@@ -95,6 +95,7 @@ pub fn router(state: AppState) -> Router {
         .route("/https", get(crate::https_ui::page_get))
         .route("/https/enable", post(crate::https_ui::enable))
         .route("/https/disable", post(crate::https_ui::disable))
+        .route("/https/dashboard", post(crate::https_ui::dashboard))
         .route("/https/check", post(crate::https_ui::check))
         .route("/api/v1/https", get(crate::https_ui::api_status))
         .route("/alerts/settings", post(save_alert_settings))
@@ -1059,7 +1060,8 @@ async fn save_domains(
     if let Ok(domains) = &mut parsed {
         domains.sort();
         domains.dedup();
-        if let Some(clash) = domains.iter().find(|d| Some(*d) == state.opts.dashboard_host.as_ref()) {
+        let own = crate::https::dashboard_hosts(&state);
+        if let Some(clash) = domains.iter().find(|d| own.contains(d)) {
             parsed = Err(format!("`{clash}` is the dashboard's own hostname"));
         }
     }

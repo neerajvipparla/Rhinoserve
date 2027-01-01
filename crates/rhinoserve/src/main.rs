@@ -73,8 +73,9 @@ enum Command {
         /// rhinoserve's dashboard address (`serve --bind`); Caddy asks it which domains are valid.
         #[arg(long, default_value = "127.0.0.1:8080")]
         dashboard: String,
-        /// rhinoserve's proxy address (`serve --proxy-bind`); Caddy forwards requests here.
-        #[arg(long, default_value = "127.0.0.1:8081")]
+        /// rhinoserve's proxy address (`serve --proxy-bind`); Caddy forwards requests here. Use a port
+        /// below 1024: any program on this machine can take a higher one while rhinoserve restarts.
+        #[arg(long, default_value = "127.0.0.1:480")]
         upstream: String,
         /// Contact address for Let's Encrypt expiry notices.
         #[arg(long)]

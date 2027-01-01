@@ -2,9 +2,9 @@
 //!
 //! "Turn on HTTPS" does, in order, what used to be done by hand:
 //!
-//! 1. gets a Caddy binary (downloaded from Caddy's GitHub release and checked against the
-//!    release's published SHA-512, unless one is already there),
-//! 2. writes the Caddyfile (`crate::caddy`), validates it,
+//! 1. gets a Caddy binary (downloaded from Caddy's GitHub release and checked against the SHA-512
+//!    built in here, unless one is already there),
+//! 2. builds the Caddyfile (`crate::caddy`) and has Caddy validate it,
 //! 3. moves rhinoserve's own proxy off the public ports to `127.0.0.1:<internal port>`, so Caddy can
 //!    have 80 and 443, and starts trusting the forwarding headers Caddy sends (loopback only),
 //! 4. starts Caddy as its own service and waits until it answers,
@@ -18,12 +18,15 @@
 //! recording fake in unit tests.
 
 use crate::caddy::{self, CaddyOptions};
+use crate::domaincheck::{self, Level, Outcome};
 use crate::state::AppState;
 use anyhow::{Context, Result, anyhow, bail};
-use rhinoserve_proxy::Proxy;
+use rhinoserve_proxy::{DASHBOARD, Proxy, Upstream};
 use rhinoserve_run::exec::append_log;
 use sha2::{Digest, Sha512};
-use std::net::SocketAddr;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,8 +39,24 @@ use tokio::task::JoinHandle;
 
 /// The Caddy release rhinoserve downloads. This is the version the integration tests run against.
 pub const CADDY_VERSION: &str = "2.10.0";
-/// Where rhinoserve's own proxy listens while Caddy fronts it.
-pub const INTERNAL_PROXY_PORT: u16 = 8081;
+/// The SHA-512 of that release's Linux archives, by architecture. Built in rather than fetched next
+/// to the archive, where whoever replaced one could replace the other. Change them together with
+/// the version, from `caddy_<version>_checksums.txt` on Caddy's release page.
+const CADDY_SHA512: [(&str, &str); 2] = [
+    ("amd64", "626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9"),
+    ("arm64", "6d100bfd609e8cfe6a51afe1b86066ac68f53ac56670c74a7d7537d93c643aa7f0e82b9f3083218eee1d369a427bfcdafcb445c7a730f9fc0ddf546401d95484"),
+];
+/// Where Rhino Serve's own proxy listens (on loopback) while Caddy fronts it. Every site's requests
+/// arrive here, the dashboard's sign-ins included, so it must be a port below 1024: a hosted app
+/// could take a higher one while Rhino Serve restarts, and would get them all. Below 512 as well,
+/// because NFS and other RPC programs pick ports from 512 to 1023 at random.
+const INTERNAL_PROXY_PORT: u16 = 480;
+/// `--dev` runs without root, which a port below 1024 needs.
+const DEV_INTERNAL_PROXY_PORT: u16 = 8081;
+
+pub fn internal_port(dev: bool) -> u16 {
+    if dev { DEV_INTERNAL_PROXY_PORT } else { INTERNAL_PROXY_PORT }
+}
 
 // ---- what the owner chose ----
 
@@ -88,24 +107,30 @@ pub struct Settings {
 const K_ENABLED: &str = "https.enabled";
 const K_MODE: &str = "https.mode";
 const K_EMAIL: &str = "https.email";
+/// The name the dashboard was given with [`start_dashboard`] (empty: none).
+const K_DASHBOARD: &str = "https.dashboard_host";
 /// The last Cloudflare ranges that were downloaded, kept for when Cloudflare cannot be reached.
 const K_CF_RANGES: &str = "https.cf_ranges";
 
 impl Settings {
     pub fn load(db: &rhinoserve_core::db::Db) -> Settings {
-        let get = |k: &str| db.get_setting(k).ok().flatten();
-        Settings {
-            enabled: get(K_ENABLED).as_deref() == Some("1"),
-            mode: get(K_MODE).as_deref().and_then(Mode::parse).unwrap_or(Mode::LetsEncrypt),
-            email: get(K_EMAIL).filter(|e| !e.is_empty()),
-        }
+        Self::try_load(db).unwrap_or(Settings { enabled: false, mode: Mode::LetsEncrypt, email: None })
+    }
+
+    /// Like [`load`](Self::load), for when "off" and "the database did not answer" must not be confused.
+    fn try_load(db: &rhinoserve_core::db::Db) -> Result<Settings> {
+        Ok(Settings {
+            enabled: db.get_setting(K_ENABLED)?.as_deref() == Some("1"),
+            mode: db.get_setting(K_MODE)?.as_deref().and_then(Mode::parse).unwrap_or(Mode::LetsEncrypt),
+            email: db.get_setting(K_EMAIL)?.filter(|e| !e.is_empty()),
+        })
     }
 
     pub fn save(&self, db: &rhinoserve_core::db::Db) -> Result<()> {
-        db.set_setting(K_ENABLED, if self.enabled { "1" } else { "0" })?;
         db.set_setting(K_MODE, self.mode.as_str())?;
         db.set_setting(K_EMAIL, self.email.as_deref().unwrap_or(""))?;
-        Ok(())
+        // Last, so that a save that fails halfway has not turned anything on or off.
+        db.set_setting(K_ENABLED, if self.enabled { "1" } else { "0" })
     }
 }
 
@@ -149,7 +174,7 @@ impl Log {
 
 // ---- Caddy download and unit file: pure helpers ----
 
-/// `x86_64` -> `amd64`, `aarch64` -> `arm64`: the names Caddy's releases use.
+/// The names Caddy's releases use (`x86_64` -> `amd64`), for the machines there is a checksum for.
 pub fn release_arch(uname_m: &str) -> Option<&'static str> {
     match uname_m.trim() {
         "x86_64" | "amd64" => Some("amd64"),
@@ -158,20 +183,10 @@ pub fn release_arch(uname_m: &str) -> Option<&'static str> {
     }
 }
 
-/// (tarball URL, checksums URL, tarball file name) for a Linux release.
-pub fn release_urls(version: &str, arch: &str) -> (String, String, String) {
-    let file = format!("caddy_{version}_linux_{arch}.tar.gz");
-    let base = format!("https://github.com/caddyserver/caddy/releases/download/v{version}");
-    (format!("{base}/{file}"), format!("{base}/caddy_{version}_checksums.txt"), file)
-}
-
-/// The SHA-512 listed for `file` in a `<hash>  <file>` checksums text.
-pub fn find_checksum(text: &str, file: &str) -> Option<String> {
-    text.lines().find_map(|l| {
-        let (hash, name) = l.split_once(char::is_whitespace)?;
-        (name.trim().trim_start_matches('*') == file && hash.len() == 128 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| hash.to_ascii_lowercase())
-    })
+/// (URL, expected SHA-512) of the pinned release's archive.
+fn release(arch: &str) -> Option<(String, &'static str)> {
+    let (_, sha512) = CADDY_SHA512.iter().find(|(a, _)| *a == arch)?;
+    Some((format!("https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"), sha512))
 }
 
 pub fn sha512_hex(bytes: &[u8]) -> String {
@@ -185,19 +200,29 @@ pub fn parse_caddy_version(out: &str) -> Option<(u32, u32, u32)> {
     Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
 }
 
+const SYSTEMD_BIN_DIR: &str = "/opt/rhinoserve";
 const SYSTEMD_BIN: &str = "/opt/rhinoserve/caddy";
+const SYSTEMD_ETC: &str = "/etc/rhinoserve";
 const SYSTEMD_CONFIG_DIR: &str = "/etc/rhinoserve/caddy";
+const SYSTEMD_CONFIG: &str = "/etc/rhinoserve/caddy/Caddyfile";
 const SYSTEMD_UNIT: &str = "/etc/systemd/system/rhinoserve-caddy.service";
 const SYSTEMD_NAME: &str = "rhinoserve-caddy";
+/// In the unit's `RuntimeDirectory`, which only Caddy's own user (and root) can enter.
+const SYSTEMD_SOCKET: &str = "/run/rhinoserve-caddy/admin.sock";
 
 /// The service that runs Caddy. A throw-away user, no privileges but binding low ports, its own
-/// state directory for certificates, and a read-only view of the rest of the system.
+/// state directory for certificates and runtime directory for the control socket, and a read-only
+/// view of the rest of the system. No start limit: `RestartSec` already spaces out automatic
+/// restarts, so the limit would only refuse the start someone asks for after fixing a problem.
+/// Unlike apps, Caddy may talk to 169.254.169.254: on Google and Oracle Cloud that is also the DNS
+/// server, and without DNS there are no certificates.
 pub fn unit_file(bin: &str, caddyfile: &str) -> String {
     format!(
         "[Unit]\n\
-         Description=Caddy, HTTPS in front of rhinoserve (managed by rhinoserve; do not edit)\n\
+         Description=Caddy, HTTPS in front of Rhino Serve (managed by Rhino Serve; do not edit)\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         StartLimitIntervalSec=0\n\
          \n\
          [Service]\n\
          Type=exec\n\
@@ -205,6 +230,9 @@ pub fn unit_file(bin: &str, caddyfile: &str) -> String {
          ExecReload={bin} reload --config {caddyfile} --adapter caddyfile --force\n\
          DynamicUser=yes\n\
          StateDirectory=rhinoserve-caddy\n\
+         StateDirectoryMode=0700\n\
+         RuntimeDirectory=rhinoserve-caddy\n\
+         RuntimeDirectoryMode=0700\n\
          Environment=HOME=/var/lib/rhinoserve-caddy XDG_DATA_HOME=/var/lib/rhinoserve-caddy XDG_CONFIG_HOME=/var/lib/rhinoserve-caddy/config\n\
          AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
          CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n\
@@ -212,6 +240,24 @@ pub fn unit_file(bin: &str, caddyfile: &str) -> String {
          ProtectSystem=strict\n\
          ProtectHome=yes\n\
          PrivateTmp=yes\n\
+         PrivateDevices=yes\n\
+         ProtectProc=invisible\n\
+         ProtectKernelModules=yes\n\
+         ProtectKernelTunables=yes\n\
+         ProtectKernelLogs=yes\n\
+         ProtectControlGroups=yes\n\
+         ProtectClock=yes\n\
+         ProtectHostname=yes\n\
+         RestrictSUIDSGID=yes\n\
+         RestrictRealtime=yes\n\
+         RestrictNamespaces=yes\n\
+         LockPersonality=yes\n\
+         MemoryDenyWriteExecute=yes\n\
+         RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n\
+         SystemCallArchitectures=native\n\
+         SystemCallFilter=@system-service\n\
+         SystemCallErrorNumber=EPERM\n\
+         UMask=0077\n\
          LimitNOFILE=1048576\n\
          Restart=on-failure\n\
          RestartSec=3\n\
@@ -219,6 +265,47 @@ pub fn unit_file(bin: &str, caddyfile: &str) -> String {
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
+}
+
+// ---- files Caddy's own user has to reach ----
+
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).with_context(|| format!("setting permissions on {}", path.display()))
+}
+
+/// Create `dir` if needed and let other users pass through it, but not list it: rhinoserve runs with
+/// umask 077, so a folder it makes is closed to everyone but root, Caddy's own user included.
+/// Opening a folder uncovers what is in it. Something readable that was only private because the
+/// folder was closed (a database URL someone put in `/etc/rhinoserve`) is made private first.
+fn let_through(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+    if mode & 0o001 == 0 {
+        let could_enter = if mode & 0o010 == 0 { 0o700 } else { 0o770 };
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if !meta.is_symlink() {
+                set_mode(&entry.path(), meta.permissions().mode() & could_enter)?;
+            }
+        }
+    }
+    set_mode(dir, (mode | 0o011) & !0o022)
+}
+
+/// Write a file every user may read (so: nothing secret), whatever the umask or its old permissions.
+fn write_public(path: &Path, text: &str) -> Result<()> {
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    set_mode(path, 0o644)
+}
+
+/// An empty folder only root can enter, at a fixed place inside a folder only root can write to (so
+/// nobody else can have put it there first, unlike in `/tmp`). Anything left from before goes.
+fn fresh_private_dir(dir: &Path) -> Result<()> {
+    if dir.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(dir).with_context(|| format!("clearing {}", dir.display()))?;
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))
 }
 
 // ---- where Caddy runs ----
@@ -249,6 +336,14 @@ pub struct FakeHost {
     pub fail_apply: AtomicBool,
     pub running: AtomicBool,
     pub ports: (u16, u16),
+    /// Another program grabs this address the moment Caddy stops.
+    pub thief: Mutex<Option<SocketAddr>>,
+    pub stolen: Mutex<Option<std::net::TcpListener>>,
+    pub no_dns: AtomicBool,
+    pub no_certificate: AtomicBool,
+    pub fail_stop: AtomicBool,
+    /// The public port, held by this Caddy until it is stopped.
+    pub holds: Mutex<Option<std::net::TcpListener>>,
 }
 
 pub enum Host {
@@ -267,14 +362,29 @@ async fn run(cmd: &mut Command) -> Result<(bool, String)> {
     Ok((out.status.success(), text))
 }
 
+/// What `systemctl <question> <unit>` answers: `is-active` or `is-enabled`, for example.
+async fn systemctl(question: &str, unit: &str) -> String {
+    run(Command::new("systemctl").args([question, unit])).await.map(|(_, out)| out.trim().to_string()).unwrap_or_default()
+}
+
+/// Why a Caddy someone set up by hand (`caddy.service`) is in the way, if it is. It is not ours to
+/// replace, and only one of the two can have ports 80 and 443, also after the next reboot.
+fn other_caddy(active: bool, enabled: bool) -> Option<String> {
+    let what = match (active, enabled) {
+        (true, _) => "is already running here",
+        (false, true) => "is not running now, but starts again when this server does and would take ports 80 and 443",
+        (false, false) => return None,
+    };
+    Some(format!(
+        "A Caddy service (caddy.service), set up outside Rhino Serve, {what}. Rhino Serve will not touch it. \
+         To use Rhino Serve's HTTPS instead, run `sudo systemctl disable --now caddy` and come back. \
+         To keep that Caddy, use `rhinoserve caddy-config` to generate a Caddyfile for it."
+    ))
+}
+
 async fn caddy_version(bin: &Path) -> Option<String> {
     let (ok, out) = run(Command::new(bin).arg("version")).await.ok()?;
     (ok && parse_caddy_version(&out).is_some()).then(|| out.split_whitespace().next().unwrap_or("").to_string())
-}
-
-/// Is `port` free to listen on (on every address)?
-pub fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
 }
 
 /// Who is listening on `port`, as far as `ss` can tell (Linux).
@@ -287,6 +397,16 @@ async fn port_owner(port: u16) -> Option<String> {
         let start = l.find("((\"")? + 3;
         Some(l[start..].split('"').next()?.to_string())
     })
+}
+
+/// Caddy needs `port` on every address: make sure nothing holds it, or say who does.
+async fn must_be_free(port: u16) -> Result<()> {
+    let Err(e) = listen(SocketAddr::from(([0, 0, 0, 0], port))).await else { return Ok(()) };
+    if e.kind() != std::io::ErrorKind::AddrInUse {
+        bail!("port {port} cannot be used: {e}");
+    }
+    let owner = port_owner(port).await.map_or(String::new(), |o| format!(" by `{o}`"));
+    bail!("port {port} is already in use{owner}. Stop that program (or free the port), then try again")
 }
 
 impl Host {
@@ -323,10 +443,11 @@ impl Host {
             o.http_port = Some(http);
             o.https_port = Some(https);
         }
-        if matches!(self, Host::Child(_)) {
-            // A laptop: never touch the trust store, and restart rather than reload.
-            o.skip_install_trust = true;
-            o.admin_off = true;
+        // Caddy offers to add its private CA to the system's trusted ones. On a laptop that is not
+        // ours to touch, and as a service it has no permission to.
+        o.skip_install_trust = true;
+        if matches!(self, Host::Systemd) {
+            o.admin_socket = Some(SYSTEMD_SOCKET.into());
         }
     }
 
@@ -340,20 +461,14 @@ impl Host {
                 }
                 let root = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0).unwrap_or(false);
                 if !root {
-                    s.blocker = Some("rhinoserve must run as root (as it does on a real server) to manage Caddy.".into());
+                    s.blocker = Some("Rhino Serve must run as root (as it does on a real server) to manage Caddy.".into());
                 } else if !Path::new("/run/systemd/system").is_dir() {
                     s.blocker = Some("systemd is not running on this machine.".into());
                 }
                 s.installed = caddy_version(Path::new(SYSTEMD_BIN)).await;
-                s.running = run(Command::new("systemctl").args(["is-active", "--quiet", SYSTEMD_NAME])).await.is_ok_and(|(ok, _)| ok);
-                // A Caddy someone set up by hand is not ours to replace.
-                let other = run(Command::new("systemctl").args(["is-active", "--quiet", "caddy"])).await.is_ok_and(|(ok, _)| ok);
-                if other && s.blocker.is_none() && !s.running {
-                    s.blocker = Some(
-                        "A Caddy service (caddy.service) is already running here, set up outside rhinoserve. rhinoserve will not touch it. \
-                         Use `rhinoserve caddy-config` to generate a Caddyfile for it, or stop it first and come back."
-                            .into(),
-                    );
+                s.running = systemctl("is-active", SYSTEMD_NAME).await == "active";
+                if s.blocker.is_none() && !s.running {
+                    s.blocker = other_caddy(systemctl("is-active", "caddy").await == "active", systemctl("is-enabled", "caddy").await == "enabled");
                 }
                 s.can_manage = s.blocker.is_none();
                 s
@@ -400,19 +515,26 @@ impl Host {
     /// Check that Caddy accepts this configuration, before anything is changed.
     pub async fn validate(&self, caddyfile: &str, log: &Log) -> Result<()> {
         let (bin, dir) = match self {
-            Host::Systemd => (PathBuf::from(SYSTEMD_BIN), std::env::temp_dir()),
-            Host::Child(c) => (c.bin.clone(), c.dir.clone()),
+            Host::Systemd => (PathBuf::from(SYSTEMD_BIN), Path::new(SYSTEMD_BIN_DIR).join("check")),
+            Host::Child(c) => (c.bin.clone(), c.dir.join("check")),
             #[cfg(test)]
             Host::Fake(f) => {
                 f.calls.lock().unwrap().push("validate".into());
                 return Ok(());
             }
         };
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!("Caddyfile.check-{}", std::process::id()));
-        std::fs::write(&tmp, caddyfile)?;
-        let result = run(Command::new(&bin).args(["validate", "--adapter", "caddyfile", "--config"]).arg(&tmp)).await;
-        let _ = std::fs::remove_file(&tmp);
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        fresh_private_dir(&dir)?;
+        let result = async {
+            let config = dir.join("Caddyfile");
+            std::fs::write(&config, caddyfile)?;
+            // Checking a configuration makes Caddy create its private CA: here, not in root's home.
+            run(Command::new(&bin).args(["validate", "--adapter", "caddyfile", "--config"]).arg(&config).env("HOME", &dir).env("XDG_DATA_HOME", &dir).env("XDG_CONFIG_HOME", &dir)).await
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
         let (ok, out) = result?;
         if !ok {
             bail!("Caddy rejected the configuration: {}", out.lines().last().unwrap_or("").trim());
@@ -425,10 +547,15 @@ impl Host {
     pub async fn apply(&self, caddyfile: &str, log: &Log) -> Result<()> {
         match self {
             Host::Systemd => {
-                std::fs::create_dir_all(SYSTEMD_CONFIG_DIR)?;
-                let cfg = format!("{SYSTEMD_CONFIG_DIR}/Caddyfile");
-                std::fs::write(&cfg, caddyfile)?;
-                std::fs::write(SYSTEMD_UNIT, unit_file(SYSTEMD_BIN, &cfg))?;
+                // Every time, not only the first: this also repairs what an older version left closed.
+                for dir in [SYSTEMD_BIN_DIR, SYSTEMD_ETC, SYSTEMD_CONFIG_DIR] {
+                    let_through(Path::new(dir))?;
+                }
+                set_mode(Path::new(SYSTEMD_BIN), 0o755)?;
+                write_public(Path::new(SYSTEMD_CONFIG), caddyfile)?;
+                let unit = unit_file(SYSTEMD_BIN, SYSTEMD_CONFIG);
+                let same_unit = std::fs::read_to_string(SYSTEMD_UNIT).is_ok_and(|old| old == unit);
+                write_public(Path::new(SYSTEMD_UNIT), &unit)?;
                 for args in [vec!["daemon-reload"], vec!["enable", SYSTEMD_NAME]] {
                     let (ok, out) = run(Command::new("systemctl").args(&args)).await?;
                     if !ok {
@@ -436,7 +563,13 @@ impl Host {
                     }
                 }
                 let active = run(Command::new("systemctl").args(["is-active", "--quiet", SYSTEMD_NAME])).await?.0;
-                let verb = if active { "reload" } else { "start" };
+                // A reload keeps the process, so a changed service needs a restart. It is also the
+                // only way to a Caddy from an older version, which has no control socket yet.
+                let verb = match (active, same_unit) {
+                    (false, _) => "start",
+                    (true, true) => "reload",
+                    (true, false) => "restart",
+                };
                 log.line(&format!("{verb}ing Caddy"));
                 let (ok, out) = run(Command::new("systemctl").args([verb, SYSTEMD_NAME])).await?;
                 if !ok {
@@ -480,7 +613,8 @@ impl Host {
         }
     }
 
-    /// Wait until Caddy is accepting connections on its HTTP port.
+    /// Wait until Caddy is accepting connections on both its ports, twice in a row: if another program
+    /// has one of them, Caddy still opens the other for an instant before it gives up.
     pub async fn wait_ready(&self, log: &Log) -> Result<()> {
         #[cfg(test)]
         {
@@ -489,21 +623,25 @@ impl Host {
                 return Ok(());
             }
         }
-        let (http, _) = self.ports();
+        let (http, tls) = self.ports();
+        let open = |port| async move { tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() };
+        let mut before = false;
         for _ in 0..40 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", http)).await.is_ok() {
-                log.line(&format!("Caddy is answering on port {http}"));
+            let now = open(http).await && open(tls).await;
+            if now && before {
+                log.line(&format!("Caddy is answering on ports {http} and {tls}"));
                 return Ok(());
             }
+            before = now;
             if let Host::Child(c) = self
                 && c.child.lock().await.as_mut().is_some_and(|ch| ch.try_wait().ok().flatten().is_some()) {
                     let text = std::fs::read_to_string(c.dir.join("caddy.log")).unwrap_or_default();
                     bail!("Caddy exited right after starting: {}", text.lines().last().unwrap_or("").trim());
                 }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(if cfg!(test) { 50 } else { 500 })).await;
         }
         let extra = if matches!(self, Host::Systemd) { journal_tail().await } else { String::new() };
-        bail!("Caddy did not start answering on port {http} within 20 seconds.{extra}")
+        bail!("Caddy did not start answering on ports {http} and {tls} within 20 seconds.{extra}")
     }
 
     pub async fn stop(&self, log: &Log) -> Result<()> {
@@ -522,61 +660,90 @@ impl Host {
             #[cfg(test)]
             Host::Fake(f) => {
                 f.calls.lock().unwrap().push("stop".into());
+                if f.fail_stop.load(Ordering::Relaxed) {
+                    bail!("could not stop Caddy: simulated");
+                }
                 f.running.store(false, Ordering::Relaxed);
+                *f.holds.lock().unwrap() = None;
+                let thief = f.thief.lock().unwrap().take();
+                if let Some(addr) = thief {
+                    let taken = listen(addr).await?.into_std()?;
+                    *f.stolen.lock().unwrap() = Some(taken);
+                }
             }
         }
         log.line("stopped Caddy");
         Ok(())
     }
+
+    /// Whether the Caddy service runs, or will at the next boot. In `--dev` it is our own child process,
+    /// which is never there at startup.
+    async fn is_set_to_run(&self) -> bool {
+        match self {
+            Host::Systemd => systemctl("is-enabled", SYSTEMD_NAME).await == "enabled" || systemctl("is-active", SYSTEMD_NAME).await == "active",
+            Host::Child(_) => false,
+            #[cfg(test)]
+            Host::Fake(f) => f.running.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Why no certificate can be had for `domain` yet, if that is already clear from its DNS.
+    /// (Pointing elsewhere is not a reason here: behind NAT or with IPv6 that is hard to be sure of.)
+    async fn dns_problem(&self, domain: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Host::Fake(f) = self {
+            return f.no_dns.load(Ordering::Relaxed).then(|| format!("{domain} does not resolve"));
+        }
+        if !domaincheck::resolve(domain).await.is_empty() {
+            return None;
+        }
+        let here = domaincheck::public_ip().await.map_or("this server's public address".into(), |ip| ip.to_string());
+        Some(format!("{domain} does not resolve yet. Add a DNS record (type A) for it pointing at {here}, wait a few minutes, then try again"))
+    }
+
+    /// The first request for `domain`, which makes Caddy get its certificate.
+    async fn first_visit(&self, domain: &str, token: &str, verify: bool) -> Outcome {
+        #[cfg(test)]
+        if let Host::Fake(f) = self {
+            f.calls.lock().unwrap().push("visit".into());
+            return if f.no_certificate.load(Ordering::Relaxed) { Outcome::Tls } else { Outcome::Reached };
+        }
+        domaincheck::probe_here(domain, self.ports().1, token, verify).await.outcome
+    }
 }
 
 async fn journal_tail() -> String {
-    match run(Command::new("journalctl").args(["-u", SYSTEMD_NAME, "-n", "6", "--no-pager", "-o", "cat"])).await {
-        Ok((_, out)) if !out.trim().is_empty() => format!(" Caddy said: {}", out.trim().replace('\n', " | ")),
-        _ => String::new(),
-    }
+    let journal = run(Command::new("journalctl").args(["-u", SYSTEMD_NAME, "-n", "20", "--no-pager", "-o", "cat"])).await;
+    journal.ok().and_then(|(_, out)| last_error(&out).map(|e| format!(" Caddy said: {e}"))).unwrap_or_default()
+}
+
+/// The last thing that reads like a reason in Caddy's log, where most lines are notes in JSON.
+fn last_error(journal: &str) -> Option<&str> {
+    journal.lines().rev().map(str::trim).find(|l| l.starts_with("Error") || l.contains("\"level\":\"error\""))
 }
 
 /// Download, verify and install Caddy under /opt/rhinoserve.
 async fn install_release(log: &Log) -> Result<()> {
+    // Also takes away anyone else's permission to write there, before anything is put in it.
+    let_through(Path::new(SYSTEMD_BIN_DIR))?;
     if let Some(v) = caddy_version(Path::new(SYSTEMD_BIN)).await
         && parse_caddy_version(&v).is_some_and(|(maj, min, _)| (maj, min) >= (2, 7)) {
             log.line(&format!("Caddy {v} is already installed"));
             return Ok(());
         }
     let (_, uname) = run(Command::new("uname").arg("-m")).await?;
-    let arch = release_arch(&uname).ok_or_else(|| anyhow!("no Caddy release for this CPU ({})", uname.trim()))?;
-    let (tar_url, sums_url, file) = release_urls(CADDY_VERSION, arch);
-    let work = std::env::temp_dir().join(format!("rhinoserve-caddy-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
+    let (url, sha512) = release_arch(&uname).and_then(release).ok_or_else(|| anyhow!("there is no Caddy download for this CPU ({})", uname.trim()))?;
+    let work = Path::new(SYSTEMD_BIN_DIR).join("download");
+    fresh_private_dir(&work)?;
     let result = async {
-        log.line(&format!("downloading Caddy {CADDY_VERSION} ({arch})"));
-        let tarball = work.join(&file);
-        let sums = work.join("checksums.txt");
-        for (url, dest) in [(&tar_url, &tarball), (&sums_url, &sums)] {
-            let (ok, out) = run(Command::new("curl").args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--max-time", "300", "-o"]).arg(dest).arg(url)).await?;
-            if !ok {
-                bail!("could not download {url}: {}", out.trim());
-            }
-        }
-        let expected = find_checksum(&std::fs::read_to_string(&sums)?, &file).ok_or_else(|| anyhow!("{file} is not in Caddy's checksum list"))?;
-        let actual = sha512_hex(&std::fs::read(&tarball)?);
-        if actual != expected {
-            bail!("the downloaded file does not match Caddy's published checksum; not installing it");
-        }
-        log.line("checksum verified");
-        let (ok, out) = run(Command::new("tar").args(["-xzf"]).arg(&tarball).arg("-C").arg(&work).arg("caddy")).await?;
+        log.line(&format!("downloading {url}"));
+        let archive = work.join("caddy.tar.gz");
+        let (ok, out) = run(Command::new("curl").args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--max-time", "300", "-o"]).arg(&archive).arg(&url)).await?;
         if !ok {
-            bail!("could not unpack the download: {}", out.trim());
+            bail!("could not download {url}: {}", out.trim());
         }
-        std::fs::create_dir_all("/opt/rhinoserve")?;
-        let staged = "/opt/rhinoserve/caddy.new";
-        std::fs::copy(work.join("caddy"), staged)?;
-        std::fs::set_permissions(staged, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-        std::fs::rename(staged, SYSTEMD_BIN)?;
-        let v = caddy_version(Path::new(SYSTEMD_BIN)).await.ok_or_else(|| anyhow!("the installed Caddy does not run"))?;
-        log.line(&format!("installed Caddy {v}"));
+        let v = install_archive(&archive, sha512, &work, Path::new(SYSTEMD_BIN)).await?;
+        log.line(&format!("the download is genuine; installed Caddy {v}"));
         Ok(())
     }
     .await;
@@ -584,7 +751,52 @@ async fn install_release(log: &Log) -> Result<()> {
     result
 }
 
+/// Check a downloaded archive, unpack it in `work` and put its `caddy` at `dest`, in one step at the
+/// very end: whatever goes wrong before that, the Caddy already at `dest` is untouched. Returns the
+/// new version. `work` and `dest` must be on one file system.
+async fn install_archive(archive: &Path, sha512: &str, work: &Path, dest: &Path) -> Result<String> {
+    if sha512_hex(&std::fs::read(archive)?) != sha512 {
+        bail!("the downloaded Caddy is not the file Rhino Serve expects (its checksum differs), so it was not installed. Try again; if it happens again, something between this server and github.com is changing downloads");
+    }
+    // Root's tar would keep the owner named in the archive (uid 1001), who may be a real user here
+    // and could then rewrite a program root runs.
+    let (ok, out) = run(Command::new("tar").args(["--no-same-owner", "-xzf"]).arg(archive).arg("-C").arg(work).arg("caddy")).await?;
+    if !ok {
+        bail!("could not unpack the download: {}", out.trim());
+    }
+    let unpacked = work.join("caddy");
+    set_mode(&unpacked, 0o755)?;
+    let v = caddy_version(&unpacked).await.ok_or_else(|| anyhow!("the downloaded Caddy does not run on this machine"))?;
+    std::fs::rename(&unpacked, dest)?;
+    Ok(v)
+}
+
 // ---- rhinoserve's own proxy, which can be moved while running ----
+
+/// Whether two listeners on these addresses cannot both be open: the same port, and one address
+/// includes the other (`[::]` takes IPv4 connections too).
+fn overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    let covers = |x: IpAddr, y: IpAddr| x == y || (x.is_unspecified() && (x.is_ipv6() || y.is_ipv4()));
+    let (x, y) = (a.ip().to_canonical(), b.ip().to_canonical());
+    a.port() == b.port() && a.port() != 0 && (covers(x, y) || covers(y, x))
+}
+
+/// How long to wait for a port that was only just released (by us, or by Caddy). A program being
+/// started at that moment briefly holds a copy of every open socket, so the port can look taken
+/// for an instant after it was closed.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let deadline = tokio::time::Instant::now() + RELEASE_WAIT;
+    loop {
+        match TcpListener::bind(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => return result,
+        }
+    }
+}
 
 /// Owns the listener of rhinoserve's host-routing proxy and can move it to another address without
 /// restarting rhinoserve (or take it away entirely). This is what frees ports 80 and 443 for Caddy.
@@ -610,33 +822,52 @@ impl ProxyControl {
         *self.addr.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Listen on `addr` (or nowhere, for `None`), closing the previous listener first. If the new
-    /// address cannot be bound the previous one is restored and the error returned. Returns the
-    /// address actually bound (it differs from `addr` for port 0).
+    /// Listen on `addr` (or nowhere, for `None`) instead of where the proxy listens now. The new
+    /// address is opened before the old one is closed, so a failure changes nothing and visitors
+    /// notice nothing. Only when both cannot be open at once (same port, overlapping address) does
+    /// the old one close first; it is then reopened if the new one fails, and the error says so if
+    /// that fails too. Returns the address actually bound (it differs from `addr` for port 0).
     pub async fn bind(&self, proxy: Arc<Proxy>, addr: Option<SocketAddr>) -> Result<Option<SocketAddr>> {
         let mut current = self.current.lock().await;
-        let previous = current.as_ref().map(|(a, _)| *a);
+        let Some(want) = addr else {
+            self.close(&mut current).await;
+            return Ok(None);
+        };
+        if current.as_ref().is_some_and(|(a, task)| *a == want && !task.is_finished()) {
+            return Ok(addr);
+        }
+        let in_the_way = current.as_ref().map(|(a, _)| *a).filter(|a| overlap(*a, want));
+        if in_the_way.is_some() {
+            self.close(&mut current).await;
+        }
+        let listener = match listen(want).await {
+            Ok(l) => l,
+            Err(e) => {
+                let Some(old) = in_the_way else { bail!("cannot listen on {want}: {e}") };
+                match listen(old).await {
+                    Ok(l) => self.spawn(&mut current, proxy, l, old),
+                    Err(back) => {
+                        tracing::error!("the proxy is down: cannot listen on {want} ({e}) or go back to {old} ({back})");
+                        bail!("cannot listen on {want} ({e}), and going back to {old} failed too ({back}), so visitors cannot reach your sites right now");
+                    }
+                }
+                bail!("cannot listen on {want}: {e}");
+            }
+        };
+        let bound = listener.local_addr()?;
+        self.close(&mut current).await;
+        self.spawn(&mut current, proxy, listener, bound);
+        tracing::info!("proxy listening on http://{bound}");
+        Ok(Some(bound))
+    }
+
+    async fn close(&self, current: &mut Option<(SocketAddr, JoinHandle<()>)>) {
         if let Some((_, handle)) = current.take() {
             // Wait for the task to be really gone: that is what releases the socket.
             handle.abort();
             let _ = handle.await;
         }
         *self.addr.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let Some(want) = addr else { return Ok(None) };
-        let listener = match TcpListener::bind(want).await {
-            Ok(l) => l,
-            Err(e) => {
-                if let Some(old) = previous
-                    && let Ok(l) = TcpListener::bind(old).await {
-                        self.spawn(&mut current, proxy, l, old);
-                    }
-                return Err(anyhow!("cannot listen on {want}: {e}"));
-            }
-        };
-        let bound = listener.local_addr()?;
-        self.spawn(&mut current, proxy, listener, bound);
-        tracing::info!("proxy listening on http://{bound}");
-        Ok(Some(bound))
     }
 
     fn spawn(&self, current: &mut Option<(SocketAddr, JoinHandle<()>)>, proxy: Arc<Proxy>, listener: TcpListener, addr: SocketAddr) {
@@ -682,10 +913,19 @@ struct Job {
 pub struct Https {
     pub host: Host,
     log: Log,
-    /// HTTPS through Caddy is on: rhinoserve's proxy is on loopback and Caddy holds 80/443.
+    /// See [`active`](Self::active).
     active: AtomicBool,
     job: Mutex<Job>,
     internal_port: u16,
+}
+
+/// How the HTTPS job that is running, or the last one that ran, is doing.
+pub struct Progress {
+    pub running: bool,
+    /// How it ended: a summary, or what went wrong and what to do about it.
+    pub last: Option<Result<String, String>>,
+    /// What it has done so far, oldest first.
+    pub log: Vec<String>,
 }
 
 /// What the HTTPS page shows.
@@ -697,6 +937,8 @@ pub struct View {
     pub running_job: bool,
     pub last: Option<Result<String, String>>,
     pub log: Vec<String>,
+    /// The dashboard's own name, if it was given one here.
+    pub dashboard: Option<String>,
 }
 
 impl Https {
@@ -706,6 +948,9 @@ impl Https {
         Self { host, log: Log::new(dir.join("setup.log")), active: AtomicBool::new(false), job: Mutex::new(Job::default()), internal_port }
     }
 
+    /// HTTPS is turned on and Rhino Serve's proxy is on loopback, behind Caddy. That does not mean
+    /// Caddy answers: it may have failed to start. So do not decide from this whether a cookie can be
+    /// `Secure`; go by the scheme of the request.
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
@@ -714,19 +959,23 @@ impl Https {
         SocketAddr::from(([127, 0, 0, 1], self.internal_port))
     }
 
+    /// For a page to poll while a job started with one of the `start_` functions runs.
+    pub fn progress(&self) -> Progress {
+        let j = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        Progress { running: j.running, last: j.last.clone(), log: self.log.tail(40) }
+    }
+
     pub async fn view(&self, state: &AppState) -> View {
-        let (running_job, last) = {
-            let j = self.job.lock().unwrap_or_else(|e| e.into_inner());
-            (j.running, j.last.clone())
-        };
+        let Progress { running, last, log } = self.progress();
         View {
             settings: Settings::load(&state.db),
             active: self.active(),
             host: self.host.status().await,
             ports: self.host.ports(),
-            running_job,
+            running_job: running,
             last,
-            log: self.log.tail(40),
+            log,
+            dashboard: chosen_dashboard(state),
         }
     }
 
@@ -768,7 +1017,7 @@ fn caddy_options(state: &AppState, settings: &Settings, upstream: SocketAddr, cl
 
 /// The Cloudflare ranges to use now: freshly downloaded when possible, otherwise the last good copy.
 async fn cloudflare_ranges(state: &AppState, log: &Log) -> Result<Vec<String>> {
-    match crate::domaincheck::fetch_cloudflare_ranges().await {
+    match domaincheck::fetch_cloudflare_ranges().await {
         Ok(ranges) => {
             let _ = state.db.set_setting(K_CF_RANGES, &ranges.join(" "));
             log.line(&format!("downloaded Cloudflare's {} address ranges", ranges.len()));
@@ -776,7 +1025,7 @@ async fn cloudflare_ranges(state: &AppState, log: &Log) -> Result<Vec<String>> {
         }
         Err(e) => {
             let saved = state.db.get_setting(K_CF_RANGES).ok().flatten().unwrap_or_default();
-            let ranges = crate::domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            let ranges = domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n")).unwrap_or_default();
             if ranges.is_empty() {
                 return Err(e.context("Cloudflare mode needs Cloudflare's address list and it could not be downloaded"));
             }
@@ -790,11 +1039,11 @@ async fn cloudflare_ranges(state: &AppState, log: &Log) -> Result<Vec<String>> {
 /// if there is none (empty if neither works).
 pub async fn known_cloudflare_ranges(state: &AppState) -> Vec<String> {
     let saved = state.db.get_setting(K_CF_RANGES).ok().flatten().unwrap_or_default();
-    if let Ok(ranges) = crate::domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n"))
+    if let Ok(ranges) = domaincheck::parse_ranges(&saved.split_whitespace().collect::<Vec<_>>().join("\n"))
         && !ranges.is_empty() {
             return ranges;
         }
-    match crate::domaincheck::fetch_cloudflare_ranges().await {
+    match domaincheck::fetch_cloudflare_ranges().await {
         Ok(ranges) => {
             let _ = state.db.set_setting(K_CF_RANGES, &ranges.join(" "));
             ranges
@@ -803,11 +1052,41 @@ pub async fn known_cloudflare_ranges(state: &AppState) -> Vec<String> {
     }
 }
 
-async fn restore_proxy(state: &AppState, previous: Option<SocketAddr>, log: &Log) {
-    match state.proxy_ctl.bind(state.proxy.clone(), previous).await {
-        Ok(_) => log.line(&format!("put rhinoserve's proxy back{}", previous.map_or(String::new(), |a| format!(" on {a}")))),
-        Err(e) => log.line(&format!("WARNING: could not put rhinoserve's proxy back: {e:#}")),
+/// Caddy's configuration for these settings, forwarding to `upstream`.
+async fn configuration(state: &AppState, settings: &Settings, upstream: SocketAddr, log: &Log) -> Result<String> {
+    let ranges = if settings.mode == Mode::Cloudflare { Some(cloudflare_ranges(state, log).await?) } else { None };
+    caddy::caddyfile(&caddy_options(state, settings, upstream, ranges)).map_err(|e| anyhow!(e))
+}
+
+/// Start Caddy with these settings (or hand them to the one that is running) and wait until it
+/// answers. Rhino Serve's proxy must already be out of its way.
+async fn run_caddy(state: &AppState, settings: &Settings, log: &Log) -> Result<()> {
+    let host = &state.https.host;
+    let upstream = state.proxy_ctl.addr().unwrap_or_else(|| state.https.internal_addr());
+    let caddyfile = configuration(state, settings, upstream, log).await?;
+    host.install(log).await?;
+    host.apply(&caddyfile, log).await?;
+    host.wait_ready(log).await
+}
+
+/// The error to report for `e`, after trying to put everything back.
+fn undone(e: anyhow::Error, back: Result<()>) -> anyhow::Error {
+    match back {
+        Ok(()) => e,
+        Err(worse) => anyhow!("{e:#}. Putting things back failed too: {worse:#}"),
     }
+}
+
+/// Put Rhino Serve's proxy on its loopback address, for Caddy to forward to. The headers Caddy sends
+/// are believed from before the first connection: without that every visitor would be 127.0.0.1 over
+/// plain HTTP, and the proxy picks a connection's time limits once, when it accepts it.
+async fn bind_behind_caddy(state: &AppState) -> Result<()> {
+    state.proxy.trust_local_forwarding(true);
+    let bound = state.proxy_ctl.bind(state.proxy.clone(), Some(state.https.internal_addr())).await;
+    if bound.is_err() {
+        state.proxy.trust_local_forwarding(state.opts.trust_local_proxy);
+    }
+    bound.map(|_| ())
 }
 
 async fn enable_steps(state: &AppState, settings: &Settings, log: &Log) -> Result<String> {
@@ -815,86 +1094,192 @@ async fn enable_steps(state: &AppState, settings: &Settings, log: &Log) -> Resul
     let host = &https.host;
     let status = host.status().await;
     if !status.can_manage {
-        bail!("{}", status.blocker.unwrap_or_else(|| "rhinoserve cannot manage Caddy here".into()));
+        bail!("{}", status.blocker.unwrap_or_else(|| "Rhino Serve cannot manage Caddy here".into()));
     }
 
+    // Everything that can be checked is checked before anything visitors depend on is touched.
     log.line("getting Caddy ready");
     host.install(log).await?;
-
-    let ranges = if settings.mode == Mode::Cloudflare { Some(cloudflare_ranges(state, log).await?) } else { None };
-
-    // Where rhinoserve's own proxy will listen. If it is already there (re-applying), that is fine.
-    let mut internal = https.internal_addr();
-    let previous = state.proxy_ctl.addr();
-    if previous != Some(internal) || internal.port() == 0 {
-        // Validate against the real address: port 0 (tests) is resolved by binding first.
-        log.line(&format!("moving rhinoserve's proxy to {internal} so Caddy can have ports {} and {}", host.ports().0, host.ports().1));
-        match state.proxy_ctl.bind(state.proxy.clone(), Some(internal)).await {
-            Ok(Some(bound)) => internal = bound,
-            Ok(None) => {}
-            Err(e) => return Err(e.context(format!("rhinoserve's own proxy could not move to {internal}"))),
-        }
-    }
-    let caddyfile = match caddy::caddyfile(&caddy_options(state, settings, internal, ranges)).map_err(|e| anyhow!(e)) {
-        Ok(text) => text,
-        Err(e) => {
-            restore_proxy(state, previous, log).await;
-            return Err(e);
-        }
-    };
-    if let Err(e) = host.validate(&caddyfile, log).await {
-        restore_proxy(state, previous, log).await;
-        return Err(e);
-    }
-
-    // The public ports must be free for Caddy (unless it is our own Caddy being re-applied).
+    let internal = https.internal_addr();
+    let caddyfile = configuration(state, settings, internal, log).await?;
+    host.validate(&caddyfile, log).await?;
+    let (http, tls) = host.ports();
+    let ours = state.proxy_ctl.addr().map(|a| a.port());
     if !status.running {
-        let (http, tls) = host.ports();
-        for port in [http, tls] {
-            if !port_free(port) {
-                let owner = port_owner(port).await.map_or(String::new(), |o| format!(" by `{o}`"));
-                restore_proxy(state, previous, log).await;
-                bail!("port {port} is already in use{owner}. Stop that program (or free the port), then try again");
-            }
+        for port in [http, tls].into_iter().filter(|p| Some(*p) != ours) {
+            must_be_free(port).await?;
         }
     }
 
+    let was_on = https.active();
+    if !was_on {
+        log.line(&format!("moving Rhino Serve's proxy to {internal} so Caddy can have ports {http} and {tls}"));
+        bind_behind_caddy(state).await.context("Rhino Serve's own proxy could not move")?;
+    }
     let started = async {
+        if !status.running {
+            must_be_free(http).await?;
+            must_be_free(tls).await?;
+        }
         host.apply(&caddyfile, log).await?;
-        host.wait_ready(log).await
+        host.wait_ready(log).await?;
+        Settings { enabled: true, ..settings.clone() }.save(&state.db)
     }
     .await;
     if let Err(e) = started {
-        let _ = host.stop(log).await;
-        restore_proxy(state, previous, log).await;
-        return Err(e);
+        log.line("that failed; putting everything back");
+        let back = if was_on {
+            run_caddy(state, &Settings::load(&state.db), log).await.context("Caddy could not be started again with the previous settings")
+        } else {
+            let stopped = host.stop(log).await;
+            state.proxy.trust_local_forwarding(state.opts.trust_local_proxy);
+            match (stopped, give_back_ports(state, log).await) {
+                (Err(a), Err(b)) => Err(anyhow!("{a:#}. {b:#}")),
+                (stopped, back) => stopped.and(back),
+            }
+        };
+        return Err(undone(e, back));
     }
 
-    state.proxy.trust_local_forwarding(true);
     https.active.store(true, Ordering::Relaxed);
-    Settings { enabled: true, ..settings.clone() }.save(&state.db)?;
     log.line("HTTPS is on");
     Ok(format!("HTTPS is on ({}). Certificates are requested the first time each domain is visited.", settings.mode.label()))
 }
 
+/// Put Rhino Serve's proxy back where `--proxy-bind` says, now that Caddy is gone.
+async fn give_back_ports(state: &AppState, log: &Log) -> Result<()> {
+    let home = state.opts.proxy_bind;
+    state.proxy_ctl.bind(state.proxy.clone(), home).await.context("Rhino Serve's proxy could not go back to its public address")?;
+    log.line(&home.map_or("Rhino Serve's proxy is off again (no --proxy-bind)".into(), |a| format!("Rhino Serve's proxy is back on {a}")));
+    Ok(())
+}
+
 async fn disable_steps(state: &AppState, log: &Log) -> Result<String> {
     let https = &state.https;
+    let settings = Settings::load(&state.db);
     https.host.stop(log).await?;
-    let original = state.opts.proxy_bind;
-    match state.proxy_ctl.bind(state.proxy.clone(), original).await {
-        Ok(_) => log.line(&match original {
-            Some(a) => format!("rhinoserve's proxy is back on {a}"),
-            None => "rhinoserve's proxy is off again (it was not enabled before)".to_string(),
-        }),
-        Err(e) => {
-            log.line(&format!("WARNING: {e:#}. Restart rhinoserve to bring the proxy back."));
-        }
+    if let Err(e) = give_back_ports(state, log).await {
+        // HTTPS stays on, as far as anyone can tell: the sites keep working if Caddy can start
+        // again, and "Turn off" is still there to try again.
+        log.line(&format!("{e:#}; starting Caddy again"));
+        return Err(match run_caddy(state, &settings, log).await {
+            Ok(()) => anyhow!("{e:#}. HTTPS is still on. Free that address, then turn HTTPS off again"),
+            Err(worse) => anyhow!("{e:#}. Caddy could not be started again either ({worse:#}), so visitors cannot reach your sites right now. Free that address, then turn HTTPS off again"),
+        });
     }
+    Settings { enabled: false, ..settings }.save(&state.db)?;
     state.proxy.trust_local_forwarding(state.opts.trust_local_proxy);
     https.active.store(false, Ordering::Relaxed);
-    let current = Settings::load(&state.db);
-    Settings { enabled: false, ..current }.save(&state.db)?;
-    Ok("HTTPS is off. Visitors reach rhinoserve's proxy directly again.".into())
+    Ok("HTTPS is off. Visitors reach Rhino Serve's proxy directly again.".into())
+}
+
+/// The name the dashboard was given with [`start_dashboard`].
+fn chosen_dashboard(state: &AppState) -> Option<String> {
+    state.db.get_setting(K_DASHBOARD).ok().flatten().filter(|h| !h.is_empty())
+}
+
+/// The host names the dashboard answers on through the proxy: `--dashboard-host`, and the one chosen
+/// with [`start_dashboard`].
+pub fn dashboard_hosts(state: &AppState) -> Vec<String> {
+    let mut hosts: Vec<String> = state.opts.dashboard_host.clone().into_iter().chain(chosen_dashboard(state)).collect();
+    hosts.dedup();
+    hosts
+}
+
+/// Make the dashboard answer on `domain` through the proxy, now and after a restart. Empty: on none.
+fn serve_dashboard_on(state: &AppState, domain: &str) -> Result<()> {
+    state.db.set_setting(K_DASHBOARD, domain)?;
+    state.proxy.set_upstream(DASHBOARD, Some(Upstream::new(0, state.opts.dashboard_bind.port())), None);
+    crate::deploy::sync_hosts(state)
+}
+
+/// Get the certificate for the dashboard's name by asking for it, and make sure it works.
+async fn first_certificate(state: &AppState, domain: &str, mode: Mode, log: &Log) -> Result<()> {
+    log.line(&format!("getting a certificate for {domain} (this can take a minute)"));
+    let token = rhinoserve_core::auth::new_token();
+    state.proxy.register_check(&token);
+    let mut outcome = Outcome::Timeout;
+    // Few tries: each can cost one of the five failures an hour Let's Encrypt allows per name.
+    for wait in [0, 3, 10] {
+        tokio::time::sleep(Duration::from_secs(if cfg!(test) { 0 } else { wait })).await;
+        outcome = state.https.host.first_visit(domain, &token, mode != Mode::Internal).await;
+        if outcome == Outcome::Reached {
+            break;
+        }
+    }
+    state.proxy.unregister_check(&token);
+    if outcome != Outcome::Reached {
+        if mode == Mode::Internal {
+            bail!("https://{domain} does not answer ({outcome:?})");
+        }
+        if let Some(why) = why_no_certificate(&crate::https_ui::run_check(state, domain).await) {
+            bail!("no certificate could be had for {domain}. {why}");
+        }
+    }
+    log.line(&format!("https://{domain} works"));
+    Ok(())
+}
+
+/// What the check of a domain says about a missing certificate. `None`: there is one after all, it
+/// only came later than we waited.
+fn why_no_certificate(check: &crate::https_ui::CheckResult) -> Option<String> {
+    if check.https.outcome == Outcome::Reached {
+        return None;
+    }
+    let why: Vec<&str> = check.findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Error)).map(|f| f.text.as_str()).collect();
+    if why.is_empty() {
+        return Some("The domain itself looks right, so wait a few minutes and try again. If it fails again, `journalctl -u rhinoserve-caddy` on the server shows what Caddy ran into.".into());
+    }
+    Some(why.join(" "))
+}
+
+async fn dashboard_steps(state: &AppState, domain: &str, settings: &Settings, log: &Log) -> Result<String> {
+    let https = &state.https;
+    if settings.mode != Mode::Internal
+        && let Some(problem) = https.host.dns_problem(domain).await {
+            bail!("{problem}");
+        }
+    let (was_on, old) = (https.active(), Settings::load(&state.db));
+    let old_name = state.db.get_setting(K_DASHBOARD)?.unwrap_or_default();
+    let done = async {
+        // Not before HTTPS is on: until then the name would show the sign-in page over plain HTTP.
+        enable_steps(state, settings, log).await?;
+        serve_dashboard_on(state, domain)?;
+        first_certificate(state, domain, settings.mode, log).await
+    }
+    .await;
+    if let Err(e) = done {
+        log.line(&format!("{e:#}; putting everything back"));
+        let back = async {
+            serve_dashboard_on(state, &old_name)?;
+            if !was_on && https.active() {
+                disable_steps(state, log).await?;
+            } else if was_on && old != *settings {
+                run_caddy(state, &old, log).await?;
+                old.save(&state.db)?;
+            }
+            Ok(())
+        }
+        .await;
+        return Err(undone(e, back));
+    }
+    let port = https.host.ports().1;
+    Ok(format!("The dashboard is at https://{domain}{}", if port == 443 { String::new() } else { format!(":{port}") }))
+}
+
+/// Run `steps` in the background as the one HTTPS job (after [`Https::begin`]), and keep how it
+/// ended for whoever asks.
+fn spawn_job(state: &AppState, steps: impl Future<Output = Result<String>> + Send + 'static) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let result = steps.await.map_err(|e| {
+            let msg = format!("{e:#}");
+            tracing::error!("https: {msg}");
+            state.https.log.line(&format!("FAILED: {msg}"));
+            msg
+        });
+        state.https.finish(result);
+    });
 }
 
 /// Start turning HTTPS on in the background. The page polls the log.
@@ -903,74 +1288,93 @@ pub fn start_enable(state: &AppState, mode: Mode, email: Option<String>) -> Resu
         check_email(e)?;
     }
     state.https.begin()?;
-    let state = state.clone();
-    tokio::spawn(async move {
-        let settings = Settings { enabled: true, mode, email };
-        let log = state.https.log.clone();
-        let result = enable_steps(&state, &settings, &log).await.map_err(|e| {
-            let msg = format!("{e:#}");
-            log.line(&format!("FAILED: {msg}"));
-            msg
-        });
-        state.https.finish(result);
+    let s = state.clone();
+    spawn_job(state, async move { enable_steps(&s, &Settings { enabled: true, mode, email }, &s.https.log).await });
+    Ok(())
+}
+
+/// Put the dashboard on `https://<domain>`, in the background: turns HTTPS on (or gives a running one
+/// these settings), serves it on that name, and waits for a working certificate. `Err` is a refusal
+/// to show next to the form; after `Ok`, poll [`Https::progress`]. If anything fails, everything is
+/// put back as it was, so the dashboard stays where the caller's visitor is looking at it now.
+pub fn start_dashboard(state: &AppState, domain: &str, mode: Mode, email: Option<String>) -> Result<(), String> {
+    let domain = rhinoserve_core::util::normalize_domain(domain)?;
+    if !domain.contains('.') || domain.parse::<IpAddr>().is_ok() {
+        return Err(format!("`{domain}` is not a full domain name. Use one like dash.example.com"));
+    }
+    if state.db.all_domains().map_err(|e| format!("{e:#}"))?.iter().any(|(d, _)| *d == domain) {
+        return Err(format!("`{domain}` already belongs to a project. Pick another name for the dashboard"));
+    }
+    if let Some(e) = &email {
+        check_email(e)?;
+    }
+    state.https.begin()?;
+    let s = state.clone();
+    spawn_job(state, async move { dashboard_steps(&s, &domain, &Settings { enabled: true, mode, email }, &s.https.log).await });
+    Ok(())
+}
+
+/// Stop serving the dashboard on the name it was given with [`start_dashboard`].
+pub fn start_remove_dashboard(state: &AppState) -> Result<(), String> {
+    state.https.begin()?;
+    let s = state.clone();
+    spawn_job(state, async move {
+        serve_dashboard_on(&s, "")?;
+        Ok(format!("The dashboard's address was removed. Rhino Serve still serves the dashboard on {}.", s.opts.dashboard_bind))
     });
     Ok(())
 }
 
 pub fn start_disable(state: &AppState) -> Result<(), String> {
     state.https.begin()?;
-    let state = state.clone();
-    tokio::spawn(async move {
-        let log = state.https.log.clone();
-        let result = disable_steps(&state, &log).await.map_err(|e| {
-            let msg = format!("{e:#}");
-            log.line(&format!("FAILED: {msg}"));
-            msg
-        });
-        state.https.finish(result);
-    });
+    let s = state.clone();
+    spawn_job(state, async move { disable_steps(&s, &s.https.log).await });
     Ok(())
 }
 
-/// Where rhinoserve's proxy should listen at startup: loopback if HTTPS is on, otherwise `--proxy-bind`.
-pub fn startup_proxy_addr(state: &AppState) -> Option<SocketAddr> {
-    if Settings::load(&state.db).enabled { Some(state.https.internal_addr()) } else { state.opts.proxy_bind }
-}
-
-/// After a restart: HTTPS stays on. rhinoserve's proxy is already on loopback (see
-/// [`startup_proxy_addr`]); this makes sure Caddy is running with the current configuration.
-pub async fn startup(state: &AppState) {
-    let settings = Settings::load(&state.db);
-    if !settings.enabled {
-        return;
-    }
+/// Open Rhino Serve's proxy when the server starts: on `--proxy-bind`, or, with HTTPS on, on loopback
+/// (never briefly on a public port) with Caddy brought up to date in the background. `Err` means
+/// visitors could not be served at all.
+pub async fn startup(state: &AppState) -> Result<()> {
     let https = &state.https;
+    let public = state.opts.proxy_bind;
+    let settings = Settings::try_load(&state.db).context("could not read whether HTTPS is on")?;
+    if !settings.enabled {
+        // Rhino Serve was killed after starting Caddy and before saving that HTTPS is on. That Caddy
+        // holds port 80, also after a reboot, and nobody could get to the dashboard to fix it.
+        if https.host.is_set_to_run().await {
+            https.log.line("HTTPS is off, but its Caddy was left behind; stopping it");
+            if let Err(stuck) = https.host.stop(&https.log).await {
+                https.log.line(&format!("{stuck:#}"));
+            }
+        }
+        state.proxy_ctl.bind(state.proxy.clone(), public).await?;
+        return Ok(());
+    }
+
+    https.begin().map_err(|e| anyhow!(e))?;
+    if let Err(e) = bind_behind_caddy(state).await {
+        // Serve plain HTTP rather than nothing. Caddy has the public ports, so it must go first.
+        // `active` stays off: the sites are not behind Caddy now.
+        let Some(addr) = public else { return Err(e) };
+        if let Err(stuck) = https.host.stop(&https.log).await {
+            https.log.line(&format!("{stuck:#}"));
+        }
+        if let Err(worse) = state.proxy_ctl.bind(state.proxy.clone(), public).await {
+            bail!("{e:#}, so HTTPS cannot run. Plain HTTP does not work either: {worse:#}");
+        }
+        spawn_job(state, async move {
+            bail!("HTTPS is set up but not running: {e:#}, and Rhino Serve needs that address for it. Sites are served over plain HTTP on {addr}. Free that port, then restart Rhino Serve")
+        });
+        return Ok(());
+    }
     https.active.store(true, Ordering::Relaxed);
-    state.proxy.trust_local_forwarding(true);
-    let state = state.clone();
-    tokio::spawn(async move {
-        let log = state.https.log.clone();
-        let internal = state.proxy_ctl.addr().unwrap_or_else(|| state.https.internal_addr());
-        let ranges = if settings.mode == Mode::Cloudflare { cloudflare_ranges(&state, &log).await.ok() } else { None };
-        if settings.mode == Mode::Cloudflare && ranges.is_none() {
-            log.line("could not get Cloudflare's address list; Caddy was not reconfigured");
-            return;
-        }
-        let text = match caddy::caddyfile(&caddy_options(&state, &settings, internal, ranges)) {
-            Ok(t) => t,
-            Err(e) => return log.line(&format!("could not build Caddy's configuration: {e}")),
-        };
-        let result = async {
-            state.https.host.install(&log).await?;
-            state.https.host.apply(&text, &log).await?;
-            state.https.host.wait_ready(&log).await
-        }
-        .await;
-        match result {
-            Ok(()) => log.line("Caddy is running (restored after restart)"),
-            Err(e) => log.line(&format!("FAILED to start Caddy after restart: {e:#}")),
-        }
+    let s = state.clone();
+    spawn_job(state, async move {
+        run_caddy(&s, &settings, &s.https.log).await.context("HTTPS is set up, but Caddy could not be started after a restart")?;
+        Ok("HTTPS is on (Caddy is running again after a restart).".into())
     });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1003,33 +1407,112 @@ mod tests {
     }
 
     #[test]
-    fn release_files_and_checksums_are_found_and_verified() {
-        assert_eq!(release_arch("x86_64\n"), Some("amd64"));
-        assert_eq!(release_arch("aarch64"), Some("arm64"));
+    fn every_supported_machine_has_a_pinned_download() {
+        for (uname, arch) in [("x86_64\n", "amd64"), ("aarch64", "arm64")] {
+            assert_eq!(release_arch(uname), Some(arch));
+            let (url, sha512) = release(arch).unwrap();
+            assert_eq!(url, format!("https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"));
+            assert!(sha512.len() == 128 && sha512.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
         assert_eq!(release_arch("riscv64"), None);
-        let (tar, sums, file) = release_urls("2.10.0", "amd64");
-        assert_eq!(file, "caddy_2.10.0_linux_amd64.tar.gz");
-        assert_eq!(tar, "https://github.com/caddyserver/caddy/releases/download/v2.10.0/caddy_2.10.0_linux_amd64.tar.gz");
-        assert_eq!(sums, "https://github.com/caddyserver/caddy/releases/download/v2.10.0/caddy_2.10.0_checksums.txt");
-        let hash = sha512_hex(b"hello");
-        assert_eq!(hash.len(), 128);
-        assert_eq!(&hash[..16], "9b71d224bd62f378", "SHA-512 of `hello`");
-        let text = format!("{} caddy_2.10.0_linux_amd64.tar.gz\n{} caddy_2.10.0_linux_arm64.tar.gz\nshort  caddy_2.10.0_mac_arm64.tar.gz\n", hash, "0".repeat(128));
-        assert_eq!(find_checksum(&text, "caddy_2.10.0_linux_amd64.tar.gz"), Some(hash.clone()));
-        assert_eq!(find_checksum(&text, "caddy_2.10.0_linux_arm64.tar.gz"), Some("0".repeat(128)));
-        assert_eq!(find_checksum(&text, "caddy_2.10.0_mac_arm64.tar.gz"), None, "a malformed hash is not accepted");
-        assert_eq!(find_checksum(&text, "other.tar.gz"), None);
-        assert_ne!(sha512_hex(b"hellp"), hash, "a changed file does not match");
+        assert_eq!(CADDY_VERSION, "2.10.0", "a new version needs its own checksums in CADDY_SHA512");
+        assert_eq!(&sha512_hex(b"hello")[..16], "9b71d224bd62f378", "SHA-512 of `hello`");
     }
 
-    /// Real lines from Caddy {CADDY_VERSION}'s published checksum file (and the real download was
-    /// checked against the first one by hand): the format the installer depends on.
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rhinoserve-https-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn only_the_expected_archive_replaces_the_caddy_that_is_there() {
+        let dir = scratch("archive");
+        let (src, work, dest) = (dir.join("src"), dir.join("work"), dir.join("caddy"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(&dest, "the old one").unwrap();
+        let archive = dir.join("caddy.tar.gz");
+        let pack = |script: &str| {
+            std::fs::write(src.join("caddy"), script).unwrap();
+            assert!(std::process::Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&src).arg("caddy").status().unwrap().success());
+            sha512_hex(&std::fs::read(&archive).unwrap())
+        };
+
+        let good = pack("#!/bin/sh\necho v2.10.0 h1:x\n");
+        fresh_private_dir(&work).unwrap();
+        let err = install_archive(&archive, &"0".repeat(128), &work, &dest).await.unwrap_err().to_string();
+        assert!(err.contains("checksum differs") && err.contains("not installed"), "{err}");
+        assert!(!work.join("caddy").exists(), "a file that is not the expected one is not even unpacked");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
+
+        // The right file, but it does not run here: the old one stays too.
+        let broken = pack("#!/bin/sh\nexit 1\n");
+        assert!(install_archive(&archive, &broken, &work, &dest).await.is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
+
+        assert_eq!(pack("#!/bin/sh\necho v2.10.0 h1:x\n").len(), good.len());
+        let sha = sha512_hex(&std::fs::read(&archive).unwrap());
+        fresh_private_dir(&work).unwrap();
+        assert_eq!(install_archive(&archive, &sha, &work, &dest).await.unwrap(), "v2.10.0");
+        assert!(std::fs::read_to_string(&dest).unwrap().contains("echo v2.10.0"));
+        assert_eq!(mode(&dest), 0o755);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
-    fn the_real_caddy_checksum_file_format_is_understood() {
-        let real = "626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9  caddy_2.10.0_linux_amd64.tar.gz\n6d100bfd609e8cfe6a51afe1b86066ac68f53ac56670c74a7d7537d93c643aa7f0e82b9f3083218eee1d369a427bfcdafcb445c7a730f9fc0ddf546401d95484  caddy_2.10.0_linux_arm64.tar.gz\n";
-        assert_eq!(CADDY_VERSION, "2.10.0", "update these fixtures together with the pinned version");
-        assert_eq!(find_checksum(real, "caddy_2.10.0_linux_amd64.tar.gz").as_deref(), Some("626682d623ca04356ab3c9a93a82386cfde6d8243b11f2d0eea9e97ba630c7ada62373401e96b72c6690c98ae8dd004d61fafe477f5249690d5cb251ebbfd2d9"));
-        assert_eq!(find_checksum(real, "caddy_2.10.0_linux_arm64.tar.gz").as_deref(), Some("6d100bfd609e8cfe6a51afe1b86066ac68f53ac56670c74a7d7537d93c643aa7f0e82b9f3083218eee1d369a427bfcdafcb445c7a730f9fc0ddf546401d95484"));
+    fn the_reason_caddy_gives_is_found_among_its_notes() {
+        // From the journal of a real server where Caddy could not read its own configuration.
+        let journal = "Starting rhinoserve-caddy.service - Caddy...\n\
+            {\"level\":\"info\",\"ts\":1798782657.27,\"msg\":\"maxprocs: No GOMAXPROCS change to reset\"}\n\
+            Error: reading config from file: open /etc/rhinoserve/caddy/Caddyfile: permission denied\n\
+            rhinoserve-caddy.service: Main process exited, code=exited, status=1/FAILURE\n";
+        assert_eq!(last_error(journal), Some("Error: reading config from file: open /etc/rhinoserve/caddy/Caddyfile: permission denied"));
+        assert_eq!(last_error("{\"level\":\"info\"}\n"), None);
+    }
+
+    #[test]
+    fn a_private_folder_is_always_new_and_closed() {
+        let dir = scratch("private");
+        let work = dir.join("download");
+        std::fs::create_dir(&work).unwrap();
+        set_mode(&work, 0o777).unwrap();
+        std::fs::write(work.join("planted"), "x").unwrap();
+        fresh_private_dir(&work).unwrap();
+        assert_eq!((mode(&work), std::fs::read_dir(&work).unwrap().count()), (0o700, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn caddy_gets_through_to_its_files_and_nothing_else_is_uncovered() {
+        let dir = scratch("open");
+        let etc = dir.join("etc");
+        // As umask 077 leaves it, with a file that was only private because the folder was closed.
+        for d in [etc.clone(), etc.join("caddy"), etc.join("other")] {
+            std::fs::create_dir(&d).unwrap();
+            set_mode(&d, 0o700).unwrap();
+        }
+        std::fs::write(etc.join("db-url"), "postgresql://user:password@host/db").unwrap();
+        set_mode(&etc.join("db-url"), 0o644).unwrap();
+        set_mode(&etc.join("other"), 0o755).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", etc.join("link")).unwrap();
+        for _ in 0..2 {
+            let_through(&etc).unwrap();
+            let_through(&etc.join("caddy")).unwrap();
+            write_public(&etc.join("caddy/Caddyfile"), "{}").unwrap();
+            assert_eq!((mode(&etc), mode(&etc.join("caddy")), mode(&etc.join("caddy/Caddyfile"))), (0o711, 0o711, 0o644));
+            assert_eq!((mode(&etc.join("db-url")), mode(&etc.join("other"))), (0o600, 0o700), "still private");
+        }
+        // A folder that was already open keeps what its owner chose, except that nobody else may write.
+        set_mode(&etc, 0o777).unwrap();
+        set_mode(&etc.join("other"), 0o755).unwrap();
+        let_through(&etc).unwrap();
+        assert_eq!((mode(&etc), mode(&etc.join("other"))), (0o755, 0o755));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Prints the unit file for inspection: `cargo test dump_unit -- --ignored --nocapture`.
@@ -1056,6 +1539,8 @@ mod tests {
             "ExecReload=/opt/rhinoserve/caddy reload --config /etc/rhinoserve/caddy/Caddyfile --adapter caddyfile --force",
             "DynamicUser=yes",
             "StateDirectory=rhinoserve-caddy",
+            "RuntimeDirectory=rhinoserve-caddy\nRuntimeDirectoryMode=0700\n",
+            "SystemCallErrorNumber=EPERM",
             "AmbientCapabilities=CAP_NET_BIND_SERVICE",
             "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
             "NoNewPrivileges=yes",
@@ -1063,18 +1548,36 @@ mod tests {
             "ProtectHome=yes",
             "Restart=on-failure",
             "WantedBy=multi-user.target",
+            "\nStartLimitIntervalSec=0\n\n[Service]\n",
         ] {
             assert!(u.contains(expected), "missing {expected}:\n{u}");
         }
+        assert!(!u.contains("IPAddressDeny"), "169.254.169.254 is the DNS server on Google and Oracle Cloud");
     }
 
     // ---- the flow, with a fake Caddy and a real proxy listener ----
 
-    use crate::state::{closes, test_port, test_state_with_host};
+    use crate::state::{build_test_state, closes, test_port, test_state_with_host};
     use std::sync::atomic::Ordering::Relaxed;
 
     fn fake_state() -> AppState {
         test_state_with_host(Host::Fake(FakeHost { ports: (0, 0), ..Default::default() }))
+    }
+
+    fn free() -> SocketAddr {
+        ([127, 0, 0, 1], test_port()).into()
+    }
+
+    /// A server whose proxy is listening on its `--proxy-bind` address, as after a normal start.
+    async fn serving_state() -> (AppState, SocketAddr) {
+        let original = free();
+        let state = build_test_state(Some(original), Host::Fake(FakeHost { ports: (0, 0), ..Default::default() }), 0);
+        state.proxy_ctl.bind(state.proxy.clone(), Some(original)).await.unwrap();
+        (state, original)
+    }
+
+    async fn answers(addr: SocketAddr) -> bool {
+        tokio::net::TcpStream::connect(addr).await.is_ok()
     }
 
     fn fake(state: &AppState) -> &FakeHost {
@@ -1100,12 +1603,10 @@ mod tests {
 
     #[tokio::test]
     async fn turning_https_on_moves_the_proxy_trusts_the_headers_and_remembers_it() {
-        let state = fake_state();
         // rhinoserve's proxy starts where --proxy-bind put it.
-        let original: SocketAddr = ([127, 0, 0, 1], test_port()).into();
-        state.proxy_ctl.bind(state.proxy.clone(), Some(original)).await.unwrap();
+        let (state, original) = serving_state().await;
         assert_eq!(state.proxy_ctl.addr(), Some(original));
-        assert!(tokio::net::TcpStream::connect(original).await.is_ok());
+        assert!(answers(original).await);
 
         start_enable(&state, Mode::Internal, Some("ops@example.com".into())).unwrap();
         let done = wait_job(&state).await.expect("enabling works");
@@ -1127,14 +1628,14 @@ mod tests {
         assert!(wait_job(&state).await.unwrap().contains("HTTPS is off"));
         assert!(fake(&state).calls.lock().unwrap().contains(&"stop".to_string()));
         assert!(!state.https.active() && !Settings::load(&state.db).enabled);
-        assert_eq!(state.proxy_ctl.addr(), None, "this test state has no --proxy-bind, so the proxy goes away again");
+        assert_eq!(state.proxy_ctl.addr(), Some(original), "the proxy is back on --proxy-bind");
+        assert!(answers(original).await && closes(now.port()).await);
+        assert!(!state.proxy.is_trusting_local_forwarding());
     }
 
     #[tokio::test]
     async fn a_failed_start_puts_the_proxy_back_and_says_why() {
-        let state = fake_state();
-        let original: SocketAddr = ([127, 0, 0, 1], test_port()).into();
-        state.proxy_ctl.bind(state.proxy.clone(), Some(original)).await.unwrap();
+        let (state, original) = serving_state().await;
         fake(&state).fail_apply.store(true, Relaxed);
 
         start_enable(&state, Mode::LetsEncrypt, None).unwrap();
@@ -1146,6 +1647,123 @@ mod tests {
         assert!(fake(&state).calls.lock().unwrap().contains(&"stop".to_string()), "a half-started Caddy is stopped");
         assert!(state.https.log.tail(20).iter().any(|l| l.contains("FAILED") && l.contains("port 443")));
         assert!(!state.proxy.is_trusting_local_forwarding(), "the headers are not trusted unless HTTPS is on");
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_that_cannot_be_undone_says_that_too_and_can_be_tried_again() {
+        let (state, original) = serving_state().await;
+        fake(&state).fail_apply.store(true, Relaxed);
+        *fake(&state).thief.lock().unwrap() = Some(original);
+        start_enable(&state, Mode::Internal, None).unwrap();
+        let err = wait_job(&state).await.unwrap_err();
+        assert!(err.contains("port 443 is in use") && err.contains("Putting things back failed too") && err.contains(&original.to_string()), "{err}");
+        assert!(!state.https.active());
+
+        // The same again once the address is free: this time everything is put back properly, even
+        // though the proxy was left on loopback by the first failure.
+        *fake(&state).stolen.lock().unwrap() = None;
+        start_enable(&state, Mode::Internal, None).unwrap();
+        let err = wait_job(&state).await.unwrap_err();
+        assert!(!err.contains("Putting things back failed"), "{err}");
+        assert_eq!(state.proxy_ctl.addr(), Some(original));
+        assert!(answers(original).await);
+    }
+
+    #[tokio::test]
+    async fn turning_https_off_fails_out_loud_when_the_public_port_is_gone_and_can_be_tried_again() {
+        let (state, original) = serving_state().await;
+        start_enable(&state, Mode::Internal, None).unwrap();
+        wait_job(&state).await.unwrap();
+        fake(&state).calls.lock().unwrap().clear();
+        *fake(&state).thief.lock().unwrap() = Some(original);
+
+        start_disable(&state).unwrap();
+        let err = wait_job(&state).await.unwrap_err();
+        assert!(err.contains(&original.to_string()) && err.contains("HTTPS is still on") && err.contains("turn HTTPS off again"), "{err}");
+        assert!(state.https.active() && Settings::load(&state.db).enabled, "it does not claim to be off");
+        assert_eq!(*fake(&state).calls.lock().unwrap(), vec!["stop", "install", "apply", "ready"], "Caddy is brought back so the sites stay up");
+        assert!(answers(state.proxy_ctl.addr().unwrap()).await, "and the proxy behind it still answers");
+
+        *fake(&state).stolen.lock().unwrap() = None;
+        start_disable(&state).unwrap();
+        assert!(wait_job(&state).await.unwrap().contains("HTTPS is off"));
+        assert!(!state.https.active() && !Settings::load(&state.db).enabled);
+        assert_eq!(state.proxy_ctl.addr(), Some(original));
+        assert!(answers(original).await);
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_gets_its_own_https_address_and_keeps_it() {
+        let (state, _) = serving_state().await;
+        start_dashboard(&state, " Dash.Example.com ", Mode::Internal, None).unwrap();
+        assert_eq!(wait_job(&state).await.unwrap(), "The dashboard is at https://dash.example.com:0");
+        assert_eq!(*fake(&state).calls.lock().unwrap(), vec!["install", "validate", "apply", "ready", "visit"]);
+        assert!(state.https.active() && state.proxy.knows_host("dash.example.com"));
+        assert_eq!(state.proxy.upstream_of(DASHBOARD).unwrap().port, state.opts.dashboard_bind.port());
+        assert_eq!(dashboard_hosts(&state), vec!["dash.example.com"], "remembered for the next start");
+        let p = state.https.progress();
+        assert!(!p.running && p.last.unwrap().is_ok() && p.log.iter().any(|l| l.contains("getting a certificate for dash.example.com")));
+        // Turning HTTPS off later leaves the name alone.
+        start_disable(&state).unwrap();
+        wait_job(&state).await.unwrap();
+        assert!(state.proxy.knows_host("dash.example.com"));
+        // Until it is taken away.
+        start_remove_dashboard(&state).unwrap();
+        assert!(wait_job(&state).await.unwrap().contains("address was removed"));
+        assert!(!state.proxy.knows_host("dash.example.com") && dashboard_hosts(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_certificate_for_the_dashboard_puts_everything_back() {
+        let (state, original) = serving_state().await;
+        fake(&state).no_certificate.store(true, Relaxed);
+        start_dashboard(&state, "dash.example.com", Mode::Internal, None).unwrap();
+        let err = wait_job(&state).await.unwrap_err();
+        assert!(err.contains("https://dash.example.com does not answer") && !err.contains("failed too"), "{err}");
+        assert!(!state.https.active() && !Settings::load(&state.db).enabled, "HTTPS was off before, so it is off again");
+        assert!(!state.proxy.knows_host("dash.example.com") && dashboard_hosts(&state).is_empty());
+        assert_eq!(state.proxy_ctl.addr(), Some(original));
+
+        // With HTTPS already on for the sites, it stays on, with the settings it had.
+        start_enable(&state, Mode::Internal, Some("ops@example.com".into())).unwrap();
+        wait_job(&state).await.unwrap();
+        start_dashboard(&state, "dash.example.com", Mode::Internal, None).unwrap();
+        wait_job(&state).await.unwrap_err();
+        assert!(state.https.active() && answers(state.proxy_ctl.addr().unwrap()).await);
+        assert_eq!(Settings::load(&state.db), Settings { enabled: true, mode: Mode::Internal, email: Some("ops@example.com".into()) });
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_name_that_cannot_work_is_refused_before_anything_changes() {
+        let (state, _) = serving_state().await;
+        let id = state.db.create_project("api", "/r", "main").unwrap();
+        state.db.set_project_domains(id, &["app.example.com".into()]).unwrap();
+        for (bad, why) in [("localhost", "full domain name"), ("203.0.113.9", "full domain name"), ("a b.com", "not a valid"), ("", "not a valid"), ("APP.example.com", "belongs to a project")] {
+            let err = start_dashboard(&state, bad, Mode::Internal, None).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        assert!(start_dashboard(&state, "dash.example.com", Mode::LetsEncrypt, Some("nope".into())).is_err());
+        assert!(!state.https.progress().running);
+        // No DNS record: Let's Encrypt would only count it as a failure against the name.
+        fake(&state).no_dns.store(true, Relaxed);
+        start_dashboard(&state, "dash.example.com", Mode::LetsEncrypt, None).unwrap();
+        assert!(wait_job(&state).await.unwrap_err().contains("does not resolve"));
+        assert!(fake(&state).calls.lock().unwrap().is_empty() && dashboard_hosts(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_busy_port_stops_the_change_before_the_proxy_is_touched() {
+        let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let busy = held.local_addr().unwrap().port();
+        let original = free();
+        let state = build_test_state(Some(original), Host::Fake(FakeHost { ports: (original.port(), busy), ..Default::default() }), 0);
+        state.proxy_ctl.bind(state.proxy.clone(), Some(original)).await.unwrap();
+        start_enable(&state, Mode::Internal, None).unwrap();
+        let err = wait_job(&state).await.unwrap_err();
+        assert!(err.contains(&format!("port {busy} is already in use")), "{err}");
+        assert_eq!(*fake(&state).calls.lock().unwrap(), vec!["install", "validate"], "Caddy was never started or stopped");
+        assert!(!state.https.log.tail(20).iter().any(|l| l.contains("moving")), "and the proxy never moved");
+        assert_eq!(state.proxy_ctl.addr(), Some(original));
     }
 
     #[tokio::test]
@@ -1165,7 +1783,6 @@ mod tests {
     #[tokio::test]
     async fn the_proxy_listener_moves_and_a_failed_move_restores_the_old_one() {
         let state = fake_state();
-        let free = || SocketAddr::from(([127, 0, 0, 1], test_port()));
         let (a, b) = (free(), free());
         state.proxy_ctl.bind(state.proxy.clone(), Some(a)).await.unwrap();
         state.proxy_ctl.bind(state.proxy.clone(), Some(b)).await.unwrap();
@@ -1176,16 +1793,62 @@ mod tests {
         assert!(err.to_string().contains("cannot listen"), "{err}");
         assert_eq!(state.proxy_ctl.addr(), Some(b));
         assert!(tokio::net::TcpStream::connect(b).await.is_ok());
+        // Somewhere that needs the same port: the old one has to go first, and comes back if the
+        // new one cannot be had (192.0.2.1 is an example address no machine has).
+        let same_port = |ip: &str| SocketAddr::new(ip.parse().unwrap(), b.port());
+        state.proxy_ctl.bind(state.proxy.clone(), Some(same_port("0.0.0.0"))).await.unwrap();
+        assert!(answers(b).await);
+        assert!(state.proxy_ctl.bind(state.proxy.clone(), Some(same_port("192.0.2.1"))).await.is_err());
+        assert_eq!(state.proxy_ctl.addr(), Some(same_port("0.0.0.0")));
+        assert!(answers(b).await);
         // Taking it away closes it.
         state.proxy_ctl.bind(state.proxy.clone(), None).await.unwrap();
         assert_eq!(state.proxy_ctl.addr(), None);
         assert!(closes(b.port()).await);
     }
 
+    #[tokio::test]
+    async fn the_old_address_keeps_answering_while_the_new_one_cannot_be_opened() {
+        let (state, original) = serving_state().await;
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (s, busy) = (state.clone(), held.local_addr().unwrap());
+        let moving = tokio::spawn(async move { s.proxy_ctl.bind(s.proxy.clone(), Some(busy)).await });
+        let mut tries = 0;
+        while !moving.is_finished() {
+            assert!(answers(original).await, "closed while the new address was still being tried");
+            tries += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(moving.await.unwrap().is_err() && tries > 1);
+        assert_eq!(state.proxy_ctl.addr(), Some(original));
+    }
+
+    #[tokio::test]
+    async fn an_address_that_was_only_just_released_is_waited_for() {
+        let state = fake_state();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(state.proxy_ctl.bind(state.proxy.clone(), Some(addr)).await.unwrap(), Some(addr));
+    }
+
+    #[test]
+    fn only_the_same_port_on_overlapping_addresses_gets_in_the_way() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for (x, y) in [("127.0.0.1:80", "127.0.0.1:80"), ("0.0.0.0:80", "127.0.0.1:80"), ("[::]:80", "0.0.0.0:80"), ("[::]:80", "192.0.2.1:80"), ("[::ffff:192.0.2.1]:80", "192.0.2.1:80")] {
+            assert!(overlap(a(x), a(y)) && overlap(a(y), a(x)), "{x} {y}");
+        }
+        for (x, y) in [("127.0.0.1:80", "127.0.0.1:81"), ("0.0.0.0:80", "127.0.0.1:8081"), ("192.0.2.1:80", "127.0.0.1:80"), ("0.0.0.0:80", "[::1]:80"), ("0.0.0.0:0", "0.0.0.0:0")] {
+            assert!(!overlap(a(x), a(y)) && !overlap(a(y), a(x)), "{x} {y}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn moving_the_proxy_releases_the_old_port_on_a_multi_threaded_runtime_too() {
         let state = fake_state();
-        let free = || SocketAddr::from(([127, 0, 0, 1], test_port()));
         let (a, b) = (free(), free());
         state.proxy_ctl.bind(state.proxy.clone(), Some(a)).await.unwrap();
         // serve() waits on the control for shutdown the whole time the server runs; that wait must not
@@ -1205,24 +1868,157 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("wait() returns after shutdown").unwrap();
     }
 
+    /// A server that is about to start: nothing is bound yet. Returns `--proxy-bind`'s address and the
+    /// loopback one.
+    fn starting_state(https_on: bool, caddy: FakeHost) -> (AppState, SocketAddr, SocketAddr) {
+        let (public, internal) = (free(), free());
+        let state = build_test_state(Some(public), Host::Fake(caddy), internal.port());
+        Settings { enabled: https_on, mode: Mode::Internal, email: None }.save(&state.db).unwrap();
+        (state, public, internal)
+    }
+
+    #[test]
+    fn a_hosted_app_cannot_open_the_port_every_request_arrives_on() {
+        assert!(internal_port(false) < 512, "only root can open it, and RPC programs do not pick it");
+        assert!(internal_port(true) >= 1024, "--dev does not run as root");
+    }
+
+    #[tokio::test]
+    async fn a_caddy_left_behind_by_a_killed_turn_on_gives_its_port_back_at_the_next_start() {
+        // Killed between starting Caddy and saving that HTTPS is on: "off", but Caddy has the port.
+        let (state, public, _) = starting_state(false, FakeHost { running: AtomicBool::new(true), ..Default::default() });
+        *fake(&state).holds.lock().unwrap() = Some(listen(public).await.unwrap().into_std().unwrap());
+        startup(&state).await.expect("the dashboard must be reachable again");
+        assert_eq!(*fake(&state).calls.lock().unwrap(), vec!["stop"]);
+        assert_eq!(state.proxy_ctl.addr(), Some(public));
+        assert!(answers(public).await && !state.https.active());
+        // Nothing left behind, nothing to stop.
+        let (state, public, _) = starting_state(false, FakeHost::default());
+        startup(&state).await.unwrap();
+        assert!(fake(&state).calls.lock().unwrap().is_empty() && answers(public).await);
+    }
+
+    #[tokio::test]
+    async fn a_database_that_does_not_answer_is_not_taken_for_https_being_off() {
+        let (state, _, _) = starting_state(true, FakeHost { running: AtomicBool::new(true), ..Default::default() });
+        state.db.with(|c| Ok(c.execute("ALTER TABLE settings RENAME TO settings_gone", ())?)).unwrap();
+        let err = startup(&state).await.unwrap_err();
+        assert!(err.to_string().contains("could not read whether HTTPS is on"), "{err:#}");
+        assert!(fake(&state).calls.lock().unwrap().is_empty(), "Caddy is left alone");
+    }
+
+    #[tokio::test]
+    async fn when_the_loopback_port_is_taken_caddy_makes_way_for_plain_http() {
+        let (state, public, internal) = starting_state(true, FakeHost { running: AtomicBool::new(true), ..Default::default() });
+        // As on a real server: Caddy is running and has the public port.
+        *fake(&state).holds.lock().unwrap() = Some(listen(public).await.unwrap().into_std().unwrap());
+        let _other_program = listen(internal).await.unwrap();
+        startup(&state).await.expect("plain HTTP is better than nothing");
+        assert_eq!(state.proxy_ctl.addr(), Some(public));
+        assert!(answers(public).await);
+        assert_eq!(*fake(&state).calls.lock().unwrap(), vec!["stop"]);
+        let err = wait_job(&state).await.unwrap_err();
+        assert!(err.contains(&internal.to_string()) && err.contains("already in use") && err.contains(&format!("plain HTTP on {public}")), "{err}");
+        assert!(!state.https.active() && !state.proxy.is_trusting_local_forwarding(), "the sites are not behind Caddy");
+        assert!(Settings::load(&state.db).enabled, "the choice is kept for the next start");
+    }
+
     #[tokio::test]
     async fn after_a_restart_https_comes_back_with_the_proxy_on_loopback() {
-        let state = fake_state();
-        Settings { enabled: true, mode: Mode::Internal, email: None }.save(&state.db).unwrap();
-        assert_eq!(startup_proxy_addr(&state), Some(state.https.internal_addr()), "the proxy starts on loopback, not on --proxy-bind");
-        startup(&state).await;
-        for _ in 0..100 {
-            if fake(&state).calls.lock().unwrap().contains(&"ready".to_string()) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let (state, _, internal) = starting_state(true, FakeHost::default());
+        // The port is free a moment later, so there is time to look at what comes first.
+        let held = listen(internal).await.unwrap();
+        let s = state.clone();
+        let starting = tokio::spawn(async move { startup(&s).await });
+        while !starting.is_finished() && !state.proxy.is_trusting_local_forwarding() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert!(!starting.is_finished(), "Caddy's headers are believed before the first connection can arrive");
+        drop(held);
+        starting.await.unwrap().unwrap();
+        assert!(wait_job(&state).await.unwrap().contains("after a restart"));
         assert_eq!(*fake(&state).calls.lock().unwrap(), vec!["install", "apply", "ready"], "Caddy is brought back up");
-        assert!(state.https.active());
-        // With HTTPS off, startup does nothing and the proxy uses --proxy-bind.
-        let off = fake_state();
-        assert_eq!(startup_proxy_addr(&off), off.opts.proxy_bind);
-        startup(&off).await;
-        assert!(fake(&off).calls.lock().unwrap().is_empty());
+        assert_eq!(state.proxy_ctl.addr(), Some(internal), "on loopback, not on --proxy-bind");
+        assert!(state.https.active() && state.proxy.is_trusting_local_forwarding());
+    }
+
+    #[tokio::test]
+    async fn turning_https_on_believes_caddy_first_and_shows_the_dashboard_last() {
+        let (state, public, internal) = starting_state(false, FakeHost { ports: (0, 0), ..Default::default() });
+        startup(&state).await.unwrap();
+        // The move has to wait for the loopback port, so there is time to look.
+        let held = listen(internal).await.unwrap();
+        start_dashboard(&state, "dash.example.com", Mode::Internal, None).unwrap();
+        while state.https.progress().running && !state.https.log.tail(20).iter().any(|l| l.contains("moving")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(state.https.progress().running && answers(public).await, "the proxy has not moved yet");
+        assert!(state.proxy.is_trusting_local_forwarding(), "Caddy's headers are believed before the first connection can arrive");
+        assert!(dashboard_hosts(&state).is_empty() && !state.proxy.knows_host("dash.example.com"), "no sign-in page over plain HTTP");
+        drop(held);
+        wait_job(&state).await.unwrap();
+        assert_eq!(state.proxy_ctl.addr(), Some(internal));
+        assert!(state.proxy.knows_host("dash.example.com"));
+
+        // If the port never becomes free, the headers are not believed afterwards.
+        let (state, public, internal) = starting_state(false, FakeHost { ports: (0, 0), ..Default::default() });
+        startup(&state).await.unwrap();
+        let _held = listen(internal).await.unwrap();
+        start_enable(&state, Mode::Internal, None).unwrap();
+        assert!(wait_job(&state).await.unwrap_err().contains("could not move"));
+        assert!(!state.proxy.is_trusting_local_forwarding() && answers(public).await);
+    }
+
+    #[tokio::test]
+    async fn a_caddy_that_cannot_be_stopped_is_part_of_the_error() {
+        let (state, _) = serving_state().await;
+        fake(&state).fail_apply.store(true, Relaxed);
+        fake(&state).fail_stop.store(true, Relaxed);
+        start_enable(&state, Mode::Internal, None).unwrap();
+        let err = wait_job(&state).await.unwrap_err();
+        assert!(err.contains("port 443 is in use") && err.contains("Putting things back failed too: could not stop Caddy"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_caddy_that_only_gets_one_of_its_ports_is_not_taken_for_a_working_one() {
+        let (http, tls) = (free(), free());
+        let dir = scratch("ready");
+        let host = Host::Child(Box::new(ChildCaddy { bin: "caddy".into(), dir: dir.clone(), ports: (http.port(), tls.port()), child: tokio::sync::Mutex::new(None) }));
+        let log = Log::new(dir.join("setup.log"));
+        // Another program has the HTTP port; Caddy opens the other one and gives up a moment later.
+        let _other = listen(http).await.unwrap();
+        let brief = listen(tls).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(brief);
+        });
+        assert!(host.wait_ready(&log).await.unwrap_err().to_string().contains("did not start answering"));
+        let _stays = listen(tls).await.unwrap();
+        host.wait_ready(&log).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_certificate_always_gets_a_reason_unless_the_site_works_after_all() {
+        use crate::domaincheck::{Dns, Finding, Probe};
+        let check = |outcome, findings: &[(Level, &str)]| crate::https_ui::CheckResult {
+            domain: "dash.example.com".into(),
+            dns: Dns::ThisServer,
+            https: Probe { outcome, server: None, preview_error: false },
+            findings: findings.iter().map(|(level, text)| Finding { level: *level, text: (*text).into() }).collect(),
+        };
+        assert_eq!(why_no_certificate(&check(Outcome::Reached, &[(Level::Warn, "slow")])), None);
+        let found = [(Level::Ok, "DNS is right."), (Level::Error, "Port 443 is closed."), (Level::Warn, "No IPv6.")];
+        assert_eq!(why_no_certificate(&check(Outcome::NoConnection, &found)).unwrap(), "Port 443 is closed. No IPv6.");
+        assert!(why_no_certificate(&check(Outcome::Tls, &[(Level::Ok, "DNS is right.")])).unwrap().contains("journalctl -u rhinoserve-caddy"));
+    }
+
+    #[test]
+    fn a_caddy_that_is_not_ours_is_reported_also_when_it_only_starts_at_boot() {
+        assert_eq!(other_caddy(false, false), None);
+        for (active, enabled, what) in [(true, true, "already running"), (true, false, "already running"), (false, true, "starts again when this server does")] {
+            let why = other_caddy(active, enabled).unwrap();
+            assert!(why.contains(what) && why.contains("sudo systemctl disable --now caddy"), "{why}");
+        }
     }
 }

@@ -470,8 +470,8 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
 /// Rebuild the proxy's host table from the database (plus the dashboard's own hostname).
 pub fn sync_hosts(state: &AppState) -> Result<()> {
     let mut hosts: HashMap<String, i64> = state.db.all_domains()?.into_iter().collect();
-    if let Some(host) = &state.opts.dashboard_host {
-        hosts.insert(host.clone(), DASHBOARD);
+    for host in crate::https::dashboard_hosts(state) {
+        hosts.insert(host, DASHBOARD);
     }
     state.proxy.set_hosts(hosts);
     Ok(())
