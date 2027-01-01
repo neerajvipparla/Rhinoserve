@@ -33,9 +33,7 @@ fn known_domains(state: &AppState) -> Result<Vec<(String, String)>, AppError> {
         .into_iter()
         .map(|(d, id)| (d, names.get(&id).cloned().unwrap_or_default()))
         .collect();
-    if let Some(host) = &state.opts.dashboard_host {
-        out.push((host.clone(), "the dashboard".into()));
-    }
+    out.extend(https::dashboard_hosts(state).into_iter().map(|host| (host, "the dashboard".into())));
     out.sort();
     out.dedup();
     Ok(out)
@@ -80,6 +78,9 @@ pub struct EnableForm {
     mode: String,
     #[serde(default)]
     email: String,
+    /// Also serve the dashboard on this name.
+    #[serde(default)]
+    dashboard: String,
 }
 
 pub async fn enable(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<EnableForm>) -> Res {
@@ -94,10 +95,16 @@ pub async fn enable(State(state): State<AppState>, AuthUser(user): AuthUser, Cli
         return refuse("choose how visitors reach this server".into()).await;
     };
     let email = Some(f.email.trim().to_string()).filter(|e| !e.is_empty());
-    if let Err(e) = https::start_enable(&state, mode, email) {
+    let dashboard = f.dashboard.trim();
+    let (started, detail) = if dashboard.is_empty() {
+        (https::start_enable(&state, mode, email), format!("mode {}", mode.as_str()))
+    } else {
+        (https::start_dashboard(&state, dashboard, mode, email), format!("mode {}, dashboard {dashboard}", mode.as_str()))
+    };
+    if let Err(e) = started {
         return refuse(e).await;
     }
-    state.audit(&user.username, &ip, "https.enable", "https", &format!("mode {}", mode.as_str()));
+    state.audit(&user.username, &ip, "https.enable", "https", &detail);
     Ok(Redirect::to("/https").into_response())
 }
 
@@ -107,6 +114,31 @@ pub async fn disable(State(state): State<AppState>, AuthUser(user): AuthUser, Cl
         return Ok(html_status(StatusCode::BAD_REQUEST, page));
     }
     state.audit(&user.username, &ip, "https.disable", "https", "");
+    Ok(Redirect::to("/https").into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DashboardForm {
+    /// Empty: take its name away.
+    name: String,
+}
+
+/// Give the dashboard a name while HTTPS is on, change it, or take it away.
+pub async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Form(f): Form<DashboardForm>) -> Res {
+    let name = f.name.trim();
+    let started = if name.is_empty() {
+        https::start_remove_dashboard(&state)
+    } else if state.https.active() {
+        let now = https::Settings::load(&state.db);
+        https::start_dashboard(&state, name, now.mode, now.email)
+    } else {
+        Err("HTTPS is off. Turn it on first: that form has a field for the dashboard's address".into())
+    };
+    if let Err(e) = started {
+        let page = render(&state, &user, Some(&e), None, None).await?;
+        return Ok(html_status(StatusCode::BAD_REQUEST, page));
+    }
+    state.audit(&user.username, &ip, "https.dashboard", "https", if name.is_empty() { "removed" } else { name });
     Ok(Redirect::to("/https").into_response())
 }
 
@@ -203,26 +235,29 @@ pub fn view(d: &PageData) -> Markup {
                         @match (&v.host.installed, v.host.running) {
                             (Some(ver), true) => { (badge("success", "running")) " " span.muted { (ver) } }
                             (Some(ver), false) => { (badge("outline", "installed")) " " span.muted { (ver) } }
-                            (None, _) => { (badge("outline", "not installed")) " " span.muted { "rhinoserve downloads it when you turn HTTPS on" } }
+                            (None, _) => { (badge("outline", "not installed")) " " span.muted { "Rhino Serve downloads it when you turn HTTPS on" } }
                         }
                     }
                     dt { "Visitors connect to" }
-                    dd { @if v.active { code { "ports " (http_port) " and " (https_port) } " (Caddy)" } @else { span.muted { "rhinoserve's proxy directly" } } }
+                    dd { @if v.active { code { "ports " (http_port) " and " (https_port) } " (Caddy)" } @else { span.muted { "Rhino Serve's proxy directly" } } }
                     @if v.active {
-                        dt { "rhinoserve's proxy" }
+                        dt { "Rhino Serve's proxy" }
                         dd { code { (d.internal.clone().unwrap_or_else(|| "?".into())) } " " span.muted { "(only reachable from this machine)" } }
                     }
                 }
             }))
 
             @if v.active {
-                (card(Some("Turn off HTTPS"), Some("Visitors go back to reaching rhinoserve's proxy directly, as before. Certificates are kept."), html! {
-                    form method="post" action="/https/disable" onsubmit="return confirm('Turn HTTPS off? Sites will be served over plain HTTP again.')" {
+                (card(Some("Turn off HTTPS"), Some("Visitors go back to reaching Rhino Serve's proxy directly, as before. Certificates are kept."), html! {
+                    @if let Some(name) = &v.dashboard {
+                        p.help { "This dashboard stays at " code { (name) } ", but over plain HTTP: a password typed there can be read on its way. To prevent that, remove its address first." }
+                    }
+                    form method="post" action="/https/disable" onsubmit="return confirm('Turn HTTPS off? Sites, and this dashboard if it has an address, will be served over plain HTTP again.')" {
                         button.btn.destructive type="submit" disabled[v.running_job] { "Turn off HTTPS" }
                     }
                 }))
             } @else {
-                (card(Some("Turn on HTTPS"), Some("rhinoserve installs Caddy, moves its own proxy out of the way, and gets a certificate for each domain the first time someone visits it."), html! {
+                (card(Some("Turn on HTTPS"), Some("Rhino Serve installs Caddy, moves its own proxy out of the way, and gets a certificate for each domain the first time someone visits it."), html! {
                     @if let Some(why) = &v.host.blocker {
                         (alert("destructive", why))
                     }
@@ -247,12 +282,43 @@ pub fn view(d: &PageData) -> Markup {
                             input.input #em type="email" name="email" placeholder="you@example.com" autocomplete="off" value=(v.settings.email.clone().unwrap_or_default());
                             p.help { "Let's Encrypt writes to it only if a certificate is about to expire and cannot be renewed." }
                         }
+                        @if v.dashboard.is_none() {
+                            div.field {
+                                label for="dh" { "Dashboard address (optional)" }
+                                input.input #dh name="dashboard" placeholder="dash.example.com" autocomplete="off";
+                                p.help { "A domain for this dashboard, so that you can sign in to it over HTTPS too. Point its DNS at this server first." }
+                            }
+                        }
                         div.field { button.btn type="submit" disabled[v.running_job || !v.host.can_manage] { (icon("check")) "Turn on HTTPS" } }
                     }
                     p.help {
                         "Before you start: each domain's DNS must point at this server (or at Cloudflare), and ports "
                         code { "80" } " and " code { "443" } " must be free on this machine and open in your firewall or cloud security group. "
-                        "rhinoserve checks the ports first and puts everything back if anything fails."
+                        "Rhino Serve checks the ports first and puts everything back if anything fails."
+                    }
+                }))
+            }
+
+            @if v.active || v.dashboard.is_some() {
+                (card(Some("Dashboard address"), Some("A domain for this dashboard, so that you can sign in to it from anywhere."), html! {
+                    @if let (Some(name), false) = (&v.dashboard, v.active) {
+                        (alert("destructive", &format!("HTTPS is off, so http://{name} shows the sign-in page over plain HTTP: a password typed there can be read on its way. Turn HTTPS on, or remove the address.")))
+                    }
+                    @if v.active {
+                        form method="post" action="/https/dashboard" {
+                            div.field {
+                                label for="dn" { "Domain" }
+                                input.input #dn name="name" required placeholder="dash.example.com" autocomplete="off" value=(v.dashboard.clone().unwrap_or_default());
+                                p.help { "Point its DNS at this server first. If you change it, the old address stops working." }
+                            }
+                            div.field { button.btn type="submit" disabled[v.running_job] { "Save" } }
+                        }
+                    }
+                    @if let Some(name) = &v.dashboard {
+                        form method="post" action="/https/dashboard" onsubmit="return confirm('Remove the address? If you opened this page through it, you need another way in, such as SSH.')" {
+                            input type="hidden" name="name" value="";
+                            button.btn.outline type="submit" disabled[v.running_job] { "Remove " (name) }
+                        }
                     }
                 }))
             }
@@ -342,7 +408,7 @@ mod tests {
     async fn enabling_through_the_form_runs_the_job_audits_it_and_the_page_then_offers_to_turn_it_off() {
         let s = state();
         let u = user(&s);
-        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into()), Form(EnableForm { mode: "internal".into(), email: "ops@example.com".into() })).await.ok().unwrap();
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into()), Form(EnableForm { mode: "internal".into(), email: "ops@example.com".into(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         for _ in 0..200 {
             if !s.https.view(&s).await.running_job {
@@ -361,18 +427,56 @@ mod tests {
         assert_eq!((status["active"].as_bool(), status["mode"].as_str(), status["job"]["running"].as_bool()), (Some(true), Some("internal"), Some(false)));
         assert!(status["job"]["ok"].as_str().unwrap().contains("HTTPS is on"));
 
+        // The same form can give the dashboard a name of its own; a bad one is refused on the spot.
+        let named = |name: &str| enable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into()), Form(EnableForm { mode: "internal".into(), email: String::new(), dashboard: name.into() }));
+        let r = named("203.0.113.9").await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("not a full domain name"));
+        assert_eq!(named("dash.example.com").await.ok().unwrap().status(), StatusCode::SEE_OTHER);
+        while s.https.progress().running {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let page = render(&s, &u, None, None, None).await.ok().unwrap().into_string();
+        assert!(page.contains("The dashboard is at https://dash.example.com"), "{page}");
+        assert!(s.db.recent_audit(10, None).unwrap().iter().any(|e| e.detail == "mode internal, dashboard dash.example.com"));
+
+        // Later it can be changed and removed, and turning HTTPS off says what happens to it.
+        let rename = |name: &str| dashboard(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into()), Form(DashboardForm { name: name.into() }));
+        let done = || async {
+            while s.https.progress().running {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            render(&s, &u, None, None, None).await.ok().unwrap().into_string()
+        };
+        assert!(page.contains("This dashboard stays at <code>dash.example.com</code>") && page.contains("Remove dash.example.com"), "{page}");
+        assert_eq!(rename("203.0.113.9").await.ok().unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(rename("panel.example.com").await.ok().unwrap().status(), StatusCode::SEE_OTHER);
+        assert!(done().await.contains("Remove panel.example.com"));
+        assert_eq!(https::dashboard_hosts(&s), vec!["panel.example.com"]);
+
         let r = disable(State(s.clone()), AuthUser(u.clone()), ClientIp("127.0.0.1".into())).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let page = done().await;
+        assert!(page.contains("http://panel.example.com shows the sign-in page over plain HTTP") && page.contains("Remove panel.example.com"), "{page}");
+        assert!(!page.contains("name=\"dashboard\""), "one place to change it");
+        let r = rename("dash.example.com").await.ok().unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body(r).await.contains("HTTPS is off. Turn it on first"));
+        assert_eq!(rename("").await.ok().unwrap().status(), StatusCode::SEE_OTHER);
+        let page = done().await;
+        assert!(!page.contains("panel.example.com shows") && page.contains("name=\"dashboard\""), "{page}");
+        let audit = s.db.recent_audit(10, None).unwrap();
+        assert!(["panel.example.com", "removed"].iter().all(|d| audit.iter().any(|e| e.action == "https.dashboard" && e.detail == *d)));
     }
 
     #[tokio::test]
     async fn bad_input_and_a_blocked_host_are_explained_not_silently_ignored() {
         let s = state();
         let u = user(&s);
-        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "bogus".into(), email: String::new() })).await.ok().unwrap();
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "bogus".into(), email: String::new(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert!(body(r).await.contains("choose how visitors reach this server"));
-        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: "not an email".into() })).await.ok().unwrap();
+        let r = enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: "not an email".into(), dashboard: String::new() })).await.ok().unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert!(body(r).await.contains("does not look like an email"));
         assert!(!Settings::load(&s.db).enabled);
@@ -382,7 +486,7 @@ mod tests {
         if let Host::Fake(f) = &s.https.host {
             f.fail_apply.store(true, Relaxed);
         }
-        enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: String::new() })).await.ok().unwrap();
+        enable(State(s.clone()), AuthUser(u.clone()), ClientIp("1.1.1.1".into()), Form(EnableForm { mode: "letsencrypt".into(), email: String::new(), dashboard: String::new() })).await.ok().unwrap();
         for _ in 0..200 {
             if !s.https.view(&s).await.running_job {
                 break;
@@ -412,12 +516,13 @@ mod tests {
             running_job: false,
             last: None,
             log: vec![],
+            dashboard: None,
         };
         let probe = Probe { outcome: domaincheck::Outcome::Other { status: 404 }, server: Some("cloudflare".into()), preview_error: true };
         let findings = domaincheck::diagnose("api.example.com", &Dns::Cloudflare, &probe, &probe, true, None);
         let c = CheckResult { domain: "api.example.com".into(), dns: Dns::Cloudflare, https: probe, findings };
-        let html = view(&PageData { user: "admin", v: &v, domains: &[("api.example.com".into(), "api".into())], check: Some(&c), error: None, note: None, internal: Some("127.0.0.1:8081".into()), refresh: false }).into_string();
-        for needle in ["Check: api.example.com", "goes through Cloudflare", "Preview enabled", "problem", "Turn off HTTPS", "127.0.0.1:8081", "ports 80 and 443"] {
+        let html = view(&PageData { user: "admin", v: &v, domains: &[("api.example.com".into(), "api".into())], check: Some(&c), error: None, note: None, internal: Some("127.0.0.1:480".into()), refresh: false }).into_string();
+        for needle in ["Check: api.example.com", "goes through Cloudflare", "Preview enabled", "problem", "Turn off HTTPS", "127.0.0.1:480", "ports 80 and 443"] {
             assert!(html.contains(needle), "missing {needle}");
         }
     }

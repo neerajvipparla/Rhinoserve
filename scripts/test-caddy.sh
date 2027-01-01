@@ -49,15 +49,17 @@ SERVER_PID=$!
 for _ in $(seq 1 50); do curl -sf "$BASE/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
 curl -s -c "$JAR" -o /dev/null -d 'username=admin&password=password123' "$BASE/login"
 
-# ---- Caddy: the generated Caddyfile, plus two lines only a test needs ----
+# ---- Caddy: the generated Caddyfile, plus one line only a test needs ----
 "$BIN" caddy-config --dashboard "127.0.0.1:$B" --upstream "127.0.0.1:$P" --internal --http-port "$H" --https-port "$S" \
-  | awk 'done == 0 && /^[{]$/ { print; print "\tskip_install_trust"; print "\tadmin off"; done = 1; next } { print }' >"$WORK/Caddyfile"
+  | awk 'done == 0 && /^[{]$/ { print; print "\tskip_install_trust"; done = 1; next } { print }' >"$WORK/Caddyfile"
 # Never let a test touch the machine's trust store (Caddy would otherwise try to `sudo`).
 awk '/skip_install_trust/ {n++} END {exit n == 1 ? 0 : 1}' "$WORK/Caddyfile" || fail "the test Caddyfile does not skip trust installation"
 "$CADDY" validate --config "$WORK/Caddyfile" --adapter caddyfile >"$WORK/validate.log" 2>&1 && pass "the generated Caddyfile is valid Caddy configuration" || { cat "$WORK/validate.log"; fail "caddy rejected the generated Caddyfile"; }
 XDG_DATA_HOME="$WORK/caddy-data" XDG_CONFIG_HOME="$WORK/caddy-config" "$CADDY" run --config "$WORK/Caddyfile" --adapter caddyfile >"$WORK/caddy.log" 2>&1 &
 CADDY_PID=$!
 for _ in $(seq 1 50); do curl -sk --max-time 2 -o /dev/null --resolve "dash.localhost:$S:127.0.0.1" "https://dash.localhost:$S/healthz" && break; sleep 0.2; done
+
+if curl -s --max-time 2 -o /dev/null http://127.0.0.1:2019/config/; then fail "Caddy's control port is open to every program here"; else pass "Caddy's control port is off"; fi
 
 # ---- a project ----
 curl -s -b "$JAR" -o /dev/null -d "name=echo&repo_url=$WORK/app&branch=main" "$BASE/projects"
