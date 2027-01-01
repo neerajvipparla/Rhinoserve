@@ -91,13 +91,15 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
         let _ = remove_if_there(&sys.path(CADDY_STATE[1]));
     } else if data.is_dir() {
         // Programs, and an older copy of the database: not needed without Rhino Serve.
-        for leftover in ["previous", "updating", "download"] {
-            step(&format!("removed {leftover}"), remove_if_there(&data.join(leftover)));
+        for leftover in ["previous", "updating", "download"].map(|name| data.join(name)).into_iter().filter(|p| p.exists()) {
+            step(&format!("removed {}", leftover.display()), remove_if_there(&leftover));
         }
         // The project users are gone, and their numeric ids may go to someone else.
         step("closed the data to everyone but root", sys::make_dir(&data, 0o700));
     }
-    step(&format!("removed {OPT_DIR}"), remove_if_there(&sys.path(OPT_DIR)));
+    if sys.path(OPT_DIR).exists() {
+        step(&format!("removed {OPT_DIR}"), remove_if_there(&sys.path(OPT_DIR)));
+    }
     if !problems.is_empty() {
         bail!("some things could not be removed:\n  {}\nThe program is still there: fix these and run `rhinoserve uninstall` again.", problems.join("\n  "));
     }
