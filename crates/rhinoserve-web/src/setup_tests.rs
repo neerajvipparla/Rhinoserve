@@ -365,8 +365,8 @@ async fn a_form_acts_only_on_the_project_its_page_named() {
     // Deleted, and SQLite gives its number to the next one.
     state.db.delete_project(web.id).unwrap();
     state.db.create_project("next", "/r", "main").unwrap();
-    refused("database", format!("{database}{url}"), "does not exist any more").await;
-    refused("deploy", deploy, "does not exist any more").await;
+    refused("database", format!("{database}{url}"), "is gone, or its secrets cannot be read").await;
+    refused("deploy", deploy, "is gone, or its secrets cannot be read").await;
     assert!(saved().iter().all(|(name, has)| *has == (name == "api")));
     let page = text(owner.get("/setup?step=deploy").await).await;
     assert!(page.contains("Add a project first") && page.contains("Finish setup") && !page.contains("Skip"), "nothing comes after it: {page}");

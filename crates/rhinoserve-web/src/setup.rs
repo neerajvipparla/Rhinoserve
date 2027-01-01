@@ -229,7 +229,7 @@ fn project_sent(state: &AppState, sent: &str) -> anyhow::Result<Result<Project, 
     Ok(match project_of(state)? {
         Some(p) if mark(&p) == sent => Ok(p),
         Some(p) => Err(format!("The page you sent was about another project. The setup is now about {}: check that this is the one you mean, then try again.", p.name)),
-        None => Err("The project that page was about does not exist any more.".into()),
+        None => Err("The project that page was about is gone, or its secrets cannot be read.".into()),
     })
 }
 
