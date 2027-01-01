@@ -47,7 +47,7 @@ h2{font-size:16px;font-weight:600;letter-spacing:-.01em}
 .topbar{position:sticky;top:0;z-index:20;background:color-mix(in oklab,var(--background) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
 .topbar .container{display:flex;align-items:center;gap:20px;height:56px}
 .brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:-.02em;text-decoration:none!important}
-.brand svg{width:20px;height:20px}
+.brand img{width:26px;height:26px;border-radius:6px}
 .nav{display:flex;gap:2px} .nav a{display:flex;align-items:center;gap:6px;padding:6px 12px;border-radius:calc(var(--radius) - 2px);color:var(--muted-foreground);text-decoration:none!important;font-weight:500}
 .nav a:hover{color:var(--foreground);background:var(--accent)} .nav a[aria-current=page]{color:var(--foreground);background:var(--accent)}
 .nav svg{width:15px;height:15px}
