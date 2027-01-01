@@ -66,7 +66,11 @@ impl Schedule {
 
     /// The last time it was due after `from`, up to and including `to`.
     pub fn last_between(&self, from: i64, to: i64) -> Option<i64> {
-        std::iter::successors(self.next_after(from), |t| self.next_after(*t)).take_while(|t| *t <= to).last()
+        let day = |ts| Some(self.zone.to_datetime(Timestamp::from_second(ts).ok()?).date());
+        let (first, last) = (day(from)?, day(to)?);
+        std::iter::successors(Some(last), |d| d.checked_sub(1.days()).ok())
+            .take_while(|d| *d >= first)
+            .find_map(|d| self.times_on(d).into_iter().rfind(|t| (from + 1..=to).contains(t)))
     }
 
     fn times_on(&self, date: Date) -> Vec<i64> {
@@ -194,6 +198,9 @@ mod tests {
         assert_eq!(s.last_between(ten, half + 5), Some(half), "the newest one, whatever was missed before");
         assert_eq!(s.last_between(ten, half), Some(half), "the end counts");
         assert_eq!(s.last_between(half, half + 599), None, "the start does not");
+        let daily = Schedule::parse("50 23 * * *", "Europe/Berlin").unwrap();
+        let midnight = at("2027-01-01T23:00:00Z"); // in Berlin
+        assert_eq!(daily.last_between(midnight - 3600, midnight + 300), Some(midnight - 600), "yesterday");
     }
 
     #[test]

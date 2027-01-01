@@ -65,6 +65,7 @@ pub struct Inner {
     pub proxy_ctl: crate::https::ProxyControl,
     /// HTTPS through a Caddy that rhinoserve installs and runs.
     pub https: crate::https::Https,
+    pub(crate) jobs: crate::jobs::Jobs,
 }
 
 #[derive(Clone)]
@@ -108,6 +109,7 @@ impl AppState {
             public_ports: Default::default(),
             proxy_ctl: Default::default(),
             https,
+            jobs: Default::default(),
         }))
     }
 

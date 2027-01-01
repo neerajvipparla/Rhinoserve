@@ -221,7 +221,8 @@ pub fn rotate_all(root: &Path, max_bytes: u64) -> usize {
         for file in files.flatten() {
             let name = file.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("app-") && name.ends_with(".log") {
+            // Everything a unit keeps open; a build log has an end.
+            if ["app-", "worker-", "job-"].iter().any(|kind| name.starts_with(kind)) && name.ends_with(".log") {
                 match rotate_if_large(&file.path(), max_bytes, (max_bytes / 4).max(1024)) {
                     Ok(true) => rotated += 1,
                     Ok(false) => {}
@@ -387,14 +388,16 @@ mod tests {
     }
 
     #[test]
-    fn rotate_all_finds_app_logs_only() {
+    fn rotate_all_finds_the_logs_of_what_keeps_running() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("projects/7/logs");
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(logs.join("app-3.log"), vec![b'a'; 5000]).unwrap();
         std::fs::write(logs.join("build-3.log"), vec![b'b'; 5000]).unwrap();
         std::fs::write(logs.join("app-4.log"), "tiny").unwrap();
-        assert_eq!(rotate_all(dir.path(), 1000), 1);
+        std::fs::write(logs.join("worker-3-queue.log"), vec![b'w'; 5000]).unwrap();
+        std::fs::write(logs.join("job-9-nightly.log"), vec![b'j'; 5000]).unwrap();
+        assert_eq!(rotate_all(dir.path(), 1000), 3);
         assert!(std::fs::metadata(logs.join("app-3.log")).unwrap().len() < 1000);
         assert_eq!(std::fs::metadata(logs.join("build-3.log")).unwrap().len(), 5000, "build logs are left alone");
         assert_eq!(rotate_all(&dir.path().join("nope"), 1000), 0);
