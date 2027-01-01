@@ -41,11 +41,31 @@ pub struct Data {
     pub dir: Option<PathBuf>,
     pub url: Option<String>,
     pub url_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
 }
 
 impl Data {
     pub fn given(&self) -> bool {
+        self.names_database() || self.key_file.is_some()
+    }
+
+    fn names_database(&self) -> bool {
         self.dir.is_some() || self.url.is_some() || self.url_file.is_some()
+    }
+
+    /// The database and key of the installed service, unless the owner named another database.
+    pub fn or_installed(self, sys: &Sys) -> Result<Self> {
+        if self.names_database() {
+            return Ok(self); // and no need to be root, who alone can read the settings
+        }
+        let Some(s) = Settings::load(sys)? else { return Ok(self) };
+        let path = |key: &str| s.get(key).map(PathBuf::from);
+        Ok(Self {
+            dir: path("RHINOSERVE_DATA_DIR"),
+            url: s.get("RHINOSERVE_DATABASE_URL").map(str::to_string),
+            url_file: path("RHINOSERVE_DATABASE_URL_FILE"),
+            key_file: self.key_file.or_else(|| path("RHINOSERVE_SECRET_KEY_FILE")),
+        })
     }
 }
 
@@ -73,7 +93,7 @@ pub fn run(sys: &Sys, args: &Args, data: &Data, program: &Path) -> Result<()> {
     if existing.is_some() {
         say(format!("Kept your settings in {ENV_FILE}"));
         if args.bind.is_some() || args.proxy_bind.is_some() || args.dashboard_host.is_some() || data.given() {
-            say(format!("The addresses, folder or database you just gave were not applied. To change them, edit {ENV_FILE} and run `systemctl restart rhinoserve`."));
+            say(format!("The addresses, folder, key file or database you just gave were not applied. To change them, edit {ENV_FILE} and run `systemctl restart rhinoserve`."));
         }
     }
     place(sys, &settings, program, args.yes)?;
@@ -213,6 +233,9 @@ pub fn new_settings(args: &Args, data: &Data) -> Result<Settings> {
     // The service runs in another folder, so a relative path would not be found.
     let url_file = data.url_file.as_ref().map(|f| f.canonicalize().with_context(|| format!("reading {}", f.display()))).transpose()?;
     set("RHINOSERVE_DATABASE_URL_FILE", url_file.map(|f| f.display().to_string()));
+    // Created at the first start, so it does not have to be there.
+    let key_file = data.key_file.as_ref().map(std::path::absolute).transpose()?;
+    set("RHINOSERVE_SECRET_KEY_FILE", key_file.map(|f| f.display().to_string()));
     Ok(Settings(vars))
 }
 
@@ -769,6 +792,26 @@ mod tests {
         assert!(!s.exists(BIN) && !s.exists(UNIT) && !s.exists(ENV_FILE) && !s.exists("/srv/rhinoserve"));
     }
 
+    /// `user` and `key` change a database and the key that belongs to it. They have to be the ones that
+    /// the service uses.
+    #[test]
+    fn the_owners_commands_use_the_database_and_key_of_the_service() {
+        let s = Server::new();
+        let given = Data { dir: Some("/data/rhino".into()), key_file: Some("/data/keys/rhino.key".into()), ..Default::default() };
+        prepare(&s.sys, &new_settings(&args(), &given).unwrap()).unwrap();
+        let (dir, key) = (Some(PathBuf::from("/data/rhino")), Some(PathBuf::from("/data/keys/rhino.key")));
+        let found = Data::default().or_installed(&s.sys).unwrap();
+        assert_eq!((&found.dir, &found.key_file, found.url), (&dir, &key, None));
+        // Another key for the same database, for example to see whether it fits.
+        let found = Data { key_file: Some("/other.key".into()), ..Default::default() }.or_installed(&s.sys).unwrap();
+        assert_eq!((found.dir, found.key_file), (dir, Some("/other.key".into())));
+        // A database the owner named, for example a backup, is not mixed with the service's settings.
+        let found = Data { dir: Some("/backup".into()), ..Default::default() }.or_installed(&s.sys).unwrap();
+        assert_eq!((found.dir, found.key_file), (Some("/backup".into()), None));
+        std::fs::remove_file(s.path(ENV_FILE)).unwrap();
+        assert!(!Data::default().or_installed(&s.sys).unwrap().given(), "nothing is installed");
+    }
+
     /// The settings that name the PostgreSQL database go with the first uninstall. The next one, of a
     /// server that has nothing to do with it, must still not take the key.
     #[test]
@@ -776,6 +819,8 @@ mod tests {
         const KEY: &str = "/etc/rhinoserve/secret.key";
         let s = in_use();
         s.write(KEY, "the key");
+        let replaced = format!("{KEY}.replaced-1798761600-ab12"); // by `key import`
+        s.write(&replaced, "an older key");
         s.write(ENV_FILE, "RHINOSERVE_DATABASE_URL=postgres://u:p@h/db\n");
         let program = s.path("/program");
         std::fs::copy(s.path(BIN), &program).unwrap();
@@ -788,9 +833,28 @@ mod tests {
         // A fresh server on SQLite, removed as well.
         run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
         uninstall::run(&s.sys, &DELETE).unwrap();
-        assert!(s.read(KEY) == "the key" && !s.exists(DB) && !s.exists(ENV_FILE));
-        let note: String = std::fs::read_dir(s.path("/etc/rhinoserve")).unwrap().map(|e| e.unwrap().path()).filter(|p| !p.ends_with("secret.key")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        assert!(s.read(KEY) == "the key" && s.exists(&replaced) && !s.exists(DB) && !s.exists(ENV_FILE));
+        let note = s.read("/etc/rhinoserve/secret.key.note");
         assert!(note.contains("PostgreSQL") && !note.contains("u:p"), "whoever finds the key later learns what it is for: {note}");
+    }
+
+    #[test]
+    fn the_keys_go_with_the_database_they_belong_to_and_stay_with_it() {
+        const KEYS: [&str; 3] = ["/etc/rhinoserve/secret.key", "/etc/rhinoserve/secret.key.replaced-1798761600-ab12", "/etc/rhinoserve/.secret-key-0123456789abcdef"];
+        for delete_data in [false, true] {
+            let s = in_use();
+            KEYS.iter().for_each(|k| s.write(k, "a key"));
+            uninstall::run(&s.sys, &uninstall::Args { delete_data, yes: true }).unwrap();
+            assert_eq!(s.exists(DB), !delete_data);
+            KEYS.iter().for_each(|k| assert_eq!(s.exists(k), !delete_data, "{k}"));
+            assert_eq!(s.exists("/etc/rhinoserve"), !delete_data);
+        }
+        // One that the owner keeps in a place of their own is not ours to delete.
+        let s = in_use();
+        s.write("/root/rhino.key", "a key");
+        s.write(ENV_FILE, "RHINOSERVE_SECRET_KEY_FILE=/root/rhino.key\n");
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert!(s.exists("/root/rhino.key") && !s.exists(DB));
     }
 
     #[test]

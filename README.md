@@ -16,8 +16,8 @@ a SQLite file (or your own PostgreSQL).
 
 > **Status: pre-1.0, milestones 1 to 5 of [the roadmap](#roadmap) are done.** Read this before exposing it to the internet:
 >
-> - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of Rhino Serve, and only then pass `--secure-cookies`.
-> - **Secrets are stored in plaintext** in Rhino Serve's database (project variables, webhook secrets, Doppler tokens). Encryption at rest is milestone 6.
+> - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of Rhino Serve, and add `--secure-cookies` so that the session cookie is never sent over plain HTTP. You can leave that out only if the TLS proxy runs on this machine and sends `X-Forwarded-Proto: https`; if it reaches the dashboard through `--proxy-bind`, that also takes `--trust-local-proxy`.
+> - **Keep a copy of the secret key.** Variables, webhook secrets and tokens are encrypted in the database with the key in `/etc/rhinoserve/secret.key`. Without it they are gone: run `rhinoserve key export` and keep what it prints somewhere else.
 > - **Apps may bind `0.0.0.0`**, so block their ports at your firewall; only the proxy's ports need to be public.
 > - Only public repos and repos reachable with an SSH key in the agent work. There are no per-project deploy keys yet.
 
@@ -37,6 +37,14 @@ flowchart LR
 Deploys move through `queued → cloning → building → starting → live | failed`. The live release plus
 the two newest others are kept on disk, and **rollback** to a kept release is the same health-gated
 swap with no rebuild.
+
+Builds run one at a time on the whole server, in the order they were asked for. The others stay
+`queued`, and their log says what they wait for. Cancelling a deploy, or restarting Rhino Serve, ends its
+build with everything it started; deploys that were still queued run after the restart. A build may
+take 30 minutes.
+
+Logs are kept for the newest 10 deploys of a project and for every release still on disk. Older ones
+are deleted.
 
 ## Requirements
 
@@ -122,6 +130,7 @@ Nothing detected, or the guess is wrong? Either add a `rhinoserve.toml` to the r
 [app]
 start  = "./target/release/api"   # default: detected
 health = "/healthz"               # must answer 2xx/3xx. Default: any answer to GET / except 502-504
+memory = "512M"                   # used when the project's settings have no memory limit
 
 [app.rate_limit]
 requests_per_second = 50          # per client IP, per project
@@ -189,8 +198,8 @@ from where. Secrets and variable values never are.
 **Stop and Cancel.** Stop a running project, or cancel a deploy in progress, from the dashboard.
 
 **JSON API.** Read-mostly endpoints under `/api/v1` (`projects`, `deploys`, `metrics`, `uptime`,
-`alerts`, `audit`, `proxy/stats`), authenticated by the dashboard session cookie. API tokens
-don't exist yet.
+`alerts`, `audit`, `proxy/stats`). Create a token on the Account page, for everything or for one
+project, and send it as `Authorization: Bearer <token>`. The dashboard's session works too.
 
 ## Configuration
 
@@ -202,6 +211,7 @@ Global options go before or after the subcommand. Every one can be set with an e
 | `--data-dir` | `RHINOSERVE_DATA_DIR` | `./.rhinoserve` with `--dev`, else `/srv/rhinoserve` | Database, repos, releases, logs |
 | `--database-url` | `RHINOSERVE_DATABASE_URL` | SQLite file | Keep Rhino Serve's data in PostgreSQL |
 | `--database-url-file` | `RHINOSERVE_DATABASE_URL_FILE` | | Read the URL from the first line of a file |
+| `--secret-key-file` | `RHINOSERVE_SECRET_KEY_FILE` | `<data dir>/secret.key` with `--dev`, else `/etc/rhinoserve/secret.key` | The key that encrypts the secrets in the database; created at the first start |
 
 `rhinoserve serve` also takes:
 
@@ -210,10 +220,11 @@ Global options go before or after the subcommand. Every one can be set with an e
 | `--bind` | `RHINOSERVE_BIND` | `127.0.0.1:8080` | Dashboard address |
 | `--proxy-bind` | `RHINOSERVE_PROXY_BIND` | off | Run the app proxy here, e.g. `0.0.0.0:80` |
 | `--dashboard-host` | `RHINOSERVE_DASHBOARD_HOST` | | Also serve the dashboard through the proxy on this host (needs `--proxy-bind`) |
-| `--secure-cookies` | | off | Mark the session cookie `Secure` (HTTPS only) |
+| `--secure-cookies` | | off | Always mark the session cookie `Secure`. Without it, that happens for sign-ins that came over HTTPS according to a proxy on this machine |
 | `--poll-interval` | `RHINOSERVE_POLL_INTERVAL` | `60` | Seconds between `git ls-remote` checks of auto-deploy projects (0 = never) |
 | `--check-interval` | `RHINOSERVE_CHECK_INTERVAL` | `60` | Seconds between uptime checks (0 = never) |
 | `--monitor-interval` | `RHINOSERVE_MONITOR_INTERVAL` | `60` | Seconds between housekeeping and metric samples |
+| `--build-memory-mb` | `RHINOSERVE_BUILD_MEMORY_MB` | half of the machine's | The most memory one build may use |
 | `--log-max-mb` | `RHINOSERVE_LOG_MAX_MB` | `10` | Rotate an app's log past this size |
 | `--repos-dir` | `RHINOSERVE_REPOS_DIR` | your home directory | Where the new-project form looks for git repos |
 | `--no-repos-dir` | | off | Don't suggest local repos |
@@ -237,7 +248,7 @@ rhinoserve --database-url-file /etc/rhinoserve/db-url db import-sqlite   # copy 
 - **Supabase:** use the direct connection or the session pooler (port 5432). The transaction pooler (6543) does not work, because Rhino Serve relies on prepared statements and a session-level lock.
 - One Rhino Serve per database (or per schema). A second `serve` refuses to start.
 - Keep Rhino Serve and the database in the same region: every dashboard page runs queries.
-- `db import-sqlite` needs an empty destination, runs in one transaction and leaves the SQLite file untouched.
+- `db import-sqlite` needs an empty destination, runs in one transaction and leaves the SQLite file untouched. Secrets are copied encrypted: the same secret key file must be used afterwards.
 
 Schema changes are numbered SQL files applied automatically at startup. See
 [`crates/rhinoserve-core/migrations/README.md`](crates/rhinoserve-core/migrations/README.md).
@@ -249,12 +260,32 @@ both run as it, from a cleared environment, in a transient unit with `NoNewPrivi
 `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, kernel and cgroup
 protections, a syscall filter, `TasksMax`, and the cloud metadata address (`169.254.169.254`)
 blocked. Variables reach the app through a root-owned `0600` env file, never a command line.
-Repository files like `rhinoserve.toml` are read without following symlinks.
+Repository files like `rhinoserve.toml` are read without following symlinks. These users cannot log in, and
+cannot reach the system's D-Bus, so no other service runs anything for them outside the unit.
 
-The dashboard uses argon2id passwords, `HttpOnly; SameSite=Lax` sessions (only a hash is stored),
-an `Origin` check on every non-GET request, and a lockout after five failed logins per user.
+**Memory.** A new project's app may use 512 MB; change that in the project's settings, or clear it
+there and set `app.memory` in `rhinoserve.toml` (the setting wins if both are set). An app that goes
+over is stopped and started again, and its log says so. A build gets half of the machine's memory
+(`--build-memory-mb`), and is what the kernel ends first if the server runs out.
 
-Not done yet: TLS, encrypted secrets, TOTP, API tokens, per-app memory/CPU limits, and opening the
+The dashboard uses argon2id passwords, optional two-factor sign-in, `HttpOnly; SameSite=Lax`
+sessions (only a hash is stored) and an `Origin` check on every non-GET request. Five wrong
+passwords for a user lock out the address they came from for five minutes, not the user.
+
+Secrets are encrypted in the database with a key kept outside it. If the key file is missing or
+wrong, Rhino Serve does not start and changes nothing; `rhinoserve key import` puts it back from the
+recovery key. Running apps still get their variables from a root-only file on the server.
+Stop Rhino Serve before you restore a backup of its database, and if it comes from another server,
+import that server's recovery key before you start again.
+A single damaged value does not stop the server: only what needs it fails, and says so. A project with
+one can still be deleted. To list such values, or to start over if the key and its copy are both lost,
+run `rhinoserve key clear-unreadable`. It removes nothing unless you add `--delete`. Copy the database
+before you do: another recovery key may still read what this one cannot.
+
+Locked out? As root on the server: `rhinoserve user reset-password --username <name>`, and
+`rhinoserve user disable-two-factor --username <name>` if the phone is gone.
+
+Not done yet: TLS, per-app CPU limits, and opening the
 OS firewall. Dev mode has none of the isolation: apps run as you.
 
 ## Development
@@ -293,7 +324,7 @@ Its "As built" section records where the code differs from the original design.
 3. ✅ Serve: proxy, health-gated swap, drain, rollback, domains, rate limiting, systemd runner
 4. ✅ Triggers: webhooks, polling, auto-deploy, branch previews
 5. ✅ Observability: logs, metrics, uptime, alerts, audit log
-6. **Next:** TLS (ACME), encrypted variables, API tokens, TOTP
+6. **Next:** TLS (ACME). Done: encrypted secrets, API tokens, two-factor sign-in, `rhinoserve install`
 7. Later: workers and cron, Python stack, multi-server agent mode, managed services
 
 Rhino Serve is modeled on [Ox](https://deploywithox.com) and Coolify.

@@ -189,6 +189,12 @@ ls -d /var/lib/rhinoserve-install.* >/dev/null 2>&1 && fail "install.sh left its
 
 printf 'password123' | "$BIN" init --username admin --password-stdin >/dev/null
 check "init makes the account in the service's own database" login
+# The owner's commands, with no option that says where anything is.
+printf 'password456' | "$BIN" user reset-password --username admin --password-stdin >"$WORK/out" 2>&1 || fail "user reset-password failed"
+! login && [ "$(curl -s -o /dev/null -w '%{http_code}' -d 'username=admin&password=password456' "$BASE/login")" = 303 ] && pass "rhinoserve user changes a password in the service's database" || fail "the new password does not work"
+printf 'password123' | "$BIN" user reset-password --username admin --password-stdin >/dev/null && login || fail "could not change the password back"
+KEY=$("$BIN" key export 2>/dev/null)
+[ -n "$KEY" ] && [ "$KEY" = "$(cat /etc/rhinoserve/secret.key)" ] && [ "$(mode /etc/rhinoserve/secret.key)" = 600 ] && "$BIN" key clear-unreadable >"$WORK/out" 2>&1 && has "$DATA/rhinoserve.db" <"$WORK/out" && pass "rhinoserve key works on the service's key and database" || fail "rhinoserve key: $(ls -la /etc/rhinoserve)"
 check "an app deploys" deploy_app
 check "and answers visitors on port 80" visitor_gets_app
 APP_PID=$(main_pid "rhinoserve-$DEPLOY")
@@ -231,7 +237,7 @@ publish "$V3" "$WORK/v3"; before=$(schema)
 if "$BIN" update >"$WORK/out" 2>&1 </dev/null; then fail "a broken version was accepted"; fi
 cat "$WORK/out"
 [ "$(version)" = "$V2" ] && healthy && pass "version $V2 is back and running" || fail "version is $(version)"
-[ "$(schema)" = "$before" ] && login && pass "the database is as it was before" || fail "the database was not put back (schema $(schema))"
+[ "$(schema)" = "$before" ] && login && "$BIN" key clear-unreadable 2>&1 | has 'nothing to do' && pass "the database is as it was before, and its secrets can be read" || fail "the database was not put back (schema $(schema))"
 has "version $V2 is back and running" <"$WORK/out" && has 'broken on purpose' <"$WORK/out" && pass "it says what happened, with the log of the broken version" || fail "unclear message"
 [ "$("$DATA/previous/rhinoserve" --version)" = "rhinoserve $V1" ] && [ ! -e "$DATA/updating" ] && [ ! -e "$DATA/download" ] && pass "nothing is left of the attempt" || fail "leftovers: $(ls -A $DATA)"
 
@@ -296,7 +302,7 @@ left=$(ls -d $BIN /opt/rhinoserve /etc/systemd/system/rhinoserve* /etc/systemd/s
 
 echo "install over the kept data"
 "$WORK/v1" install --no-swap >"$WORK/out" 2>&1 || fail "installing again failed"
-healthy && login && pass "everything is as it was, sign-in included" || fail "not the same data"
+healthy && login && [ "$("$BIN" key export 2>/dev/null)" = "$KEY" ] && pass "everything is as it was, sign-in and key included" || fail "not the same data"
 visitor_gets_app && id "sv-$ID" >/dev/null && pass "the app is running again, as its own user" || fail "the app did not come back"
 
 echo "uninstall with the data"

@@ -29,14 +29,43 @@ pub struct User {
     pub username: String,
 }
 
+/// A user's two-factor setup. Deliberately not `Debug` or `Serialize`.
+pub struct TwoFactor {
+    /// The shared secret, as hex.
+    pub secret: String,
+    /// Unused recovery codes.
+    pub codes_left: i64,
+}
+
+/// An API token as its owner sees it. The token itself is shown once and only its hash is kept.
+#[derive(Clone, Debug, Serialize)]
+pub struct ApiToken {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    /// The one project (with its previews) it is for. `None`: everything.
+    pub project_id: Option<i64>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    /// To the minute.
+    pub last_used_at: Option<i64>,
+}
+
+fn redacted<S: serde::Serializer>(url: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&crate::util::redact_url(url))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Project {
     pub id: i64,
     pub name: String,
+    /// May hold a password if it was saved before those were refused: show it with
+    /// [`crate::util::redact_url`], as the JSON API does.
+    #[serde(serialize_with = "redacted")]
     pub repo_url: String,
     pub branch: String,
     pub auto_deploy: bool,
-    /// `KEY=VALUE` lines. Stored in plaintext until encrypted variables land (milestone 6).
+    /// `KEY=VALUE` lines. Encrypted in the database, like the other secrets here.
     #[serde(skip)]
     pub env: String,
     pub current_deploy_id: Option<i64>,
@@ -73,6 +102,25 @@ pub struct Project {
     pub health_path: Option<String>,
     /// A fixed port the proxy listens on for this project, whatever the host. `None`: host routing only.
     pub public_port: Option<u16>,
+    /// The most memory the app may use. `None`: what `rhinoserve.toml` says, or no limit. A preview
+    /// has none of its own and uses its parent's.
+    pub memory_limit_mb: Option<u32>,
+    /// Why one of the secrets above could not be decrypted, if so. They are then left out, which is
+    /// not the same as being empty: see [`secrets_ok`](Self::secrets_ok).
+    #[serde(skip)]
+    pub unreadable: Option<String>,
+}
+
+impl Project {
+    /// An error if one of this project's secrets could not be decrypted. The lists of projects
+    /// include such a project, so that one damaged value does not take the others down with it:
+    /// call this before using the secrets of a project from a list. `get_project` has done so.
+    pub fn secrets_ok(&self) -> crate::sql::Result<()> {
+        match &self.unreadable {
+            Some(why) => Err(crate::sql::SqlError::Unreadable(why.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -206,6 +254,9 @@ pub struct Plan {
     /// `#[serde(default)]`: plans stored before milestone 3 have no such field.
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
+    /// `app.memory`, in MB. The project's own setting wins.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
 }
 
 /// What one route of a project did in one sampling interval.

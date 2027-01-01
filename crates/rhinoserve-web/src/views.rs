@@ -6,7 +6,7 @@ use crate::charts::{self, Series};
 use crate::ui::{self, Nav, alert, badge, card, card_flush, empty, fmt_bytes, fmt_count, fmt_ms, fmt_pct_of, fmt_rate, icon, page, page_head, stat, status_badge};
 use maud::{Markup, PreEscaped, html};
 use rhinoserve_core::models::{Alert, AuditEntry, Check, Deploy, Project, RateLimit, RequestTotals, RouteTotals, status};
-use rhinoserve_core::util::fmt_ts;
+use rhinoserve_core::util::{fmt_ts, redact_url};
 use std::collections::HashSet;
 
 fn short(sha: &Option<String>) -> String {
@@ -40,7 +40,7 @@ pub fn login(error: Option<&str>, no_users: bool) -> Markup {
         div.auth {
             div.card {
                 div.card-header {
-                    h1.card-title style="font-size:20px" { "Sign in to rhinoserve" }
+                    h1.card-title style="font-size:20px" { "Sign in to Rhino Serve" }
                     p.card-description { "Deploy, serve and watch your backends." }
                 }
                 div.card-content {
@@ -293,7 +293,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                     @else if v.uptime.down_alert { span.badge.destructive data-health="down" { span.dot.down {} "down" } }
                     @else if v.uptime.last.as_ref().is_some_and(|c| c.ok) { span.badge.success data-health="up" { span.dot.up {} "up" } }
                 }
-                p.muted { span.mono { (p.repo_url) } " · branch " code { (p.branch) } }
+                p.muted { span.mono { (redact_url(&p.repo_url)) } " · branch " code { (p.branch) } }
             }
             div.actions {
                 a.btn.outline href=(format!("/projects/{}/logs", p.id)) { (icon("terminal")) "Logs" }
@@ -390,7 +390,10 @@ pub fn project(v: &ProjectPage) -> Markup {
                     form method="post" action=(format!("/projects/{}/settings", p.id)) {
                         div.field { label for="b" { "Branch to deploy" } input.input #b type="text" name="branch" value=(p.branch) required; }
                         div.field { label for="e" { "Environment variables (KEY=VALUE per line)" } textarea #e name="env" spellcheck="false" { (p.env) }
-                            p.help { "Stored in plaintext for now; encryption lands in milestone 6. Applied on the next deploy." } }
+                            p.help { "Stored encrypted. Applied on the next deploy." } }
+                        div.field { label for="m" { "Memory limit (MB)" }
+                            input.input #m type="number" min="32" step="1" name="memory" value=(p.memory_limit_mb.map(|mb| mb.to_string()).unwrap_or_default()) placeholder="No limit";
+                            p.help { "An app that uses more is stopped and started again, so it cannot take the others down. Empty: what " code { "app.memory" } " in " code { "rhinoserve.toml" } " says, or no limit. Previews use the same limit. Applied the next time the app starts, so deploy again after changing it." } }
                         div.field { button.btn type="submit" { "Save" } }
                     }
                 }))
@@ -401,12 +404,7 @@ pub fn project(v: &ProjectPage) -> Markup {
 
             section.card style="border-color:color-mix(in oklab,var(--destructive) 40%,transparent)" {
                 div.card-header { h2.card-title { "Danger zone" } p.card-description { "Stops the app and deletes its releases, logs and metrics." } }
-                div.card-content {
-                    form method="post" action=(format!("/projects/{}/delete", p.id))
-                        onsubmit="return confirm('Stop and delete this project, its releases and logs?')" {
-                        button.btn.destructive type="submit" { (icon("trash")) "Delete project" }
-                    }
-                }
+                div.card-content { (delete_project_form(p.id)) }
             }
         }
     })
@@ -508,7 +506,7 @@ fn doppler_card(v: &ProjectPage) -> Markup {
             "Create a " strong { "service token" } " on the Doppler config's Access tab (it starts with " code { "dp.st." } "). "
             "Doppler's values override same-named variables typed in Settings. They are fetched before each build, so builds see them too. "
             "If Doppler is unreachable a new deploy stops instead of shipping stale secrets; restarts and rollbacks use the last good copy. "
-            "The token is stored like other secrets here (plaintext until milestone 6) and is never shown again."
+            "The token is stored like other secrets here (encrypted) and is never shown again."
         }
     })
 }
@@ -803,6 +801,7 @@ pub fn alerts(v: &AlertsPage) -> Markup {
         (page_head("Alerts", Some("Get told when something breaks, and when it recovers."), html! {}))
         div.stack {
             @if let Some((ok, msg)) = &v.notice { (alert(if *ok { "success" } else { "destructive" }, msg)) }
+            @if let Some(why) = &s.unreadable { (alert("destructive", &format!("Alerts are shown here, but not sent: {why}."))) }
             (card_flush("Firing now", html! {}, html! {
                 @if v.firing.is_empty() { (empty("Nothing is firing.")) } @else { (alert_table(v.firing)) }
             }))
@@ -947,6 +946,28 @@ pub fn error_page(user: Option<&str>, code: u16, message: &str) -> Markup {
         div.auth { div.card {
             div.card-header { h1.card-title style="font-size:20px" { "Error " (code) } p.card-description { (message) } }
             div.card-content { a.btn.outline href="/" { (icon("back")) "Back to the dashboard" } }
+        } }
+    })
+}
+
+fn delete_project_form(id: i64) -> Markup {
+    html! {
+        form method="post" action=(format!("/projects/{id}/delete"))
+            onsubmit="return confirm('Stop and delete this project, its releases and logs?')" {
+            button.btn.destructive type="submit" { (icon("trash")) "Delete project" }
+        }
+    }
+}
+
+/// In place of the page of a project that has a secret which cannot be read. Deleting it still works.
+pub fn damaged_project(user: &str, p: &Project, why: &str) -> Markup {
+    page(&p.name, Some(user), Nav::None, false, html! {
+        div.auth { div.card {
+            div.card-header { h1.card-title style="font-size:20px" { (p.name) } p.card-description { "Something stored here is damaged: " (why) "." } }
+            div.card-content { div.row {
+                a.btn.outline href="/" { (icon("back")) "Back to the dashboard" }
+                (delete_project_form(p.id))
+            } }
         } }
     })
 }

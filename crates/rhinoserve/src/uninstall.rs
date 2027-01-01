@@ -21,8 +21,8 @@ const KEY_FILE: &str = "/etc/rhinoserve/secret.key";
 /// installing again with that database finds it.
 const KEY_NOTE: &str = "/etc/rhinoserve/secret.key.note";
 const KEY_NOTE_TEXT: &str = "secret.key belongs to a PostgreSQL database that Rhino Serve used on this server.
-The secrets in that database can only be read with this key, so `rhinoserve uninstall` leaves it alone.
-Once you no longer need that database, delete both files.
+The secrets in that database can only be read with this key, so `rhinoserve uninstall` leaves it alone,
+and any secret.key.replaced-... next to it. Once you no longer need that database, delete them all.
 ";
 
 /// What Rhino Serve keeps in its data folder. Only these are deleted: the folder can be a whole disk
@@ -128,12 +128,13 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
                 step(&format!("removed the link {}", data_dir.display()), remove_if_there(&sys.path(&data_dir)));
             }
             if fine() && sys.path(CONFIG_DIR).exists() {
+                let keys = key_files(sys)?;
                 let mut ours = vec!["caddy", ".rhinoserve.env.new", "rhinoserve.env"];
                 // PostgreSQL still has the data that only this key opens.
-                if settings.uses_postgres() && !noted && sys.path(KEY_FILE).exists() {
+                if settings.uses_postgres() && !noted && !keys.is_empty() {
                     step(&format!("wrote {KEY_NOTE}, which says what the key next to it is for"), sys::write_file(&sys.path(KEY_NOTE), KEY_NOTE_TEXT, 0o644));
                 } else if !noted {
-                    ours.push("secret.key");
+                    ours.extend(keys.iter().map(String::as_str));
                 }
                 if fine() {
                     clear(Path::new(CONFIG_DIR), &ours);
@@ -159,6 +160,18 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
     remove_if_there(&sys.path(BIN))?;
     say(goodbye(sys, args, &settings, &data_dir, key, noted, &others));
     Ok(())
+}
+
+/// The names of the key file in its usual place, of keys that `rhinoserve key import` replaced (a copy
+/// of the database can still need one), and of one that was being written when the power went.
+fn key_files(sys: &Sys) -> Result<Vec<String>> {
+    let names = std::fs::read_dir(sys.path(CONFIG_DIR))?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned()));
+    let names: Vec<String> = names.collect::<Result<_>>()?;
+    Ok(names.into_iter().filter(|n| is_key(n)).collect())
+}
+
+fn is_key(name: &str) -> bool {
+    name == "secret.key" || name.starts_with("secret.key.replaced-") || name.starts_with(".secret-key-")
 }
 
 /// Say exactly what `--delete-data` is going to delete, or refuse. Changes nothing.
@@ -191,7 +204,8 @@ fn announce_deletion(sys: &Sys, settings: &Settings, data_dir: &Path, real_dir: 
         (true, Some(key)) => say(format!("Your PostgreSQL database is not touched. Neither is {key}: the secrets in that database can only be read with it.")),
         (true, None) => say("Your PostgreSQL database is not touched."),
         (false, Some(KEY_FILE)) if noted => say(format!("{KEY_FILE} stays: a PostgreSQL database that Rhino Serve used here before can only be read with it. {KEY_NOTE} says more.")),
-        (false, Some(KEY_FILE)) => say(format!("  {KEY_FILE}  (without it, the secrets in a backup of the database, or in a PostgreSQL database it was used with, can never be read again)")),
+        (false, Some(KEY_FILE)) => say(format!("  {KEY_FILE}{}  (without it, the secrets in a backup of the database, or in a PostgreSQL database it was used with, can never be read again)", if key_files(sys)?.len() > 1 { " and the keys it replaced" } else { "" })),
+        (false, Some(key)) => say(format!("{key} stays. Delete it yourself if no copy of the database needs it.")),
         (false, _) => {}
     }
     Ok(())
@@ -207,11 +221,12 @@ fn goodbye(sys: &Sys, args: &Args, settings: &Settings, data_dir: &Path, key: Op
     match key {
         Some(key) if settings.uses_postgres() => text += &format!("\nYour PostgreSQL database still has its data. Keep {key} as long as you keep that database: its secrets can only be read with this key."),
         Some(KEY_FILE) if args.delete_data && noted => text += &format!("\n{KEY_FILE} is still there, for the PostgreSQL database that Rhino Serve used here before. Delete it, with {KEY_NOTE}, once you no longer need that database."),
+        Some(key) if args.delete_data && key != KEY_FILE => text += &format!("\n{key} is still there. Delete it yourself if no copy of the database needs it: the secrets in one can only be read with this key."),
         Some(key) if !args.delete_data => text += &format!("\nKeep {} and {key} together, also in a backup: the secrets in the database can only be read with this key.", data_dir.display()),
         _ => {}
     }
     // The key and data that stays have just been named.
-    let named = |o: &Path| Some(o) == key.map(Path::new) || o == Path::new(KEY_NOTE) || (noted && o == Path::new(KEY_FILE)) || (!args.delete_data && (o.starts_with(data_dir) || data_dir.starts_with(o)));
+    let named = |o: &Path| Some(o) == key.map(Path::new) || o == Path::new(KEY_NOTE) || (o.parent() == Some(Path::new(CONFIG_DIR)) && o.file_name().is_some_and(|n| is_key(&n.to_string_lossy()))) || (!args.delete_data && (o.starts_with(data_dir) || data_dir.starts_with(o)));
     let others: Vec<&str> = others.iter().map(String::as_str).filter(|o| !named(Path::new(o))).collect();
     if !others.is_empty() {
         text += &format!("\nLeft alone, because Rhino Serve does not know these files: {}", others.join(", "));

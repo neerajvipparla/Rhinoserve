@@ -1,3 +1,4 @@
+use rhinoserve_core::auth::{PasswordGate, Throttle, new_token};
 use rhinoserve_core::db::Db;
 use rhinoserve_core::paths::Paths;
 use rhinoserve_proxy::Proxy;
@@ -45,12 +46,19 @@ pub struct Inner {
     /// The running task of each deploy that can still be cancelled, by deploy id. An entry goes
     /// when the deploy finishes, or at the point it starts going live.
     pub(crate) deploy_tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
+    /// One build at a time on the whole machine: two at once are what runs a small server out of
+    /// memory. First come, first served.
+    pub(crate) build_turn: Arc<tokio::sync::Semaphore>,
     /// Serializes preview creation so two webhooks for one new branch make one preview.
     pub(crate) preview_lock: Mutex<()>,
     /// (window start, events) for audit entries anyone can cause without logging in.
     unauth_audit: Mutex<(Instant, u32)>,
-    /// username -> (failed attempts, window start)
-    pub(crate) login_failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Every password check and every hashing of a new password goes through this.
+    pub(crate) passwords: PasswordGate,
+    /// Wrong passwords and two-factor codes, per name and address.
+    pub(crate) throttle: Throttle,
+    /// Signs what a browser holds between the password and the two-factor code.
+    pub(crate) sign_in_key: String,
     /// Fixed public ports the proxy listens on for individual projects.
     pub public_ports: crate::ports::PublicPorts,
     /// rhinoserve's own proxy listener, which can be moved (HTTPS) while running.
@@ -91,9 +99,12 @@ impl AppState {
             opts,
             project_locks: Mutex::default(),
             deploy_tasks: Mutex::default(),
+            build_turn: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_lock: Mutex::default(),
             unauth_audit: Mutex::new((Instant::now(), 0)),
-            login_failures: Mutex::default(),
+            passwords: Default::default(),
+            throttle: Default::default(),
+            sign_in_key: new_token(),
             public_ports: Default::default(),
             proxy_ctl: Default::default(),
             https,
@@ -189,6 +200,26 @@ pub async fn closes(port: u16) -> bool {
     false
 }
 
+/// Like [`test_state`], with a runner of the test's own.
+#[cfg(test)]
+pub fn test_state_with_runner(runner: Arc<dyn Runner>) -> AppState {
+    build_test_state_on(None, crate::https::Host::Fake(Default::default()), 0, runner)
+}
+
+/// What the next start of rhinoserve sees: the same database and files, and nothing running.
+#[cfg(test)]
+pub fn test_state_after_restart(before: &AppState) -> AppState {
+    AppState::new_with_host(
+        before.db.clone(),
+        before.paths.clone(),
+        Arc::new(rhinoserve_run::DevRunner::new()),
+        Proxy::new("http"),
+        before.opts.clone(),
+        crate::https::Host::Fake(Default::default()),
+        0,
+    )
+}
+
 #[cfg(test)]
 fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
     build_test_state(proxy_bind, crate::https::Host::Fake(Default::default()), 0)
@@ -196,6 +227,11 @@ fn test_state_with(proxy_bind: Option<std::net::SocketAddr>) -> AppState {
 
 #[cfg(test)]
 pub fn build_test_state(proxy_bind: Option<std::net::SocketAddr>, host: crate::https::Host, internal_port: u16) -> AppState {
+    build_test_state_on(proxy_bind, host, internal_port, Arc::new(rhinoserve_run::DevRunner::new()))
+}
+
+#[cfg(test)]
+fn build_test_state_on(proxy_bind: Option<std::net::SocketAddr>, host: crate::https::Host, internal_port: u16, runner: Arc<dyn Runner>) -> AppState {
     // A directory of its own that exists, so the host sampler can measure its disk and tests
     // that write files (project ids repeat from 1) cannot see each other's.
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -204,7 +240,7 @@ pub fn build_test_state(proxy_bind: Option<std::net::SocketAddr>, host: crate::h
     AppState::new_with_host(
         Db::open_test().unwrap(),
         Paths::new(dir),
-        Arc::new(rhinoserve_run::DevRunner::new()),
+        runner,
         Proxy::new("http"),
         Opts {
             secure_cookies: false,

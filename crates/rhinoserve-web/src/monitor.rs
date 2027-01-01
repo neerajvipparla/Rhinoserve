@@ -478,6 +478,36 @@ mod tests {
         assert!(state.db.recent_alerts(10).unwrap().iter().all(|a| a.kind == "disk_high"));
     }
 
+    #[test]
+    fn a_damaged_webhook_address_or_key_or_a_missing_key_stops_only_the_delivery() {
+        let says = |key| format!("the setting {key} cannot be read");
+        for (damaged, stored, want) in [
+            (alerts::K_URL, "rhs:v1:00", says(alerts::K_URL)),
+            (alerts::K_SECRET, "rhs:v1:00", says(alerts::K_SECRET)),
+            (alerts::K_SECRET, "", "there is no secret to sign them with".into()),
+        ] {
+            let state = test_state();
+            let p = state.db.create_project("api", "/r", "main").unwrap();
+            for (key, value) in [(alerts::K_URL, "https://hooks.example/x"), (alerts::K_SECRET, "s"), (alerts::K_DISK, "50"), (alerts::K_DOWN_CHECKS, "1")] {
+                state.db.set_setting(key, value).unwrap();
+            }
+            state.db.with(|c| Ok(c.execute("UPDATE settings SET value = ?2 WHERE key = ?1", [damaged, stored])?)).unwrap();
+            for ts in 1..=3 {
+                state.db.record_metric("host", &MetricPoint { ts, disk_pct: Some(60.0), ..Default::default() }).unwrap();
+            }
+            evaluate_host(&state).unwrap();
+            state.db.record_check(p, false, None, None).unwrap();
+            evaluate_down(&state, &state.db.get_project(p).unwrap().unwrap()).unwrap();
+
+            let firing = state.db.firing_alerts().unwrap();
+            assert_eq!(firing.len(), 2, "{damaged}: {firing:?}");
+            for alert in firing {
+                let why = alert.last_delivery_error.unwrap_or_default();
+                assert!(why.contains(&want), "{why}");
+            }
+        }
+    }
+
     fn point_of(state: &AppState, project: i64) -> Vec<MetricPoint> {
         state.db.metrics_since(&format!("p:{project}"), 0).unwrap()
     }

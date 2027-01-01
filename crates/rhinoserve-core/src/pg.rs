@@ -673,6 +673,37 @@ mod tests {
     }
 
     #[test]
+    fn a_database_from_any_earlier_version_is_brought_up_to_date() {
+        if !configured() {
+            eprintln!("skipped: set RHINOSERVE_TEST_DATABASE_URL");
+            return;
+        }
+        for stopped_at in 1..MIGRATIONS.len() {
+            let db = crate::db::Db::open_test().unwrap();
+            db.with(|c| {
+                // Back to an empty schema, then only the first migrations.
+                let schema: String = c.query_row("SELECT current_schema()::text", (), |r| r.get(0))?;
+                c.batch(&format!("DROP SCHEMA {schema} CASCADE; CREATE SCHEMA {schema}; CREATE TABLE rhinoserve_schema (version BIGINT NOT NULL)"))?;
+                for (i, sql) in MIGRATIONS[..stopped_at].iter().enumerate() {
+                    c.batch(sql)?;
+                    c.execute("INSERT INTO rhinoserve_schema (version) VALUES (?1)", [(i + 1) as i64])?;
+                }
+                c.batch(
+                    "INSERT INTO users (username, password_hash, created_at) VALUES ('admin', 'h', 1);
+                     INSERT INTO projects (name, repo_url, branch, created_at, env) VALUES ('api', '/r', 'main', 1, 'A=1');",
+                )?;
+                migrate(c)
+            })
+            .unwrap();
+            let done = db.with(|c| Ok(c.query_all("SELECT version FROM rhinoserve_schema ORDER BY version", (), |r| r.get::<i64>(0))?)).unwrap();
+            assert_eq!(done, (1..=MIGRATIONS.len() as i64).collect::<Vec<_>>());
+            let p = db.list_projects().unwrap().remove(0);
+            assert_eq!((p.env.as_str(), p.memory_limit_mb), ("A=1", None), "from version {stopped_at}");
+            assert!(!db.two_factor_on(1).unwrap() && db.api_tokens(1).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn an_unreachable_server_is_a_clear_error_that_hides_the_password() {
         let err = crate::db::Db::connect("postgres://u:topsecret@127.0.0.1:1/db?sslmode=disable&connect_timeout=2").err().expect("nothing listens on port 1");
         let msg = format!("{err:#}");
