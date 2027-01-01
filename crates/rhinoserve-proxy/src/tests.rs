@@ -72,7 +72,12 @@ async fn spawn_echo_upgrade() -> u16 {
 }
 
 async fn spawn_proxy(proxy: &Arc<Proxy>) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spawn_proxy_on(proxy, "127.0.0.1:0").await
+}
+
+/// On `[::1]:0`, clients have another address than on `127.0.0.1:0`.
+async fn spawn_proxy_on(proxy: &Arc<Proxy>, bind: &str) -> SocketAddr {
+    let listener = TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(proxy.clone().serve(listener, std::future::pending()));
     addr
@@ -469,6 +474,10 @@ async fn forwarding_headers_are_believed_only_from_this_machine_and_only_when_en
     let (_, body) = seen_by_app(&proxy, "[::1]:5002", &[("x-forwarded-for", "2001:db8::7"), ("x-forwarded-proto", "HTTPS")]).await;
     assert!(body.contains("xff=2001:db8::7") && body.contains("xfp=https"), "IPv6 loopback and header case: {body}");
 
+    // Some proxies add a header of their own instead: the last one is theirs, the first the visitor's.
+    let (_, body) = seen_by_app(&proxy, "127.0.0.1:5007", &[("x-forwarded-for", "9.9.9.9"), ("x-forwarded-for", "8.8.8.8, 1.2.3.6")]).await;
+    assert!(body.contains("xff=1.2.3.6"), "{body}");
+
     // From any other address they are ignored: a stranger could write anything.
     let (_, body) = seen_by_app(&proxy, "203.0.113.9:5003", &spoof).await;
     assert!(body.contains("xff=203.0.113.9") && body.contains("xfp=http"), "{body}");
@@ -668,8 +677,9 @@ async fn hop_by_hop_headers_are_stripped_in_both_directions_and_upgrades_survive
 
 // ---- slow and hostile clients ----
 
+/// Without a share per address, because most of these tests have only one.
 fn limits(connections: usize, head_ms: u64, stall_ms: u64) -> Limits {
-    Limits { connections, head: Duration::from_millis(head_ms), stall: Duration::from_millis(stall_ms) }
+    Limits { connections: (connections, usize::MAX), head: Duration::from_millis(head_ms), stall: Duration::from_millis(stall_ms), ..Limits::default() }
 }
 
 /// A proxy with these limits, serving app "one" on `app.test`.
@@ -788,7 +798,8 @@ async fn a_client_that_stalls_mid_request_or_stops_reading_is_dropped_but_a_slow
 #[tokio::test]
 async fn two_thousand_idle_connections_do_not_stop_a_new_visitor() {
     raise_open_files_limit();
-    let (proxy, addr, _) = limited_proxy(Limits::default()).await;
+    let all = Limits::default().connections.0;
+    let (proxy, addr, _) = limited_proxy(Limits { connections: (all, usize::MAX), ..Limits::default() }).await;
     let mut idle = Vec::new();
     for i in 0..2_200 {
         let mut s = connect_one_of_many(addr).await;
@@ -811,12 +822,12 @@ async fn two_thousand_idle_connections_do_not_stop_a_new_visitor() {
     assert!(answer.ends_with("app one"), "{answer}");
     drop(idle);
     for _ in 0..100 {
-        if proxy.connections.free() == Limits::default().connections {
+        if proxy.connections.free() == (all, 0) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("connections are still counted after they closed: {} free", proxy.connections.free());
+    panic!("connections are still counted after they closed: {:?} free", proxy.connections.free());
 }
 
 #[tokio::test]
@@ -851,31 +862,149 @@ async fn visitors_who_arrive_together_when_there_is_room_for_one_are_all_served_
     }
 }
 
+/// A connection on which this visitor, behind a proxy on this machine, has asked for `/`.
+async fn ask_as(addr: SocketAddr, host: &str, visitor: &str) -> TcpStream {
+    let mut s = connect_one_of_many(addr).await;
+    s.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-For: {visitor}\r\n\r\n").as_bytes()).await.unwrap();
+    s
+}
+
+fn from(visitor: &str) -> String {
+    format!("X-Forwarded-For: {visitor}\r\n")
+}
+
 #[tokio::test]
 async fn an_app_that_never_answers_gets_503s_and_does_not_affect_another() {
     let (proxy, addr, _) = limited_proxy(Limits::default()).await;
+    proxy.trust_local_forwarding(true);
     proxy.set_hosts(hosts(&[("app.test", 1), ("stuck.test", 2)]));
     let stuck = Upstream::new(2, spawn_stuck_app().await);
     proxy.set_upstream(2, Some(stuck.clone()), None);
     let mut waiting = Vec::new();
-    for _ in 0..MAX_IN_FLIGHT {
-        let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"GET / HTTP/1.1\r\nHost: stuck.test\r\n\r\n").await.unwrap();
-        waiting.push(s);
-    }
-    while stuck.inflight() < MAX_IN_FLIGHT {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let (code, head, body) = fetch(addr, "stuck.test", "GET", "/", "", b"").await;
+    let ask = |n: usize, visitor: &'static str| async move {
+        let mut asked = Vec::new();
+        for _ in 0..n {
+            asked.push(ask_as(addr, "stuck.test", visitor).await);
+        }
+        asked
+    };
+    let in_flight = |n: usize| {
+        let stuck = stuck.clone();
+        async move {
+            while stuck.inflight() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+
+    // One visitor can only take half of what the app can do, so that others still reach it.
+    waiting.extend(ask(MAX_IN_FLIGHT / 2, "192.0.2.1").await);
+    in_flight(MAX_IN_FLIGHT / 2).await;
+    let (code, head, body) = fetch(addr, "stuck.test", "GET", "/", &from("192.0.2.1"), b"").await;
+    assert_eq!(code, 429, "{body}");
+    assert!(head.contains("retry-after: 1") && body.contains("from your address"), "{head} {body}");
+    assert_eq!(fetch(addr, "app.test", "GET", "/", &from("192.0.2.1"), b"").await.0, 200, "the share is per app");
+    waiting.extend(ask(MAX_IN_FLIGHT / 2, "192.0.2.2").await);
+    in_flight(MAX_IN_FLIGHT).await;
+
+    let (code, head, body) = fetch(addr, "stuck.test", "GET", "/", &from("192.0.2.3"), b"").await;
     assert_eq!(code, 503, "{body}");
     assert!(head.contains("retry-after: 1") && body.contains("too many requests"), "{head} {body}");
     assert_eq!(stuck.inflight(), MAX_IN_FLIGHT, "a refused request is not counted");
-    assert_eq!(snap_of(&proxy, 2).s5xx, 1, "but it is recorded");
-    assert_eq!(fetch(addr, "app.test", "GET", "/", "", b"").await.0, 200, "the other app is fine");
+    let snap = snap_of(&proxy, 2);
+    assert_eq!((snap.s5xx, snap.limited), (1, 1), "but it is recorded");
+    assert_eq!(fetch(addr, "app.test", "GET", "/", &from("192.0.2.3"), b"").await.0, 200, "the other app is fine");
 
     // Visitors who give up make room again.
     drop(waiting);
     assert!(stuck.wait_drained(Duration::from_secs(2)).await);
+    assert_eq!(stuck.requests_of.visitors(), 0);
+}
+
+#[test]
+fn one_visitor_gets_half_of_the_websockets_and_event_streams_of_an_app() {
+    let up = Upstream::new(1, 1);
+    let open = |ip: &str| {
+        let mut guard = InflightGuard::new(&up, up.requests_of.take(ip.parse().unwrap(), MAX_IN_FLIGHT / 2)?, None)?;
+        guard.mark_stream();
+        Some(guard)
+    };
+    let held: Vec<_> = (0..MAX_STREAMS).map_while(|_| open("192.0.2.1")).collect();
+    assert_eq!(up.streams.load(Ordering::Relaxed), MAX_STREAMS / 2);
+    assert_eq!(held.len(), MAX_STREAMS / 2 + MAX_IN_FLIGHT / 2, "the rest counts as requests in flight, until that share is used up too");
+    assert!(open("192.0.2.2").is_some_and(|g| g.stream), "there is room for another visitor");
+    drop(held);
+    assert_eq!((up.inflight(), up.streams.load(Ordering::Relaxed), up.requests_of.visitors(), up.streams_of.visitors()), (0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn one_address_gets_a_share_of_the_connections_and_its_own_idle_ones_make_room() {
+    let (proxy, one, _) = limited_proxy(Limits { connections: (4, 2), ..limits(4, 60_000, 60_000) }).await;
+    let other = spawn_proxy_on(&proxy, "[::1]:0").await;
+    let mut neighbour = TcpStream::connect(other).await.unwrap(); // idle longest of all
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut idle = TcpStream::connect(one).await.unwrap();
+    let slow = || tokio::spawn(async move { fetch(one, "app.test", "GET", "/slow", "", b"").await.2 });
+    let a = slow();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let b = slow();
+    assert!(closed_after(&mut idle).await < Duration::from_millis(300), "their own idle connection makes room");
+
+    // Both of theirs are in use now.
+    let mut third = TcpStream::connect(one).await.unwrap();
+    assert!(closed_after(&mut third).await < Duration::from_millis(300), "refused, not left waiting");
+    assert_eq!(fetch(other, "app.test", "GET", "/", "", b"").await.0, 200, "another visitor gets in");
+    neighbour.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut answer = String::new();
+    neighbour.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.ends_with("app one"), "and nobody else's connection was closed: {answer}");
+    assert_eq!((a.await.unwrap().as_str(), b.await.unwrap().as_str()), ("slow one", "slow one"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(proxy.connections.free(), (4, 0));
+}
+
+#[tokio::test]
+async fn visitors_behind_a_local_proxy_are_told_apart() {
+    let (proxy, addr, _) = limited_proxy(Limits { connections: (100, 2), ..limits(100, 60_000, 60_000) }).await;
+    proxy.trust_local_forwarding(true);
+    proxy.set_hosts(hosts(&[("app.test", 1), ("stuck.test", 2)]));
+    let stuck = Upstream::new(2, spawn_stuck_app().await);
+    proxy.set_upstream(2, Some(stuck.clone()), None);
+    let _held = (ask_as(addr, "stuck.test", "192.0.2.1").await, ask_as(addr, "stuck.test", "192.0.2.1").await);
+    while stuck.inflight() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fetch(addr, "app.test", "GET", "/", &from("192.0.2.1"), b"").await.0, 429, "two connections are this visitor's share");
+    for n in 2..12 {
+        assert_eq!(fetch(addr, "app.test", "GET", "/", &from(&format!("192.0.2.{n}")), b"").await.0, 200, "all from 127.0.0.1, but not one visitor");
+    }
+    assert_eq!(proxy.connections.free().1, 1, "only who is being served is remembered");
+}
+
+#[tokio::test]
+async fn the_dashboards_own_port_has_connections_that_visitors_of_apps_cannot_take() {
+    let proxy = Proxy::with_limits("http", Limits { dashboard: (1, 1), ..limits(2, 60_000, 60_000) });
+    let addr = spawn_proxy(&proxy).await;
+    proxy.set_hosts(hosts(&[("ws.test", 1)]));
+    proxy.set_upstream(1, Some(Upstream::new(1, spawn_echo_upgrade().await)), None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dashboard = listener.local_addr().unwrap();
+    tokio::spawn(proxy.clone().serve_router(listener, Router::new().route("/", get(|| async { "dashboard" })), std::future::pending()));
+
+    let _taken = (open_tunnel(addr, "ws.test").await, open_tunnel(addr, "ws.test").await);
+    let mut owner = TcpStream::connect(dashboard).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // This visitor waits, and must not get the owner's idle connection closed.
+    let mut visitor = TcpStream::connect(addr).await.unwrap();
+    visitor.write_all(b"GET / HTTP/1.1\r\nHost: ws.test\r\n\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    owner.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(5), owner.read_to_string(&mut answer)).await.expect("the owner has to wait").unwrap();
+    assert!(answer.ends_with("dashboard"), "{answer}");
+    for _ in 0..3 {
+        assert_eq!(fetch(dashboard, "x", "GET", "/", "", b"").await.2, "dashboard");
+    }
 }
 
 #[tokio::test]
@@ -994,22 +1123,44 @@ async fn the_dashboard_is_served_under_the_same_limits_and_sees_who_is_asking() 
     tokio::spawn(proxy.serve_router(listener, router, std::future::pending()));
     assert_eq!(fetch(addr, "x", "GET", "/", "", b"").await.2, "127.0.0.1");
     assert_eq!(fetch(addr, "x", "POST", "/login", "", b"hello").await.2, "hello");
+}
 
-    // Sign-ins whose body never comes cannot keep everybody else out.
-    let (proxy, _, _) = limited_proxy(Limits::default()).await;
+#[tokio::test]
+async fn slow_sign_ins_cannot_keep_others_out_of_the_dashboard() {
+    let (proxy, _, _) = limited_proxy(limits(1_000, 600, 60_000)).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(proxy.serve_router(listener, Router::new().route("/login", post(|body: String| async move { body })), std::future::pending()));
+    let router = Router::new().route("/", get(|| async { "dashboard" })).route("/login", post(|body: String| async move { body }));
+    tokio::spawn(proxy.serve_router(listener, router, std::future::pending()));
+
+    // More than there are places, each sending another byte again and again and never finishing.
+    let started = Instant::now();
     let mut stuck = Vec::new();
-    for _ in 0..MAX_IN_FLIGHT {
-        let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n").await.unwrap();
-        stuck.push(s);
+    for _ in 0..MAX_IN_FLIGHT + 20 {
+        let (read, mut write) = connect_one_of_many(addr).await.into_split();
+        write.write_all(format!("POST /login HTTP/1.1\r\nHost: x\r\n{}Content-Length: 1000\r\n\r\n", from("192.0.2.1")).as_bytes()).await.unwrap();
+        tokio::spawn(async move {
+            while write.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        stuck.push(read);
     }
-    let refused = async {
-        while fetch(addr, "x", "POST", "/login", "", b"").await.0 != 503 {}
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(started.elapsed() < Duration::from_millis(550), "this machine is too slow for this test");
+    assert_eq!(fetch(addr, "x", "GET", "/", &from("192.0.2.1"), b"").await.0, 429, "that visitor has to wait");
+    assert_eq!(fetch(addr, "x", "GET", "/", &from("192.0.2.2"), b"").await.2, "dashboard", "nobody else does");
+    assert_eq!(fetch(addr, "x", "POST", "/login", &from("192.0.2.2"), b"hello").await.2, "hello");
+
+    // And not for long: the whole body has to come within the time for a request head.
+    let all_gone = async {
+        for s in &mut stuck {
+            let mut buf = [0u8; 1024];
+            while !matches!(s.read(&mut buf).await, Ok(0) | Err(_)) {}
+        }
     };
-    tokio::time::timeout(Duration::from_secs(5), refused).await.expect("the excess is refused at once");
+    tokio::time::timeout(Duration::from_secs(3), all_gone).await.expect("a byte now and then buys no more time");
+    assert_eq!(fetch(addr, "x", "GET", "/", &from("192.0.2.1"), b"").await.2, "dashboard");
 }
 
 // ---- the dashboard's session cookie ----

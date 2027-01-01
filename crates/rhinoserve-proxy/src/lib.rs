@@ -6,10 +6,11 @@
 //!
 //! Status codes: 404 unknown host, 503 project has no live release or too many requests in flight,
 //! 502 upstream refused or failed, 504 upstream sent no response headers in time, 429 over the
-//! rate limit.
+//! rate limit or too much at once from one address.
 
 pub mod routes;
 mod server;
+mod shares;
 pub mod stats;
 
 use axum::body::Body;
@@ -20,7 +21,7 @@ use axum::http::header::{
 use axum::http::uri::{Authority, Parts as UriParts, PathAndQuery, Scheme};
 use axum::http::{StatusCode, Uri, Version};
 use routes::RouteStats;
-use server::{Connections, Limits};
+use server::{Connections, Limits, Port};
 use axum::response::{IntoResponse, Response};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::client::legacy::Client;
@@ -28,6 +29,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use pin_project_lite::pin_project;
 pub use server::raise_open_files_limit;
+pub use shares::{Share, Shares};
 pub use stats::{ProjectStats, Snapshot};
 use rhinoserve_core::models::RateLimit;
 use std::collections::HashMap;
@@ -102,11 +104,12 @@ pub const DASHBOARD: i64 = 0;
 
 /// How long an upstream may take to send response headers.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
-/// Requests one release may have in flight. An app that stops answering fills this up and then
-/// gets 503s, instead of taking every connection and socket the other apps need.
+/// Requests one release may have in flight, half of them from one visitor. An app that stops
+/// answering fills this up and then gets 503s, instead of taking every connection and socket the
+/// other apps need.
 const MAX_IN_FLIGHT: usize = 200;
-/// Open WebSockets and event streams one release may have (half of all connections) before more of
-/// them count as requests in flight.
+/// Open WebSockets and event streams one release may have (half of all connections), again half of
+/// them from one visitor, before more of them count as requests in flight.
 const MAX_STREAMS: usize = 1_000;
 /// Idle connections kept per app, and for how long. Shorter than our own servers keep an idle
 /// connection (the dashboard is an upstream too), so they never close one we are about to use.
@@ -125,6 +128,9 @@ pub struct Upstream {
     /// WebSockets and event streams. They stay open for hours by design, so they are not held
     /// against [`MAX_IN_FLIGHT`].
     streams: AtomicUsize,
+    /// What each visitor has of the two.
+    requests_of: Arc<Shares>,
+    streams_of: Arc<Shares>,
     /// `127.0.0.1:<port>`, parsed once here instead of building and parsing a URL per request.
     authority: Authority,
 }
@@ -132,7 +138,15 @@ pub struct Upstream {
 impl Upstream {
     pub fn new(instance: i64, port: u16) -> Arc<Self> {
         let authority = format!("127.0.0.1:{port}").parse().expect("a loopback address is a valid authority");
-        Arc::new(Self { instance, port, inflight: AtomicUsize::new(0), streams: AtomicUsize::new(0), authority })
+        Arc::new(Self {
+            instance,
+            port,
+            inflight: AtomicUsize::new(0),
+            streams: AtomicUsize::new(0),
+            requests_of: Arc::default(),
+            streams_of: Arc::default(),
+            authority,
+        })
     }
 
     pub fn inflight(&self) -> usize {
@@ -158,22 +172,27 @@ impl Upstream {
 struct InflightGuard {
     up: Arc<Upstream>,
     stream: bool,
+    share: Share,
+    /// See [`Connections::visit`].
+    _visit: Option<Share>,
 }
 
 impl InflightGuard {
     /// `None` if the upstream already has as much to do as it may have.
-    fn new(up: &Arc<Upstream>) -> Option<Self> {
+    fn new(up: &Arc<Upstream>, share: Share, visit: Option<Share>) -> Option<Self> {
         let before = up.inflight.fetch_add(1, Ordering::Relaxed);
-        let guard = Self { up: up.clone(), stream: false };
+        let guard = Self { up: up.clone(), stream: false, share, _visit: visit };
         (before.saturating_sub(up.streams.load(Ordering::Relaxed)) < MAX_IN_FLIGHT).then_some(guard)
     }
 
     /// The response turned out to be a WebSocket or an event stream.
     fn mark_stream(&mut self) {
-        if self.up.streams.load(Ordering::Relaxed) < MAX_STREAMS {
-            self.up.streams.fetch_add(1, Ordering::Relaxed);
-            self.stream = true;
-        }
+        if self.up.streams.load(Ordering::Relaxed) < MAX_STREAMS
+            && let Some(share) = self.up.streams_of.take(self.share.visitor, MAX_STREAMS / 2) {
+                self.up.streams.fetch_add(1, Ordering::Relaxed);
+                self.stream = true;
+                self.share = share;
+            }
     }
 }
 
@@ -489,7 +508,7 @@ impl Proxy {
             let proxy = proxy.clone();
             async move { proxy.forward(peer, req, fixed).await }
         };
-        self.serve_with(listener, shutdown, handler).await;
+        self.serve_with(Port::Apps, listener, shutdown, handler).await;
         Ok(())
     }
 
@@ -573,17 +592,10 @@ impl Proxy {
         let mut client_ip = peer.ip().to_canonical();
         let mut proto = self.forwarded_proto;
         // ...except from a reverse proxy on this very machine, when the operator said so.
-        if client_ip.is_loopback() && self.trust_local_forwarding.load(Ordering::Relaxed) {
+        let local_proxy = client_ip.is_loopback() && self.trust_local_forwarding.load(Ordering::Relaxed);
+        if local_proxy {
             let h = req.headers();
-            // The last entry is the one our own proxy appended: the address it saw.
-            if let Some(ip) = h
-                .get(&X_FORWARDED_FOR)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit(',').next())
-                .and_then(|v| v.trim().parse::<IpAddr>().ok())
-            {
-                client_ip = ip.to_canonical();
-            }
+            client_ip = forwarded_for(h).unwrap_or(client_ip);
             match h.get(&X_FORWARDED_PROTO).and_then(|v| v.to_str().ok()).map(str::trim) {
                 Some(p) if p.eq_ignore_ascii_case("https") => proto = "https",
                 Some(p) if p.eq_ignore_ascii_case("http") => proto = "http",
@@ -600,7 +612,16 @@ impl Proxy {
                 return res;
             }
 
-        let Some(mut guard) = InflightGuard::new(&upstream) else {
+        // One visitor gets a part of what there is: of all connections, if this one is a local
+        // proxy's (otherwise that was settled when it was accepted), and of this app's requests.
+        let visit = local_proxy.then(|| self.connections.visit(client_ip));
+        let share = upstream.requests_of.take(client_ip, MAX_IN_FLIGHT / 2);
+        let (None | Some(Some(_)), Some(share)) = (&visit, share) else {
+            stats.record(429, micros(started));
+            stats.record_limited();
+            return too_many();
+        };
+        let Some(mut guard) = InflightGuard::new(&upstream, share, visit.flatten()) else {
             stats.record(503, micros(started));
             return busy("this app is handling too many requests; try again in a moment");
         };
@@ -698,6 +719,21 @@ fn busy(msg: &str) -> Response {
     let mut res = text(StatusCode::SERVICE_UNAVAILABLE, msg);
     res.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
     res
+}
+
+/// 429: one visitor has too much going on at once.
+fn too_many() -> Response {
+    let mut res = text(StatusCode::TOO_MANY_REQUESTS, "too many requests from your address at the same time; try again in a moment");
+    res.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    res
+}
+
+/// The visitor's address according to the nearest proxy: the last entry of `X-Forwarded-For`.
+/// Everything before it can be made up by the visitor. Some proxies add their entry as a header of
+/// its own, so the last header counts. Only for requests that come from a proxy we believe.
+pub fn forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
+    let last = headers.get_all(&X_FORWARDED_FOR).iter().next_back()?.to_str().ok()?.rsplit(',').next()?;
+    Some(last.trim().parse::<IpAddr>().ok()?.to_canonical())
 }
 
 fn header_value(s: &str) -> HeaderValue {

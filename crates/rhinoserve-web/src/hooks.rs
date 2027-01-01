@@ -22,20 +22,41 @@ use rhinoserve_core::auth::verify_webhook;
 use rhinoserve_core::models::Project;
 use rhinoserve_core::store::AutoTrigger;
 use rhinoserve_core::util::validate_branch;
+use rhinoserve_proxy::{Share, Shares};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::timeout;
 
 /// Largest delivery accepted. GitHub's push payloads are far smaller in practice.
 pub const MAX_BODY: usize = 5 * 1024 * 1024;
 /// How long a whole body may take to arrive. GitHub would have given up by then.
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bodies being read at once, so they never need more than 40 MB of memory, and how long a
-/// delivery waits for its turn.
-// ponytail: one pool for everybody, so a stranger sending slow bodies can delay real deliveries
-// (polling still picks the push up); a share per address if that ever happens.
-static READING: Semaphore = Semaphore::const_new(8);
+/// Bodies being read at once, so they never need more than 40 MB of memory, half of them from one
+/// address, and how long a delivery waits for its turn. One that is turned away is not lost for a
+/// project or preview that exists, if polling is on. For a new branch it is: polling makes no previews.
+const BODIES: usize = 8;
+static READING: Semaphore = Semaphore::const_new(BODIES);
+static READERS: LazyLock<Arc<Shares>> = LazyLock::new(Arc::default);
 const TURN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Wait for a turn to read a body. First in line for the address, then for everybody, so that
+/// those who have to wait behind their own do not hold up others.
+async fn turn(ip: &str) -> Option<(Share, SemaphorePermit<'static>)> {
+    let ip = ip.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    timeout(TURN_TIMEOUT, async {
+        let share = loop {
+            match READERS.take(ip, BODIES / 2) {
+                Some(share) => break share,
+                None => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        Some((share, READING.acquire().await.ok()?))
+    })
+    .await
+    .ok()?
+}
 
 fn reply(code: StatusCode, body: Value) -> Response {
     (code, Json(body)).into_response()
@@ -77,7 +98,7 @@ pub async fn github(State(state): State<AppState>, ClientIp(ip): ClientIp, Path(
     // Without a project the answer is already known, but giving it before the body has arrived
     // would tell a stranger so. The body is read, and its signature computed, all the same.
     let body = {
-        let Ok(Ok(_turn)) = timeout(TURN_TIMEOUT, READING.acquire()).await else {
+        let Some(_turn) = turn(&ip).await else {
             let mut res = reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "too many deliveries at once; try again in a moment" }));
             res.headers_mut().insert(RETRY_AFTER, 5.into());
             return res;
@@ -188,18 +209,21 @@ mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use rhinoserve_core::auth::sign_webhook;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Tests that fill or need the shared reading slots take turns.
     static SLOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     async fn post(state: &AppState, id: i64, signature: Option<&str>, body: Body) -> (u16, String) {
+        post_from("203.0.113.9", state, id, signature, body).await
+    }
+
+    async fn post_from(ip: &str, state: &AppState, id: i64, signature: Option<&str>, body: Body) -> (u16, String) {
         let mut req = Request::builder().method("POST").header("content-type", "application/json").header("x-github-event", "ping");
         if let Some(s) = signature {
             req = req.header("x-hub-signature-256", s);
         }
-        let res = github(State(state.clone()), ClientIp("203.0.113.9".into()), Path(id), req.body(body).unwrap()).await;
+        let res = github(State(state.clone()), ClientIp(ip.into()), Path(id), req.body(body).unwrap()).await;
         let code = res.status().as_u16();
         (code, String::from_utf8(to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
     }
@@ -277,12 +301,27 @@ mod tests {
         let _turn = SLOTS.lock().await;
         let state = crate::state::test_state();
         let signature = sign_webhook("x", b"{}");
-        let slow: Vec<_> = (0..8)
-            .map(|_| {
+        let slow_ones = |ip: &'static str| {
+            (0..BODIES / 2).map(|_| {
                 let (state, signature, (body, _)) = (state.clone(), signature.clone(), endless());
-                tokio::spawn(async move { post(&state, 1, Some(&signature), body).await.0 })
-            })
-            .collect();
+                tokio::spawn(async move { post_from(ip, &state, 1, Some(&signature), body).await.0 })
+            }).collect::<Vec<_>>()
+        };
+
+        // One address can only have half of them, and waits for its own before it is refused.
+        let mut slow = slow_ones("198.51.100.1");
+        while READING.available_permits() > BODIES / 2 {
+            tokio::task::yield_now().await;
+        }
+        let (body, read) = endless();
+        let started = tokio::time::Instant::now();
+        assert_eq!(post_from("198.51.100.1", &state, 1, Some(&signature), body).await.0, 503);
+        assert!(started.elapsed() >= TURN_TIMEOUT && !read.load(Ordering::Relaxed), "after waiting for a turn");
+        let started = tokio::time::Instant::now();
+        assert_eq!(post(&state, 1, Some(&signature), Body::from("{}")).await.0, 401, "others are read as usual");
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        slow.extend(slow_ones("198.51.100.2"));
         while READING.available_permits() > 0 {
             tokio::task::yield_now().await;
         }
@@ -293,6 +332,8 @@ mod tests {
         for s in slow {
             assert_eq!(s.await.unwrap(), 408);
         }
-        assert_eq!(READING.available_permits(), 8, "every turn is given back");
+        assert_eq!(READING.available_permits(), BODIES, "every turn is given back");
+        let again = (0..BODIES / 2).map(|_| READERS.take("198.51.100.1".parse().unwrap(), BODIES / 2)).collect::<Vec<_>>();
+        assert!(again.iter().all(Option::is_some), "and so is every share");
     }
 }

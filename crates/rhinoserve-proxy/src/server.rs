@@ -6,16 +6,24 @@
 //!
 //! * to send a whole request head, within [`Limits::head`] of connecting or of the last response
 //!   (so that is also how long an idle keep-alive connection lasts);
-//! * to send more of a request body, or to take more of a response, within [`Limits::stall`].
+//! * to send more of a request body, or to take more of a response, within [`Limits::stall`]. The
+//!   dashboard, which has no large uploads, wants the *whole* body within [`Limits::head`].
 //!
 //! Waiting for an *app* is not limited here; the proxy does that. All listeners share one limit on
 //! open connections. At the limit, a new visitor takes the place of the connection that has been
 //! idle longest; if every one is in use, visitors wait in the kernel's queue, which costs nothing.
+//! The dashboard's own port has some connections of its own on top, so that its owner can get in
+//! and stop whatever uses up the rest.
+//!
+//! One address gets about half of the connections. Past that its own idle ones make room, or it is
+//! refused. A reverse proxy on this machine carries many visitors, so there the proxy counts each
+//! visitor's requests instead (see [`Connections::visit`]).
 //!
 //! One timer per connection covers all of this. hyper's own header timeout would set up a new
 //! timer for every request, and could not tell us which connections are idle.
 
-use crate::{MAX_IN_FLIGHT, Proxy, busy};
+use crate::shares::{Share, Shares, visitor};
+use crate::{MAX_IN_FLIGHT, Proxy, busy, forwarded_for, too_many};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
@@ -31,9 +39,9 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::{self, ErrorKind, IoSlice};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -54,16 +62,33 @@ const RETRY: Duration = Duration::from_millis(50);
 const OPEN_FILES: libc::rlim_t = 10_240;
 
 pub(crate) struct Limits {
-    /// Open connections over all listeners. A WebSocket counts until it closes.
-    pub connections: usize,
+    /// Open connections over all listeners, and how many of them one address may have. A WebSocket
+    /// counts until it closes.
+    pub connections: (usize, usize),
+    /// The same for the dashboard's own port: more connections that nobody else can use, and how
+    /// many one address may have on that port.
+    pub dashboard: (usize, usize),
     pub head: Duration,
     pub stall: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { connections: 2_000, head: Duration::from_secs(30), stall: Duration::from_secs(60) }
+        Self {
+            connections: (2_000, 1_000),
+            dashboard: (200, 100),
+            head: Duration::from_secs(30),
+            stall: Duration::from_secs(60),
+        }
     }
+}
+
+/// Which limits apply to a listener.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Port {
+    #[default]
+    Apps,
+    Dashboard,
 }
 
 /// Milliseconds since the first call, never 0.
@@ -81,10 +106,15 @@ struct Waiting {
     body: AtomicU64,
     /// To take more of a response.
     write: AtomicU64,
+    /// The visitor, unless this is a proxy on this machine that carries many.
+    address: Option<IpAddr>,
+    port: Port,
+    /// Whether it has one of the dashboard's own connections.
+    reserved: bool,
     /// The listener it came from, and whether that is shutting down.
     listener: u64,
     stop: AtomicBool,
-    /// Asked to make room for a new visitor, and not to be asked again before it has answered.
+    /// It has to make room for a new visitor. There is no way back from this.
     leave: AtomicBool,
     /// Rung when `stop` or `leave` is set.
     bell: Notify,
@@ -102,58 +132,118 @@ impl Waiting {
     /// Since when this connection has been doing nothing, if it is.
     fn idle_since(&self) -> Option<u64> {
         // The end of a response may still be on its way out to a slow client.
-        let since = self.head.load(Relaxed);
+        let since = self.head.load(SeqCst);
         (since != 0 && self.write.load(Relaxed) == 0).then_some(since)
     }
 
     /// When the client's time is up, if it is being waited for.
-    fn deadline(&self, head: Duration, stall: Duration) -> Option<u64> {
-        let stalled = |since: &AtomicU64| Some(since.load(Relaxed)).filter(|s| *s != 0).map(|s| s + stall.as_millis() as u64);
+    fn deadline(&self, head: Duration, body: Duration, stall: Duration) -> Option<u64> {
+        let stalled = |since: &AtomicU64, limit: Duration| Some(since.load(Relaxed)).filter(|s| *s != 0).map(|s| s + limit.as_millis() as u64);
         let idle = self.idle_since().map(|s| s + head.as_millis() as u64);
-        [idle, stalled(&self.body), stalled(&self.write)].into_iter().flatten().min()
+        [idle, stalled(&self.body, body), stalled(&self.write, stall)].into_iter().flatten().min()
+    }
+
+    /// Make this connection close, if it is idle. Should a request arrive this very moment, we see
+    /// it here, or [`Serving::new`] sees that it came too late, or both, in which case the
+    /// connection still closes. One of them always does because of the strict ordering.
+    fn dismiss(&self) -> bool {
+        self.leave.store(true, SeqCst);
+        if self.idle_since().is_none() {
+            self.leave.store(false, SeqCst);
+            return false;
+        }
+        self.bell.notify_one();
+        true
+    }
+}
+
+/// A warning that is logged at most once a minute: whoever causes it could otherwise fill the log.
+#[derive(Default)]
+struct Warning(AtomicU64);
+
+impl Warning {
+    /// Whether to log it now.
+    fn due(&self) -> bool {
+        let (last, now) = (self.0.load(Relaxed), now());
+        let due = last == 0 || now - last > 60_000;
+        if due {
+            self.0.store(now, Relaxed);
+        }
+        due
+    }
+}
+
+/// A number of connections, and how many of them each visitor has.
+struct Pool {
+    slots: Arc<Semaphore>,
+    shares: Arc<Shares>,
+    most: usize,
+}
+
+impl Pool {
+    fn new((slots, most): (usize, usize)) -> Self {
+        Self { slots: Arc::new(Semaphore::new(slots)), shares: Arc::default(), most }
     }
 }
 
 pub(crate) struct Connections {
     limits: Limits,
-    slots: Arc<Semaphore>,
+    apps: Pool,
+    dashboard: Pool,
     /// Connections still speaking HTTP (not upgraded), to pick an idle one from.
     open: Mutex<HashMap<u64, Arc<Waiting>>>,
     next: AtomicU64,
-    last_warning: AtomicU64,
+    full: Warning,
+    out_of_files: Warning,
+    one_address: Warning,
 }
 
 impl Connections {
     pub(crate) fn new(limits: Limits) -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(limits.connections)),
+            apps: Pool::new(limits.connections),
+            dashboard: Pool::new(limits.dashboard),
             limits,
             open: Mutex::default(),
             next: AtomicU64::new(0),
-            last_warning: AtomicU64::new(0),
+            full: Warning::default(),
+            out_of_files: Warning::default(),
+            one_address: Warning::default(),
         }
     }
 
+    /// Free slots, and visitors who have any.
     #[cfg(test)]
-    pub(crate) fn free(&self) -> usize {
-        self.slots.available_permits()
+    pub(crate) fn free(&self) -> (usize, usize) {
+        (self.apps.slots.available_permits(), self.apps.shares.visitors())
+    }
+
+    /// Count a request that a reverse proxy on this machine passed on as one connection of the
+    /// visitor it came from: that is what it takes up. `None` if they have too many already.
+    pub(crate) fn visit(&self, ip: IpAddr) -> Option<Share> {
+        self.apps.shares.take(ip, self.apps.most)
     }
 
     fn open(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<Waiting>>> {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Close the connection that has been idle longest, but not one that has only just arrived:
-    /// when all others are busy, no visitor would get as far as sending a request.
-    // ponytail: looks at every connection (2,000 at most, and only when full); a queue ordered by
+    /// Of the connections that `may` go, close the one that has been idle longest, but not one that
+    /// has only just arrived: when all others are busy, no visitor would get as far as sending a
+    /// request. Says whether there was one.
+    // ponytail: looks at every connection (2,200 at most, and only at a limit); a queue ordered by
     // idle time if the limit ever grows much.
-    fn evict(&self) {
+    fn evict(&self, may: impl Fn(&Waiting) -> bool) -> bool {
         let open = self.open();
         let before = now().saturating_sub(RETRY.as_millis() as u64);
-        let idle = open.values().filter(|w| !w.leave.load(Relaxed)).filter_map(|w| Some((w.idle_since()?, w)));
-        if let Some((_, longest)) = idle.filter(|(since, _)| *since <= before).min_by_key(|(since, _)| *since) {
-            longest.leave.store(true, Relaxed);
-            longest.bell.notify_one();
+        loop {
+            let idle = open.values().filter(|w| !w.leave.load(Relaxed) && may(w)).filter_map(|w| Some((w.idle_since()?, w)));
+            match idle.filter(|(since, _)| *since <= before).min_by_key(|(since, _)| *since) {
+                None => return false,
+                Some((_, longest)) if longest.dismiss() => return true,
+                // It got a request this very moment, so it is not idle any more.
+                Some(_) => {}
+            }
         }
     }
 
@@ -165,51 +255,85 @@ impl Connections {
         }
     }
 
-    /// At most once a minute: whoever causes these could otherwise fill the log.
-    fn warn(&self, message: impl FnOnce() -> String) {
-        let (last, now) = (self.last_warning.load(Relaxed), now());
-        if last == 0 || now - last > 60_000 {
-            self.last_warning.store(now, Relaxed);
-            tracing::warn!("{}", message());
-        }
+    /// One more connection for this address. At its limit its own longest idle one makes room.
+    fn share(&self, port: Port, address: IpAddr) -> Option<Share> {
+        let pool = if port == Port::Dashboard { &self.dashboard } else { &self.apps };
+        pool.shares.take(address, pool.most).or_else(|| {
+            self.evict(|w| w.port == port && w.address == Some(address)).then(|| pool.shares.take(address, usize::MAX))?
+        })
     }
 
-    async fn slot(&self) -> OwnedSemaphorePermit {
-        if let Ok(slot) = self.slots.clone().try_acquire_owned() {
-            return slot;
+    /// A slot, and whether it is one of the dashboard's own. Those are used last, so that they are
+    /// there when all others are taken.
+    async fn slot(&self, port: Port) -> (OwnedSemaphorePermit, bool) {
+        let dashboard = port == Port::Dashboard;
+        if let Ok(slot) = self.apps.slots.clone().try_acquire_owned() {
+            return (slot, false);
         }
-        let mut slot = pin!(self.slots.clone().acquire_owned());
+        if dashboard && let Ok(slot) = self.dashboard.slots.clone().try_acquire_owned() {
+            return (slot, true);
+        }
+        let mut slot = pin!(self.apps.slots.clone().acquire_owned());
+        let mut reserved = pin!(self.dashboard.slots.clone().acquire_owned());
         let began = now();
-        // Again and again, because the one picked may get a request just before it is told.
+        // Again and again: none may have been idle just now.
         loop {
-            self.evict();
+            self.evict(|w| dashboard || !w.reserved);
             tokio::select! {
-                slot = &mut slot => return slot.expect("never closed"),
+                slot = &mut slot => return (slot.expect("never closed"), false),
+                slot = &mut reserved, if dashboard => return (slot.expect("never closed"), true),
                 _ = tokio::time::sleep(RETRY) => {}
             }
-            if now() - began > 1_000 {
-                self.warn(|| format!("all {} connections are in use; new visitors have to wait", self.limits.connections));
+            if now() - began > 1_000 && self.full.due() {
+                tracing::warn!("all {} connections are in use; new visitors have to wait", self.limits.connections.0);
             }
         }
     }
 
-    async fn accept(&self, listener: &TcpListener) -> (TcpStream, SocketAddr, OwnedSemaphorePermit) {
+    /// The next visitor who can be served. `carries_others` tells a proxy on this machine from a
+    /// visitor.
+    async fn accept(&self, listener: &TcpListener, port: Port, carries_others: impl Fn(IpAddr) -> bool) -> Accepted {
         loop {
             match listener.accept().await {
-                Ok((stream, peer)) => return (stream, peer, self.slot().await),
+                Ok((stream, peer)) => {
+                    let address = (!carries_others(peer.ip())).then(|| visitor(peer.ip()));
+                    let share = address.map(|address| self.share(port, address));
+                    if matches!(share, Some(None)) {
+                        if self.one_address.due() {
+                            let most = if port == Port::Dashboard { self.dashboard.most } else { self.apps.most };
+                            tracing::warn!("{} has {most} connections in use; more from there are refused", peer.ip());
+                        }
+                        continue;
+                    }
+                    let (slot, reserved) = self.slot(port).await;
+                    return Accepted { stream, peer, address, reserved, _place: (slot, share.flatten()) };
+                }
                 // That client has already gone.
                 Err(e) if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => {}
                 // Most likely out of file descriptors. The visitor stays in the queue, so trying
                 // again at once would spin.
                 Err(e) => {
-                    self.warn(|| format!("cannot accept a connection, trying again: {e}"));
-                    self.evict();
+                    if self.out_of_files.due() {
+                        tracing::warn!("cannot accept a connection, trying again: {e}");
+                    }
+                    self.evict(|_| true);
                     tokio::time::sleep(RETRY).await;
                 }
             }
         }
     }
 }
+
+struct Accepted {
+    stream: TcpStream,
+    peer: SocketAddr,
+    address: Option<IpAddr>,
+    reserved: bool,
+    _place: Place,
+}
+
+/// What a connection takes up for as long as it is open.
+type Place = (OwnedSemaphorePermit, Option<Share>);
 
 /// Lets a connection be picked for closing for as long as this exists.
 struct Listed {
@@ -231,11 +355,11 @@ impl Drop for Listed {
     }
 }
 
-/// The client's socket. It owns the connection's slot, so a WebSocket keeps it after the upgrade.
+/// The client's socket. It owns the connection's place, so a WebSocket keeps it after the upgrade.
 struct ClientIo {
     stream: TcpStream,
     waiting: Arc<Waiting>,
-    _slot: OwnedSemaphorePermit,
+    _place: Place,
 }
 
 impl ClientIo {
@@ -286,6 +410,15 @@ impl AsyncWrite for ClientIo {
 struct RequestBody {
     inner: Incoming,
     waiting: Arc<Waiting>,
+    /// Count from the first wait to the end of the body, not each wait by itself. Otherwise a byte
+    /// now and then would keep a request going for ever.
+    as_a_whole: bool,
+}
+
+impl RequestBody {
+    fn new(inner: Incoming, waiting: &Arc<Waiting>, as_a_whole: bool) -> Self {
+        Self { inner, waiting: waiting.clone(), as_a_whole }
+    }
 }
 
 impl HttpBody for RequestBody {
@@ -294,7 +427,12 @@ impl HttpBody for RequestBody {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        mark(&self.waiting.body, polled.is_pending());
+        let waiting = match &polled {
+            Poll::Pending => true,
+            Poll::Ready(Some(Ok(_))) => self.as_a_whole && !self.inner.is_end_stream(),
+            Poll::Ready(_) => false,
+        };
+        mark(&self.waiting.body, waiting);
         polled
     }
 
@@ -317,9 +455,10 @@ impl Drop for RequestBody {
 struct Serving(Arc<Waiting>);
 
 impl Serving {
-    fn new(waiting: &Arc<Waiting>) -> Self {
-        mark(&waiting.head, false);
-        Self(waiting.clone())
+    /// `None` if this connection has already been told to go (see [`Waiting::dismiss`]).
+    fn new(waiting: &Arc<Waiting>) -> Option<Self> {
+        waiting.head.store(0, SeqCst);
+        (!waiting.leave.load(SeqCst)).then(|| Self(waiting.clone()))
     }
 }
 
@@ -360,17 +499,22 @@ impl Proxy {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
         let service = TowerToHyperService::new(router);
-        // Requests being worked on, including ones whose body is slow to arrive. Responses that
-        // are still streaming (logs) do not count.
+        // Requests being worked on, including ones whose body is slow to arrive, and how many of
+        // them each visitor has. Responses that are still streaming (logs) do not count.
         let working = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
-        self.serve_with(listener.into(), shutdown, move |peer, mut req| {
+        let shares = Arc::<Shares>::default();
+        self.serve_with(Port::Dashboard, listener.into(), shutdown, move |peer, mut req| {
+            // Our own proxy passes the dashboard's hostname on to this port.
+            let forwarded = peer.ip().to_canonical().is_loopback().then(|| forwarded_for(req.headers())).flatten();
+            let share = shares.take(forwarded.unwrap_or(peer.ip()), MAX_IN_FLIGHT / 2);
             let place = working.clone().try_acquire_owned();
             req.extensions_mut().insert(ConnectInfo(peer));
             let response = service.call(req);
             async move {
-                match place {
-                    Ok(_place) => response.await.unwrap_or_else(|never: Infallible| match never {}),
-                    Err(_) => busy("the dashboard is busy; try again in a moment"),
+                match (share, place) {
+                    (Some(_share), Ok(_place)) => response.await.unwrap_or_else(|never: Infallible| match never {}),
+                    (None, _) => too_many(),
+                    (_, Err(_)) => busy("the dashboard is busy; try again in a moment"),
                 }
             }
         })
@@ -378,9 +522,16 @@ impl Proxy {
         Ok(())
     }
 
+    /// Whether a connection from this address is a reverse proxy we believe (see
+    /// [`Proxy::trust_local_forwarding`]), which speaks for many visitors. The dashboard believes
+    /// any on this machine, because the proxy itself is one.
+    fn carries_others(&self, port: Port, peer: IpAddr) -> bool {
+        peer.to_canonical().is_loopback() && (port == Port::Dashboard || self.is_trusting_local_forwarding())
+    }
+
     /// Accept connections until `shutdown` resolves, then let the open ones finish their request.
     /// If this future is dropped instead, the listener closes and open connections carry on.
-    pub(crate) async fn serve_with<H, F>(self: Arc<Self>, listener: Arc<TcpListener>, shutdown: impl Future<Output = ()>, handler: H)
+    pub(crate) async fn serve_with<H, F>(self: Arc<Self>, port: Port, listener: Arc<TcpListener>, shutdown: impl Future<Output = ()>, handler: H)
     where
         H: Fn(SocketAddr, Request) -> F + Clone + Send + Sync + 'static,
         F: Future<Output = Response> + Send + 'static,
@@ -395,15 +546,15 @@ impl Proxy {
         let (finished, unfinished) = watch::channel(());
         let mut shutdown = pin!(shutdown);
         loop {
-            let (stream, peer, slot) = tokio::select! {
+            let Accepted { stream, peer, address, reserved, _place } = tokio::select! {
                 _ = &mut shutdown => break,
-                accepted = self.connections.accept(&listener) => accepted,
+                accepted = self.connections.accept(&listener, port, |ip| self.carries_others(port, ip)) => accepted,
             };
             // Listed here, not in its task, so that a shutdown cannot miss it.
-            let waiting = Arc::new(Waiting { listener: id, ..Default::default() });
+            let waiting = Arc::new(Waiting { address, port, reserved, listener: id, ..Default::default() });
             mark(&waiting.head, true);
             let listed = Listed::new(&self, waiting.clone());
-            let io = ClientIo { stream, waiting, _slot: slot };
+            let io = ClientIo { stream, waiting, _place };
             let connection = self.clone().serve_connection(io, listed, peer, handler.clone());
             let unfinished = unfinished.clone();
             tokio::spawn(async move {
@@ -423,24 +574,29 @@ impl Proxy {
         F: Future<Output = Response> + Send + 'static,
     {
         let Limits { head, stall, .. } = self.connections.limits;
-        let local_proxy = self.is_trusting_local_forwarding() && peer.ip().to_canonical().is_loopback();
-        let head = if local_proxy { LOCAL_PROXY_HEAD } else { head };
-
+        // Woken at least this often, every wait is noticed the moment its time is up.
+        let round = head.min(stall);
         let waiting = io.waiting.clone();
+        let dashboard = waiting.port == Port::Dashboard;
+        let body = if dashboard { head } else { stall };
+        let head = if self.is_trusting_local_forwarding() && peer.ip().to_canonical().is_loopback() { LOCAL_PROXY_HEAD } else { head };
+
         let service = service_fn(|req: hyper::Request<Incoming>| {
-            let serving = Serving::new(&waiting);
-            let response = handler(
-                peer,
-                req.map(|inner| {
-                    if inner.is_end_stream() { Body::empty() } else { Body::new(RequestBody { inner, waiting: waiting.clone() }) }
-                }),
-            );
-            async move { Ok::<_, Infallible>(response.await.map(|inner| ResponseBody { inner, _serving: serving })) }
+            let response = Serving::new(&waiting).map(|serving| {
+                let body = |inner: Incoming| {
+                    if inner.is_end_stream() { Body::empty() } else { Body::new(RequestBody::new(inner, &waiting, dashboard)) }
+                };
+                (handler(peer, req.map(body)), serving)
+            });
+            async move {
+                // An error closes the connection without an answer, as if the request had come a
+                // moment later. Browsers then send it again on a new one.
+                let (response, serving) = response.ok_or("this connection was closed to make room")?;
+                Ok::<_, &str>(response.await.map(|inner| ResponseBody { inner, _serving: serving }))
+            }
         });
         let mut connection = pin!(http1::Builder::new().max_buf_size(MAX_HEAD).serve_connection(TokioIo::new(io), service).with_upgrades());
 
-        // Woken at least this often, every wait is noticed the moment its time is up.
-        let round = head.min(stall);
         let mut timer = pin!(tokio::time::sleep(round));
         let mut stopping = false;
         loop {
@@ -458,14 +614,13 @@ impl Proxy {
                         stopping = true;
                         connection.as_mut().graceful_shutdown();
                     }
-                    // Unless it has just got a request: then another one has to go.
-                    if waiting.leave.swap(false, Relaxed) && waiting.idle_since().is_some() {
+                    if waiting.leave.load(SeqCst) {
                         break;
                     }
                 }
                 _ = &mut timer => {
                     let now = now();
-                    let left = match waiting.deadline(head, stall) {
+                    let left = match waiting.deadline(head, body, stall) {
                         Some(deadline) if deadline <= now => break,
                         Some(deadline) => Duration::from_millis(deadline - now).min(round),
                         None => round,
@@ -511,13 +666,30 @@ mod tests {
         let waiting: Vec<_> = [start + 2, start, start + 1, 0, just_arrived].into_iter().map(|since| Arc::new(Waiting { head: AtomicU64::new(since), ..Default::default() })).collect();
         connections.open().extend((0..).zip(waiting.clone()));
         let leaving = || waiting.iter().map(|w| w.leave.load(Relaxed)).collect::<Vec<_>>();
-        connections.evict();
+        connections.evict(|_| true);
         assert_eq!(leaving(), [false, true, false, false, false], "the one idle longest");
         // That one is still on its way out. Picking it again would make this visitor wait.
-        connections.evict();
+        connections.evict(|_| true);
         assert_eq!(leaving(), [false, true, true, false, false]);
-        connections.evict();
-        connections.evict();
+        connections.evict(|_| true);
+        connections.evict(|_| true);
         assert_eq!(leaving(), [true, true, true, false, false], "one is being served, and one has only just arrived");
+    }
+
+    #[test]
+    fn a_warning_is_not_repeated_and_does_not_hide_another() {
+        let connections = Connections::new(Limits::default());
+        assert!(connections.full.due() && !connections.full.due());
+        assert!(connections.out_of_files.due() && connections.one_address.due(), "these have other causes");
+    }
+
+    #[test]
+    fn a_connection_told_to_leave_serves_no_further_request() {
+        let waiting = Arc::new(Waiting { head: AtomicU64::new(1), ..Default::default() });
+        let serving = Serving::new(&waiting).unwrap();
+        assert!(!waiting.dismiss(), "it is busy");
+        drop(serving);
+        assert!(waiting.dismiss());
+        assert!(Serving::new(&waiting).is_none(), "otherwise a visitor could keep more than their share by being quick");
     }
 }
