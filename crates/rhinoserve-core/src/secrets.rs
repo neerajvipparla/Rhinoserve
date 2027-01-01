@@ -738,6 +738,43 @@ mod tests {
         assert!(db().unlock(&key).is_ok());
     }
 
+    /// The tests above use SQLite files; this one runs on PostgreSQL too.
+    #[test]
+    fn either_kind_of_database_is_encrypted_once_and_refuses_a_missing_or_wrong_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("secret.key");
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/r", "main").unwrap();
+        db.with(|c| {
+            c.execute("UPDATE projects SET env = 'A=plain', webhook_secret = 'plain-hook' WHERE id = ?1", [p])?;
+            c.execute("INSERT INTO settings (key, value) VALUES ('alert_webhook_url', 'https://plain')", ())?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (open, notes) = db.clone().unlock(&key).unwrap();
+        assert!(notes.iter().any(|n| n.contains("encrypted 3 secret")), "{notes:?}");
+        let before = all_raw(&db);
+        assert!(before.len() == 4 && before.iter().all(|(_, v)| is_sealed(v) && !v.contains("plain")), "{before:?}");
+        let project = open.get_project(p).unwrap().unwrap();
+        assert_eq!((project.env.as_str(), project.webhook_secret.as_deref()), ("A=plain", Some("plain-hook")));
+        assert_eq!(open.get_setting("alert_webhook_url").unwrap().as_deref(), Some("https://plain"));
+
+        let recovery = std::fs::read_to_string(&key).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        assert!(db.clone().unlock(&key).err().unwrap().to_string().contains("is missing"));
+        assert!(!key.exists());
+        SecretKey::generate().write_new(&key).unwrap();
+        assert!(db.clone().unlock(&key).err().unwrap().to_string().contains("is not the key"));
+        assert_eq!(all_raw(&db), before, "neither refusal changed anything");
+
+        assert!(db.import_key(&key, &recovery).unwrap().is_some());
+        let (open, notes) = db.clone().unlock(&key).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(open.get_project(p).unwrap().unwrap().env, "A=plain");
+        assert_eq!(all_raw(&db), before);
+    }
+
     #[test]
     fn two_first_starts_at_once_agree_on_one_key() {
         let dir = tempfile::tempdir().unwrap();
