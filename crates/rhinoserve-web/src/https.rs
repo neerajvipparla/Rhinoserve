@@ -613,7 +613,8 @@ impl Host {
         }
     }
 
-    /// Wait until Caddy is accepting connections on both its ports.
+    /// Wait until Caddy is accepting connections on both its ports, twice in a row: if another program
+    /// has one of them, Caddy still opens the other for an instant before it gives up.
     pub async fn wait_ready(&self, log: &Log) -> Result<()> {
         #[cfg(test)]
         {
@@ -624,17 +625,20 @@ impl Host {
         }
         let (http, tls) = self.ports();
         let open = |port| async move { tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() };
+        let mut before = false;
         for _ in 0..40 {
-            if open(http).await && open(tls).await {
+            let now = open(http).await && open(tls).await;
+            if now && before {
                 log.line(&format!("Caddy is answering on ports {http} and {tls}"));
                 return Ok(());
             }
+            before = now;
             if let Host::Child(c) = self
                 && c.child.lock().await.as_mut().is_some_and(|ch| ch.try_wait().ok().flatten().is_some()) {
                     let text = std::fs::read_to_string(c.dir.join("caddy.log")).unwrap_or_default();
                     bail!("Caddy exited right after starting: {}", text.lines().last().unwrap_or("").trim());
                 }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(if cfg!(test) { 50 } else { 500 })).await;
         }
         let extra = if matches!(self, Host::Systemd) { journal_tail().await } else { String::new() };
         bail!("Caddy did not start answering on ports {http} and {tls} within 20 seconds.{extra}")
@@ -1973,6 +1977,25 @@ mod tests {
         start_enable(&state, Mode::Internal, None).unwrap();
         let err = wait_job(&state).await.unwrap_err();
         assert!(err.contains("port 443 is in use") && err.contains("Putting things back failed too: could not stop Caddy"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_caddy_that_only_gets_one_of_its_ports_is_not_taken_for_a_working_one() {
+        let (http, tls) = (free(), free());
+        let dir = scratch("ready");
+        let host = Host::Child(Box::new(ChildCaddy { bin: "caddy".into(), dir: dir.clone(), ports: (http.port(), tls.port()), child: tokio::sync::Mutex::new(None) }));
+        let log = Log::new(dir.join("setup.log"));
+        // Another program has the HTTP port; Caddy opens the other one and gives up a moment later.
+        let _other = listen(http).await.unwrap();
+        let brief = listen(tls).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(brief);
+        });
+        assert!(host.wait_ready(&log).await.unwrap_err().to_string().contains("did not start answering"));
+        let _stays = listen(tls).await.unwrap();
+        host.wait_ready(&log).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

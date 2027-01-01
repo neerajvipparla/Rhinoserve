@@ -207,7 +207,7 @@ time.sleep(600)
 PY
 THIEF=$!
 res=$(disable)
-case "$res" in ERROR*0.0.0.0:80*"turn HTTPS off again"*) pass "it says so: $res";; *) fail "expected an error about port 80, got: $res";; esac
+case "$res" in ERROR*0.0.0.0:80*"could not be started again either"*"turn HTTPS off again"*) pass "it says so: $res";; *) fail "expected an error about port 80, got: $res";; esac
 api /https | has 'That did not work' && api /https | has 'Turn off HTTPS' && pass "the page shows the error and offers to try again" || fail "the page hides the failure"
 kill "$THIEF"; wait "$THIEF" 2>/dev/null || true; THIEF=""
 
