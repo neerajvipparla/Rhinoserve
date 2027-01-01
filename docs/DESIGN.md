@@ -207,8 +207,9 @@ processes, unresponsive sites, high CPU/memory, nearly full disk; email and sign
 - Username + password (argon2id), optional TOTP, session cookie (`HttpOnly`, `Secure`,
   `SameSite=Lax`), CSRF token on mutating requests, login rate limiting.
 - API tokens (hashed in DB) for the CLI.
-- First run: `rhinoserve setup-link` prints a private link to the setup in the browser. It works once, for
-  an hour, and only while there is no account. The code is in the part of the address after `#`, which
+- First run: `rhinoserve install` prints a private link to the setup in the browser, if its output goes to a
+  terminal; `rhinoserve setup-link` prints a new one. It works once, for an hour, and only while there is no
+  account. The code is in the part of the address after `#`, which
   browsers do not send, so it is in no log and no `Referer`. `rhinoserve init` makes the account without a browser.
 - Variables are encrypted with a key stored in `/etc/rhinoserve/secret.key` (mode 0600).
 - Webhooks are verified with `X-Hub-Signature-256`.
@@ -313,7 +314,7 @@ Where the code differs from, or narrows, the design above:
 - **API tokens:** `rhs_` and 64 hex digits, SHA-256 stored, for everything or one project with its
   previews. `ApiAuth` (`tokens.rs`) is the only way into `/api/`; what a project's token may reach
   is decided there from the form of the route, and anything it does not know is refused.
-- **Not built yet:** TLS, `rhinoserve install` (unit file, firewall, directories), private-repo
+- **Not built yet:** TLS, firewall rules (`rhinoserve install` only names the ports), private-repo
   credentials (deploy keys, tokens), pull-request previews, email alerts (needs TLS, so it
   arrives with ACME), per-app CPU limits, webhooks and auto-deploy,
   stop/start buttons, `max_body` / `max_connections` limits.
@@ -436,8 +437,8 @@ Where the code differs from, or narrows, the design above:
     project deleted last, so a project's first deploy clears away anything already there under its number.
   - Filesystem: `umask 077` in non-dev mode; data root `0711`, `projects/<id>` `0711`, everything
     else private to root, database files forced to `0600`.
-  - Known gaps: apps may bind `0.0.0.0` (the firewall that hides direct ports is part of
-    `rhinoserve install`, milestone 6); the data directory must not contain whitespace and must not be
+  - Known gaps: apps may bind `0.0.0.0` (hiding those ports is up to the owner's
+    firewall; `rhinoserve install` changes none); the data directory must not contain whitespace and must not be
     under `/tmp`, `/home` or `/run`; no per-app CPU limits yet. A local mail server that runs commands
     from `~/.forward` (Postfix does by default) would run a project's outside its unit.
 - **Auto-deploy (webhooks and polling):**
@@ -620,10 +621,10 @@ Where the code differs from, or narrows, the design above:
     server adds its round-trip time to each (about ten queries for the dashboard). Keep rhinoserve
     and the database in the same region. Not yet optimised: sessions are checked on every request
     and the sampler writes one statement per project per tick.
-  - **Tests.** `scripts/test-postgres.sh` runs the whole suite on SQLite and then on PostgreSQL in
-    throwaway containers (a plain server and a TLS server with a private CA); `PG_VERSION=15` picks
-    the version. The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184
-    end-to-end checks with `RHINOSERVE_DATABASE_URL` set.
+  - **Tests.** CI runs the whole suite on SQLite and again on PostgreSQL, and
+    `scripts/test-postgres-tls.sh` covers TLS with a private CA; both use an ordinary PostgreSQL.
+    The same 152 tests run on both backends, and `scripts/smoke.sh` passes all 184 end-to-end
+    checks with `RHINOSERVE_DATABASE_URL` set.
 - **Doppler:** a project's environment variables can come from Doppler instead of the settings form.
   The owner pastes a Doppler *service token* (`dp.st.…`, which names one project and config by
   itself) on the project page; Rhino Serve verifies it against Doppler before saving it, and from then
@@ -807,8 +808,8 @@ Where the code differs from, or narrows, the design above:
     is covered by unit tests and a hand-built equivalent running in production.
 - **Dependency pin:** `hyper` is pinned to 1.11.0 in `Cargo.lock` because 1.12.0 would not
   resolve here.
-- **Load test:** `scripts/loadtest.sh` (dev mode) and `TESTS="load" scripts/test-systemd.sh`
-  (real systemd, Linux). Asserted on any machine: no request dropped or misrouted under 64
+- **Load test:** `scripts/loadtest.sh` (dev mode), or with `RHINOSERVE_MODE=system` as root on a Linux
+  server (real systemd). Asserted on any machine: no request dropped or misrouted under 64
   keep-alive connections; the proxy's counters equal what was sent and bytes served; the rate limit
   admits `burst + rate x time` within 6% (measured 1199 against an expected 1200) with every
   rejection a 429 carrying `Retry-After`; a forged `X-Forwarded-For` does not evade it; unlimited
@@ -822,11 +823,10 @@ Where the code differs from, or narrows, the design above:
   answers, one visitor taking more than their share, a page of 150 pictures, WebSockets that stay quiet or are abandoned,
   the sign-in cookie, unsigned webhooks, and running out of files.
 - **Verification:** `cargo test --workspace` (122 unit tests); `scripts/smoke.sh` (184 end-to-end
-  checks in dev mode against local git repos); and `scripts/test-systemd.sh`, which runs the same
-  script against the real systemd runner inside a throwaway privileged Debian container (needs
-  Docker on the machine running the test; Rhino Serve itself never uses it). Last results: 184 checks in dev mode, 212 under real
-  systemd, and the 43-check load test under real systemd (`TESTS="smoke load"`), all passing. The script covers login, static and Node
-  deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
+  checks in dev mode against local git repos); and the same script with `RHINOSERVE_MODE=system`,
+  which CI runs as root on a Linux machine with real systemd. Last results: 184 checks in dev mode,
+  212 under real systemd, and the 43-check load test under real systemd, all passing. The script
+  covers login, static and Node deploys, a redeploy under a continuous request loop (0 failures) with a 4s request in flight across
   the swap, a failed deploy keeping the old release, rollback, upgrade tunnelling, 429/404/503/400,
   untrusted-repo symlinks, signed webhooks (wrong secret, missing header, tampered body, wrong
   content type, replay), polling, a failing commit not redeploying, previews (production variable

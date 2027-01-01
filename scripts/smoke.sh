@@ -4,7 +4,7 @@
 #
 # RHINOSERVE_MODE=dev (default)  plain child processes; runs anywhere.
 # RHINOSERVE_MODE=system         the real systemd runner; needs root + systemd + a prebuilt
-#                             RHINOSERVE_BIN. Run it through scripts/test-systemd.sh.
+#                             RHINOSERVE_BIN. CI runs it this way.
 set -euo pipefail
 
 MODE="${RHINOSERVE_MODE:-dev}"

@@ -242,8 +242,12 @@ fn current(state: &AppState) -> anyhow::Result<Step> {
     Ok(STEPS.iter().find(|(_, name, _)| *name == stored).map_or(Step::Domain, |(step, ..)| *step))
 }
 
+fn database_of(p: &Project) -> Option<String> {
+    config::parse_env(&p.env).ok()?.into_iter().rfind(|(k, _)| k == DATABASE_URL).map(|(_, v)| v)
+}
+
 fn has_database(p: &Project) -> bool {
-    config::parse_env(&p.env).is_ok_and(|vars| vars.iter().any(|(k, _)| k == DATABASE_URL))
+    database_of(p).is_some()
 }
 
 fn done(state: &AppState, project: Option<&Project>) -> anyhow::Result<[bool; 5]> {
@@ -361,7 +365,7 @@ fn domain_step(state: &AppState, job: &https::Progress) -> Result<Markup, AppErr
     let mut tried = tried.splitn(3, ' ');
     let mut settings = https::Settings::load(&state.db);
     settings.mode = tried.next().and_then(Mode::parse).unwrap_or(settings.mode);
-    let domain = tried.next().unwrap_or("");
+    let typed = tried.next().unwrap_or("");
     settings.email = tried.next().filter(|e| !e.is_empty()).map(str::to_string).or(settings.email);
     let address = match domaincheck::own_public_address() {
         Some(ip) => format!("this server's address, {ip}"),
@@ -371,8 +375,9 @@ fn domain_step(state: &AppState, job: &https::Progress) -> Result<Markup, AppErr
         Some(Err(why)) => Some(format!("That did not work: {why}")),
         _ => None,
     };
-    // Rhino Serve was stopped before it had seen the address work, or the name was never tried.
-    let unseen = https::dashboard_hosts(state).into_iter().next().filter(|_| failed.is_none() && state.https.active());
+    // Rhino Serve was stopped before it had seen the address work, or HTTPS was changed since.
+    let unseen = https::chosen_dashboard(state).filter(|_| failed.is_none() && state.https.active());
+    let domain = unseen.as_deref().unwrap_or(typed);
     Ok(markup! {
         @if let Some(why) = &failed { (alert("destructive", why)) }
         @if let Some(host) = &unseen { (alert("", &format!("HTTPS is on, but it is not known yet whether https://{host} works. Press \"Turn on HTTPS\" to finish and check it."))) }
@@ -622,7 +627,8 @@ pub async fn database(State(state): State<AppState>, AuthUser(user): AuthUser, C
     let url = f.url.trim();
     let target = || {
         Ok::<_, AppError>(match project_sent(&state, &f.project)? {
-            Ok(p) if has_database(&p) && f.replace.is_empty() => Err(format!("{} got a {DATABASE_URL} after you opened that page. To replace it, enter the address again.", p.name)),
+            // The same address again is a second click, and the first one has saved it.
+            Ok(p) if f.replace.is_empty() && database_of(&p).is_some_and(|now| now != url) => Err(format!("{} got a {DATABASE_URL} after you opened that page. To replace it, enter the address again.", p.name)),
             other => other,
         })
     };

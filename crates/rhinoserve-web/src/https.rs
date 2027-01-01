@@ -1130,6 +1130,8 @@ async fn enable_steps(state: &AppState, settings: &Settings, log: &Log) -> Resul
         }
         host.apply(&caddyfile, log).await?;
         host.wait_ready(log).await?;
+        // Whether the dashboard's name worked with other settings says nothing about these.
+        state.db.delete_setting(K_DASHBOARD_WORKS)?;
         Settings { enabled: true, ..settings.clone() }.save(&state.db)
     }
     .await;
@@ -1181,7 +1183,7 @@ async fn disable_steps(state: &AppState, log: &Log) -> Result<String> {
 }
 
 /// The name the dashboard was given with [`start_dashboard`].
-fn chosen_dashboard(state: &AppState) -> Option<String> {
+pub fn chosen_dashboard(state: &AppState) -> Option<String> {
     state.db.get_setting(K_DASHBOARD).ok().flatten().filter(|h| !h.is_empty())
 }
 
@@ -1193,11 +1195,15 @@ pub fn dashboard_hosts(state: &AppState) -> Vec<String> {
     hosts
 }
 
-/// The name the dashboard has over HTTPS, if [`start_dashboard`] went all the way and made sure of it.
-/// A restart can come in between, and then the name is set but nobody knows whether it works.
+/// The name the dashboard has over HTTPS. One chosen with [`start_dashboard`] counts only if that went
+/// all the way and made sure of it: a restart can come in between, and then the name is set but nobody
+/// knows whether it works. `--dashboard-host` is the owner's word.
 pub fn working_dashboard(state: &AppState) -> Option<String> {
-    let works = state.db.get_setting(K_DASHBOARD_WORKS).ok().flatten()?;
-    (state.https.active() && dashboard_hosts(state).contains(&works)).then_some(works)
+    let name = match chosen_dashboard(state) {
+        None => state.opts.dashboard_host.clone(),
+        Some(chosen) => state.db.get_setting(K_DASHBOARD_WORKS).ok().flatten().filter(|works| *works == chosen),
+    };
+    name.filter(|_| state.https.active())
 }
 
 /// Make the dashboard answer on `domain` through the proxy, now and after a restart. Empty: on none.
@@ -1255,6 +1261,7 @@ async fn dashboard_steps(state: &AppState, domain: &str, settings: &Settings, lo
         }
     let (was_on, old) = (https.active(), Settings::load(&state.db));
     let old_name = state.db.get_setting(K_DASHBOARD)?.unwrap_or_default();
+    let worked = state.db.get_setting(K_DASHBOARD_WORKS)?;
     let done = async {
         // Not before HTTPS is on: until then the name would show the sign-in page over plain HTTP.
         enable_steps(state, settings, log).await?;
@@ -1273,7 +1280,7 @@ async fn dashboard_steps(state: &AppState, domain: &str, settings: &Settings, lo
                 run_caddy(state, &old, log).await?;
                 old.save(&state.db)?;
             }
-            Ok(())
+            worked.map_or(Ok(()), |name| state.db.set_setting(K_DASHBOARD_WORKS, &name))
         }
         .await;
         return Err(undone(e, back));
@@ -1747,6 +1754,15 @@ mod tests {
         wait_job(&state).await.unwrap_err();
         assert!(state.https.active() && answers(state.proxy_ctl.addr().unwrap()).await);
         assert_eq!(Settings::load(&state.db), Settings { enabled: true, mode: Mode::Internal, email: Some("ops@example.com".into()) });
+
+        // And a name that worked before still counts as one that works.
+        fake(&state).no_certificate.store(false, Relaxed);
+        start_dashboard(&state, "dash.example.com", Mode::Internal, None).unwrap();
+        wait_job(&state).await.unwrap();
+        fake(&state).no_certificate.store(true, Relaxed);
+        start_dashboard(&state, "panel.example.com", Mode::Internal, Some("ops@example.com".into())).unwrap();
+        wait_job(&state).await.unwrap_err();
+        assert_eq!(working_dashboard(&state).as_deref(), Some("dash.example.com"));
     }
 
     #[tokio::test]
