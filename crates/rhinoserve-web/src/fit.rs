@@ -720,11 +720,16 @@ fn numbers(state: &AppState) -> Result<Numbers> {
     let app = |p: &Project| {
         let (latest, current) = (latest.get(&p.id), p.current_deploy_id.and_then(|id| current.get(&id)));
         let new_plan = plan(latest);
+        // At the start of a deploy its own plan is not known yet.
+        let (planned, uploaded) = (new_plan.is_some(), latest.is_some_and(Deploy::is_upload));
+        let build_ran_out = peak(ran_out_scope(p.id)).map(|p| p.0);
         let builds = match new_plan.clone().or_else(|| plan(current)) {
             // Of an upload, only the packages of a Python app are installed here (`uploads::plan`).
-            Some(plan) if new_plan.is_none() && latest.is_some_and(Deploy::is_upload) && plan.stack != "python" => false,
+            Some(plan) if !planned && uploaded && plan.stack != "python" => false,
+            // The live release may have no build. The one that failed after it had.
+            _ if !planned && !uploaded && build_ran_out.is_some() => true,
             Some(plan) => plan.install.is_some() || !plan.build.is_empty(),
-            None => p.has_repo() && !latest.is_some_and(Deploy::is_upload),
+            None => p.has_repo() && !uploaded,
         };
         // As `deploy::memory_limit`, without asking the database for each preview.
         let settings = projects.iter().find(|s| Some(s.id) == p.parent_id).unwrap_or(p);
@@ -739,7 +744,7 @@ fn numbers(state: &AppState) -> Result<Numbers> {
             now: state.runner.project_memory(p.id),
             peak: peak(format!("p:{}", p.id)),
             build_peak: peak(build_scope(p.id)).map(|p| p.0),
-            build_ran_out: peak(ran_out_scope(p.id)).map(|p| p.0),
+            build_ran_out,
             limit: limit.map(|mb| u64::from(mb) * MB),
             disk: folders.and_then(|f| f.1.clone()),
             too_many_files: folders.is_some_and(|f| f.1.is_none()),
@@ -1201,7 +1206,14 @@ mod tests {
         let waiting = state.db.create_upload_deploy(p, "main", None, None).unwrap();
         assert!(first().builds, "the packages of a Python app are installed here");
         state.db.set_deploy_plan(live, &python.replace("python", "node")).unwrap();
+        record_build(&state, p, MB, true);
         assert!(!first().builds, "those of any other are in the upload");
+        let pushed = state.db.create_deploy(p, "main", "test").unwrap();
+        state.db.set_deploy_plan(live, r#"{"stack":"static","install":null,"build":[],"run":{"kind":"static","dir":".","spa":false},"health":null}"#).unwrap();
+        assert!(first().builds, "the live release has no build, but the last deploy had one that ran out of memory");
+        record_build(&state, p, 0, false);
+        assert!(!first().builds);
+        state.db.set_deploy_status(pushed, status::FAILED).unwrap();
 
         assert_eq!(numbers(&state).unwrap().build_now, 0);
         state.db.set_deploy_status(waiting, status::BUILDING).unwrap();
