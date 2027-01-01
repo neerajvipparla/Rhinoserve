@@ -44,7 +44,7 @@ scrub() { # as if no version had ever been here
     systemctl disable --now "$name.service" 2>/dev/null || true
     systemctl stop "$name-*" 2>/dev/null || true
     rm -rf "/etc/systemd/system/$name.service" "/etc/systemd/system/$name.service.d" "/etc/systemd/system/$name-caddy.service" \
-      "/etc/systemd/system/multi-user.target.wants/$name"* "/usr/local/bin/$name" "/etc/$name" "/opt/$name" "/var/lib/private/$name-caddy" "/var/lib/$name-caddy" "/srv/$name"
+      "/etc/systemd/system/multi-user.target.wants/$name"* "/usr/local/bin/$name" "/etc/$name" "/opt/$name" "/var/lib/private/$name-caddy" "/var/lib/$name-caddy" "/srv/$name" "/srv/$name.disk"
   done
   systemctl daemon-reload
   for user in $(cut -d: -f1 /etc/passwd | grep -E '^sv-[0-9]+$' || true); do userdel "$user" || true; done
@@ -320,6 +320,12 @@ visitor_gets_app && id "sv-$ID" >/dev/null && pass "the app is running again, as
 echo "uninstall with the data"
 if "$BIN" uninstall --delete-data >"$WORK/out" 2>&1 </dev/null; then fail "data deleted without a yes"; fi
 [ -e "$DATA/rhinoserve.db" ] && healthy && pass "deleting data needs a yes" || fail "it deleted something"
+# As when the data is on a disk of its own that is not mounted.
+systemctl stop rhinoserve; mv "$DATA" "$DATA.disk"; mkdir "$DATA"
+"$BIN" uninstall --delete-data --yes >"$WORK/out" 2>&1 </dev/null || fail "uninstall --delete-data failed without a database"
+[ ! -e "$BIN" ] && [ "$(cat /etc/rhinoserve/secret.key)" = "$KEY" ] && has "no database in $DATA" <"$WORK/out" && has '^/etc/rhinoserve/secret.key is still there' <"$WORK/out" || fail "without a database: $(cat "$WORK/out"; ls -la /etc/rhinoserve)"
+rm -rf "$DATA"; mv "$DATA.disk" "$DATA"; "$WORK/v1" install --no-swap >"$WORK/out" 2>&1 || fail "installing again failed"
+healthy && login && "$BIN" key clear-unreadable 2>&1 | has 'nothing to do' && pass "without a database the key stays, and it still opens the database when that is back" || fail "the key does not fit: $(ls -la $DATA /etc/rhinoserve)"
 echo cat >"$DATA/cat.jpg"; echo certificate >/etc/rhinoserve/ca.crt
 "$BIN" uninstall --delete-data --yes >"$WORK/out" 2>&1 </dev/null || fail "uninstall --delete-data failed"
 cat "$WORK/out"

@@ -783,6 +783,35 @@ mod tests {
         }
     }
 
+    /// A data disk that is not mounted looks the same as data that is gone.
+    #[test]
+    fn without_a_database_the_key_stays_and_an_uninstall_that_was_cut_short_still_ends() {
+        const KEY: &str = "/etc/rhinoserve/secret.key";
+        let mut s = in_use();
+        s.write(KEY, "the key");
+        std::fs::rename(s.path("/srv/rhinoserve"), s.path("/disk")).unwrap();
+        std::fs::create_dir(s.path("/srv/rhinoserve")).unwrap();
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert!(s.read(KEY) == "the key" && s.exists("/disk/rhinoserve.db"));
+        assert!(!s.exists(ENV_FILE) && !s.exists(BIN), "the rest is gone");
+
+        std::fs::rename(s.path("/disk"), s.path("/srv/rhinoserve")).unwrap();
+        run(&s.sys, &args(), &Data::default(), &version_1(&s)).unwrap();
+        s.film_files();
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert!(!s.exists(KEY) && !s.exists(DB));
+        let mut cut_after_the_data = 0;
+        for moment in s.moments() {
+            s.power_cut_at(&moment);
+            let (database, key) = (s.exists(DB), s.exists(KEY));
+            uninstall::run(&s.sys, &DELETE).unwrap_or_else(|e| panic!("{}: {e:#}", moment.display()));
+            assert!(!s.exists(DB) && !s.exists(ENV_FILE) && !s.exists(BIN), "{}", moment.display());
+            assert_eq!(s.exists(KEY), key && !database, "{}", moment.display());
+            cut_after_the_data += usize::from(key && !database);
+        }
+        assert!(cut_after_the_data > 0);
+    }
+
     #[test]
     fn a_server_without_d_bus_is_told_what_to_install_before_anything_is_changed() {
         let s = Server::new();

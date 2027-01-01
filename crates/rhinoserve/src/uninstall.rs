@@ -56,11 +56,14 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
     let data = sys.path(&real_dir);
     let key = Some(settings.get("RHINOSERVE_SECRET_KEY_FILE").unwrap_or(KEY_FILE)).filter(|k| sys.path(k).exists());
     let noted = sys.path(KEY_NOTE).exists();
+    // On a disk that is not mounted now, or deleted by an uninstall that was cut short: that looks the
+    // same from here, so the key stays.
+    let no_database = !settings.uses_postgres() && !data.join("rhinoserve.db").exists();
     let units = service::our_units(sys)?;
 
     say(format!("This stops {} app(s) and removes Rhino Serve, its service{} and {} project user(s).", units.iter().filter(|u| is_app(u)).count(), if units.iter().any(|u| u == "rhinoserve-caddy.service") { ", Caddy" } else { "" }, project_users(sys)?.len()));
     if args.delete_data {
-        announce_deletion(sys, &settings, &data_dir, &real_dir, key, noted)?;
+        announce_deletion(sys, &settings, &real_dir, key, noted, no_database)?;
         match if args.yes { Some(true) } else { ask("Delete all of this?", false) } {
             Some(true) => {}
             Some(false) => bail!("nothing was changed"),
@@ -133,7 +136,7 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
                 // PostgreSQL still has the data that only this key opens.
                 if settings.uses_postgres() && !noted && !keys.is_empty() {
                     step(&format!("wrote {KEY_NOTE}, which says what the key next to it is for"), sys::write_file(&sys.path(KEY_NOTE), KEY_NOTE_TEXT, 0o644));
-                } else if !noted {
+                } else if !noted && !no_database {
                     ours.extend(keys.iter().map(String::as_str));
                 }
                 if fine() {
@@ -158,7 +161,7 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
     }
     remove_if_there(&sys.path(BIN).with_file_name(service::STAGED))?; // from an update that was cut short
     remove_if_there(&sys.path(BIN))?;
-    say(goodbye(sys, args, &settings, &data_dir, key, noted, &others));
+    say(goodbye(sys, args, &settings, key, noted, no_database, &others));
     Ok(())
 }
 
@@ -175,7 +178,8 @@ fn is_key(name: &str) -> bool {
 }
 
 /// Say exactly what `--delete-data` is going to delete, or refuse. Changes nothing.
-fn announce_deletion(sys: &Sys, settings: &Settings, data_dir: &Path, real_dir: &Path, key: Option<&str>, noted: bool) -> Result<()> {
+fn announce_deletion(sys: &Sys, settings: &Settings, real_dir: &Path, key: Option<&str>, noted: bool, no_database: bool) -> Result<()> {
+    let data_dir = &settings.data_dir();
     // The path comes from a settings file; make sure it is ours.
     install::check_data_dir(sys, data_dir)?;
     let data = sys.path(real_dir);
@@ -204,6 +208,7 @@ fn announce_deletion(sys: &Sys, settings: &Settings, data_dir: &Path, real_dir: 
         (true, Some(key)) => say(format!("Your PostgreSQL database is not touched. Neither is {key}: the secrets in that database can only be read with it.")),
         (true, None) => say("Your PostgreSQL database is not touched."),
         (false, Some(KEY_FILE)) if noted => say(format!("{KEY_FILE} stays: a PostgreSQL database that Rhino Serve used here before can only be read with it. {KEY_NOTE} says more.")),
+        (false, Some(KEY_FILE)) if no_database => say(format!("{KEY_FILE} stays, because there is no database in {}. If that is on a disk that is not mounted now, its secrets can only be read with this key.", data_dir.display())),
         (false, Some(KEY_FILE)) => say(format!("  {KEY_FILE}{}  (without it, the secrets in a backup of the database, or in a PostgreSQL database it was used with, can never be read again)", if key_files(sys)?.len() > 1 { " and the keys it replaced" } else { "" })),
         (false, Some(key)) => say(format!("{key} stays. Delete it yourself if no copy of the database needs it.")),
         (false, _) => {}
@@ -211,9 +216,10 @@ fn announce_deletion(sys: &Sys, settings: &Settings, data_dir: &Path, real_dir: 
     Ok(())
 }
 
-fn goodbye(sys: &Sys, args: &Args, settings: &Settings, data_dir: &Path, key: Option<&str>, noted: bool, others: &[String]) -> String {
+fn goodbye(sys: &Sys, args: &Args, settings: &Settings, key: Option<&str>, noted: bool, no_database: bool, others: &[String]) -> String {
+    let data_dir = &settings.data_dir();
     let mut text = if args.delete_data {
-        "Rhino Serve is gone, with its data.".to_string()
+        if no_database { format!("Rhino Serve is gone. There was no database in {} to delete.", data_dir.display()) } else { "Rhino Serve is gone, with its data.".to_string() }
     } else {
         let left: Vec<String> = [data_dir.to_string_lossy().as_ref(), CONFIG_DIR, CADDY_STATE[0], DROP_INS].into_iter().filter(|p| sys.path(p).exists()).map(str::to_string).collect();
         format!("Rhino Serve is gone. Your data is still in {}.\nInstalling it again on this server picks up where you left off.", left.join(", "))
@@ -221,6 +227,7 @@ fn goodbye(sys: &Sys, args: &Args, settings: &Settings, data_dir: &Path, key: Op
     match key {
         Some(key) if settings.uses_postgres() => text += &format!("\nYour PostgreSQL database still has its data. Keep {key} as long as you keep that database: its secrets can only be read with this key."),
         Some(KEY_FILE) if args.delete_data && noted => text += &format!("\n{KEY_FILE} is still there, for the PostgreSQL database that Rhino Serve used here before. Delete it, with {KEY_NOTE}, once you no longer need that database."),
+        Some(KEY_FILE) if args.delete_data && no_database => text += &format!("\n{KEY_FILE} is still there. If the database is on a disk that is not mounted now, its secrets can only be read with this key. Delete the key yourself if the database is gone."),
         Some(key) if args.delete_data && key != KEY_FILE => text += &format!("\n{key} is still there. Delete it yourself if no copy of the database needs it: the secrets in one can only be read with this key."),
         Some(key) if !args.delete_data => text += &format!("\nKeep {} and {key} together, also in a backup: the secrets in the database can only be read with this key.", data_dir.display()),
         _ => {}
