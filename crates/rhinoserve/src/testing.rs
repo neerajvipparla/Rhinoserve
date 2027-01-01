@@ -42,6 +42,7 @@ systemctl)
       stop|disable1) rm -f "$R/active/$u" "$R/crashed/$u";;
       esac
     done;;
+  daemon-reload) cat "$R/etc/fstab" >"$R/fstab-at-last-reload" 2>/dev/null; true;;
   is-active) [ -e "$R/active/$last" ];;
   is-enabled) [ -e "$R/enabled/$last" ];;
   cat) [ -e "$R/etc/systemd/system/$last" ];;

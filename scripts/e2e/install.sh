@@ -233,7 +233,7 @@ swapoff -a
 has '^/rhinoserve.swap ' </proc/swaps && [ "$(mode /rhinoserve.swap)" = 600 ] && pass "a swap file is added and in use" || fail "no swap"
 "$BIN" install --swap 128M >"$WORK/out" 2>&1 || fail "the second time failed"
 [ "$(grep -c rhinoserve.swap /etc/fstab)" = 1 ] && [ "$(grep -c rhinoserve.swap /proc/swaps)" = 1 ] && pass "once, however often it is asked for" || fail "swap twice: $(cat /etc/fstab)"
-findmnt --verify >"$WORK/out" 2>&1 && pass "the boot table is valid" || { has 'rhinoserve' <"$WORK/out" && fail "findmnt --verify"; pass "the boot table has no complaint about our line"; }
+swapoff /rhinoserve.swap && swapon -a && has '^/rhinoserve.swap ' </proc/swaps && pass "the line in the boot table turns it on" || fail "fstab: $(cat /etc/fstab)"
 
 echo "uninstall, keep the data"
 "$BIN" uninstall >"$WORK/out" 2>&1 </dev/null || fail "uninstall failed"

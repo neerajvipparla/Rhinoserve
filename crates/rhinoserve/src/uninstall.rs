@@ -70,13 +70,15 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
         stop.extend(units.iter().map(String::as_str));
         step(&format!("stopped {}", units.join(", ")), sys.run("systemctl", &stop).map(drop));
     }
-    step("removed the unit files", remove_units(sys));
-    for user in &users {
-        step(&format!("removed the user {user}"), sys.run("userdel", &[user]).map(drop));
-    }
+    // Before the unit files: systemd keeps a unit for the swap file until it is told to read
+    // everything again, which comes with those.
     match swap::remove(sys) {
         Ok(false) => {}
         result => step("removed the swap file", result.map(drop)),
+    }
+    step("removed the unit files", remove_units(sys));
+    for user in &users {
+        step(&format!("removed the user {user}"), sys.run("userdel", &[user]).map(drop));
     }
     let link = sys.path(crate::serveit::DATA_DIR);
     if std::fs::read_link(&link).is_ok_and(|to| to == data_dir) {

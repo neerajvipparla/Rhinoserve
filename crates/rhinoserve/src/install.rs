@@ -460,7 +460,10 @@ mod tests {
     #[test]
     fn uninstalling_leaves_only_the_data_and_installing_again_brings_everything_back() {
         let s = in_use();
+        s.write("/rhinoserve.swap", "");
+        s.write("/etc/fstab", "/rhinoserve.swap none swap sw,nofail 0 0\n");
         uninstall::run(&s.sys, &uninstall::Args { delete_data: false, yes: true }).unwrap();
+        assert!(!s.exists("/rhinoserve.swap") && s.read("/fstab-at-last-reload").is_empty(), "systemd makes a unit of the swap file until it reads the boot table again");
         for gone in [BIN, UNIT, "/etc/systemd/system/rhinoserve-caddy.service", OPT_DIR, "/srv/rhinoserve/previous", "/active/rhinoserve.service", "/active/rhinoserve-7.service", "/active/rhinoserve-caddy.service"] {
             assert!(!s.exists(gone), "{gone}");
         }
