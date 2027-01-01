@@ -1,7 +1,15 @@
 //! Stack detection: look at a checked-out release and decide how to build and run it.
 //!
-//! Detection order is Rust, Go, Node, static. `rhinoserve.toml` overrides any detected step.
-//! Toolchains are assumed to be on `PATH`; installing them on demand is a later milestone.
+//! Detection order is Rust, Go, Node, Python, static. `rhinoserve.toml` overrides any detected step.
+//! [`wanted_tools`] says which tools the steps need and [`resolve`] which version; getting them onto
+//! the machine is for the caller.
+
+mod python;
+mod tools;
+mod versions;
+
+pub use tools::{Want, wanted_tools};
+pub use versions::{resolve, satisfies, stable};
 
 use anyhow::{Result, bail};
 use rhinoserve_core::config::ProjectConfig;
@@ -9,7 +17,7 @@ use rhinoserve_core::models::{Plan, RunKind};
 use std::path::{Component, Path};
 
 pub fn detect(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
-    let mut plan = match detect_stack(dir) {
+    let mut plan = match detect_stack(dir, cfg) {
         Ok(plan) => plan,
         // An explicit [app] start or [static] dir is enough to run a repo with no known stack.
         Err(_) if cfg.app.start.is_some() || cfg.static_site.dir.is_some() => Plan {
@@ -23,6 +31,7 @@ pub fn detect(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
             health: None,
             rate_limit: None,
             memory_mb: None,
+            path: vec![],
         },
         Err(e) => return Err(e),
     };
@@ -59,6 +68,9 @@ pub fn detect(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
         && !dir.join(sub).is_dir() {
             bail!("static directory `{sub}` does not exist in the repository");
         }
+    if plan.stack == "python" {
+        plan.path.push(python::VENV.to_string() + "/bin");
+    }
     Ok(plan)
 }
 
@@ -74,7 +86,7 @@ fn check_relative(p: &str) -> Result<()> {
     Ok(())
 }
 
-fn detect_stack(dir: &Path) -> Result<Plan> {
+fn detect_stack(dir: &Path, cfg: &ProjectConfig) -> Result<Plan> {
     if dir.join("Cargo.toml").is_file() {
         return rust(dir);
     }
@@ -89,10 +101,24 @@ fn detect_stack(dir: &Path) -> Result<Plan> {
             health: None,
             rate_limit: None,
             memory_mb: None,
+            path: vec![],
         });
     }
+    // A repo that only serves a folder needs none of its Python.
+    let is_python = python::is_python(dir) && (cfg.static_site.dir.is_none() || cfg.app.start.is_some());
     if dir.join("package.json").is_file() {
-        return node(dir);
+        match node(dir, is_python) {
+            // A Python site often has a `package.json` too, for its styles. That one starts nothing.
+            Err(_) if is_python => {}
+            plan => return plan,
+        }
+    }
+    if is_python {
+        match python::python(dir, cfg.app.start.is_some()) {
+            // A page with a few scripts next to it.
+            Err(_) if dir.join("index.html").is_file() => {}
+            plan => return plan,
+        }
     }
     if dir.join("index.html").is_file() {
         return Ok(Plan {
@@ -106,10 +132,11 @@ fn detect_stack(dir: &Path) -> Result<Plan> {
             health: None,
             rate_limit: None,
             memory_mb: None,
+            path: vec![],
         });
     }
     bail!(
-        "could not detect the stack (looked for Cargo.toml, go.mod, package.json, index.html); \
+        "could not detect the stack (looked for Cargo.toml, go.mod, package.json, requirements.txt, pyproject.toml, index.html); \
          add a rhinoserve.toml with [app] start = \"...\""
     )
 }
@@ -148,21 +175,28 @@ fn rust(dir: &Path) -> Result<Plan> {
         health: None,
             rate_limit: None,
             memory_mb: None,
+            path: vec![],
     })
 }
 
-fn node(dir: &Path) -> Result<Plan> {
-    let pkg: serde_json::Value = serde_json::from_str(&rhinoserve_core::util::read_regular(
-        &dir.join("package.json"),
-    )?)
-    .map_err(|e| anyhow::anyhow!("package.json: {e}"))?;
+/// `null` when there is none.
+fn package_json(dir: &Path) -> Result<serde_json::Value> {
+    if !dir.join("package.json").is_file() {
+        return Ok(serde_json::Value::Null);
+    }
+    let text = rhinoserve_core::util::read_regular(&dir.join("package.json"))?;
+    serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("package.json: {e}"))
+}
+
+fn node(dir: &Path, maybe_python: bool) -> Result<Plan> {
+    let pkg = package_json(dir)?;
     let scripts = pkg.get("scripts");
     let has_script = |name: &str| scripts.and_then(|s| s.get(name)).is_some_and(|v| v.is_string());
 
     let (pm, install) = if dir.join("pnpm-lock.yaml").is_file() {
         ("pnpm", "pnpm install --frozen-lockfile")
     } else if dir.join("yarn.lock").is_file() {
-        ("yarn", "yarn install --frozen-lockfile")
+        ("yarn", if tools::modern_yarn(dir)? { "yarn install --immutable" } else { "yarn install --frozen-lockfile" })
     } else if dir.join("package-lock.json").is_file() || dir.join("npm-shrinkwrap.json").is_file()
     {
         ("npm", "npm ci")
@@ -178,7 +212,10 @@ fn node(dir: &Path) -> Result<Plan> {
 
     let cmd = if has_script("start") {
         format!("{pm} start")
-    } else if let Some(main) = pkg.get("main").and_then(|m| m.as_str()) {
+    } else if let Some(main) = pkg.get("main").and_then(|m| m.as_str())
+        // `npm init` writes `"main": "index.js"` whether or not there is one.
+        && (!maybe_python || dir.join(main).is_file())
+    {
         check_relative(main)?;
         format!("node {main}")
     } else if dir.join("index.js").is_file() {
@@ -195,15 +232,16 @@ fn node(dir: &Path) -> Result<Plan> {
         health: None,
             rate_limit: None,
             memory_mb: None,
+            path: vec![],
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
-    fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    pub(crate) fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         for (name, body) in files {
             let path = dir.path().join(name);
@@ -213,7 +251,7 @@ mod tests {
         dir
     }
 
-    fn cmd(plan: &Plan) -> &str {
+    pub(crate) fn cmd(plan: &Plan) -> &str {
         match &plan.run {
             RunKind::Command { cmd } => cmd,
             other => panic!("expected command, got {other:?}"),

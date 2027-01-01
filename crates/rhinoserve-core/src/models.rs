@@ -257,6 +257,11 @@ pub struct Plan {
     /// `app.memory`, in MB. The project's own setting wins.
     #[serde(default)]
     pub memory_mb: Option<u32>,
+    /// Folders that go in front of `PATH`, for builds and for the app: the exact tools this release
+    /// was built with, and folders of its own (relative to the release). Pruning keeps every tool
+    /// that a release which can still be started has in here.
+    #[serde(default)]
+    pub path: Vec<String>,
 }
 
 /// What one route of a project did in one sampling interval.
