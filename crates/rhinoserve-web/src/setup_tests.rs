@@ -2,7 +2,7 @@
 //! owner who comes back later get.
 
 use crate::auth_tests::{Client, PASSWORD, location, session, text, with_admin};
-use crate::https::{FakeHost, Host};
+use crate::https::{FakeHost, Host, Mode, start_disable, start_enable};
 use crate::state::{AppState, Opts, test_state, test_state_after_restart, test_state_restarted_with, test_state_with_host};
 use axum::http::StatusCode;
 use rhinoserve_core::auth::sha256_hex;
@@ -259,6 +259,47 @@ async fn a_restart_in_the_middle_of_turning_https_on_does_not_count_as_done() {
 }
 
 #[tokio::test]
+async fn an_address_that_was_checked_before_https_was_changed_has_to_be_checked_again() {
+    let state = test_state_with_host(Host::Fake(FakeHost { ports: (0, free_port()), ..Default::default() }));
+    let owner = owner_of(&state).await;
+    let page = || async { text(owner.get("/setup?step=domain").await).await };
+    for off_first in [false, true] {
+        owner.post("/setup/domain", "domain=dash.example.com&mode=internal").await;
+        https_settled(&state).await;
+        assert!(page().await.contains("own address"));
+        // On the HTTPS page: another kind of certificate, or off and on again.
+        if off_first {
+            start_disable(&state).unwrap();
+            https_settled(&state).await;
+        }
+        start_enable(&state, if off_first { Mode::Internal } else { Mode::Cloudflare }, None).unwrap();
+        https_settled(&state).await;
+        let page = page().await;
+        assert!(page.contains("not known yet whether https://dash.example.com works") && !page.contains("own address"), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn the_address_from_dashboard_host_counts_unless_another_one_was_chosen_and_not_seen_to_work() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    start_enable(&state, Mode::Internal, None).unwrap();
+    https_settled(&state).await;
+    let with_dashboard_host = || async {
+        let after = test_state_restarted_with(&state, Opts { dashboard_host: Some("dash.example.com".into()), ..state.opts.clone() });
+        crate::https::startup(&after).await.unwrap();
+        https_settled(&after).await;
+        text(Client { state: after, ..owner.clone() }.get("/setup?step=domain").await).await
+    };
+    let page = with_dashboard_host().await;
+    assert!(page.contains("own address") && page.contains("https://dash.example.com"), "{page}");
+    // Stopped while another name, sent on the HTTPS page, was waiting for its certificate.
+    state.db.set_setting("https.dashboard_host", "panel.example.com").unwrap();
+    let page = with_dashboard_host().await;
+    assert!(page.contains("whether https://panel.example.com works") && page.contains("value=\"panel.example.com\"") && !page.contains("own address"), "{page}");
+}
+
+#[tokio::test]
 async fn the_recovery_key_takes_the_password_and_has_to_be_confirmed() {
     let state = test_state();
     let owner = owner_of(&state).await;
@@ -343,6 +384,8 @@ async fn a_form_acts_only_on_the_project_its_page_named() {
         assert!(text(owner.get(&format!("/setup?step={step}")).await).await.contains(title));
     }
     let (database, deploy) = (unseen(&owner, "database").await, unseen(&owner, "deploy").await);
+    assert_eq!(location(&owner.post("/setup/database", &format!("{database}{url}")).await), "/setup");
+    // Clicked twice: the second one finds what the first one saved.
     assert_eq!(location(&owner.post("/setup/database", &format!("{database}{url}")).await), "/setup");
     assert_eq!(saved(), [("api".into(), true), ("other".into(), false)]);
 
