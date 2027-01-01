@@ -136,7 +136,7 @@ pub fn source_card(v: &ProjectPage) -> Markup {
             @if let Some(key) = key {
                 div.field {
                     label for="pk" { "Public key of this project" }
-                    textarea #pk readonly rows="2" style="min-height:0" spellcheck="false" { (key) }
+                    textarea #pk readonly rows="3" style="min-height:0" spellcheck="false" { (key) }
                     @match host.as_deref() {
                         None => p.help { "This key is not used: it only works with an SSH address, such as "
                             code { (ssh::from_web_address(&p.repo_url).unwrap_or_else(|| "git@host:owner/repo.git".into())) } "." },
