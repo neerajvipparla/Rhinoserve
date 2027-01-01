@@ -908,7 +908,7 @@ wait_event alert.resolved disk_high 40 && pass "restoring the threshold resolves
 mem0=$(events alert.firing memory_high)
 set_thresholds 90 1 90 >/dev/null
 sleep 12
-if [ "$MODE" = system ]; then
+if [ "$(uname)" = Linux ]; then
   [ "$(events alert.firing memory_high)" -gt "$mem0" ] && pass "memory over a 1% threshold fires memory_high (measurable on Linux)" || fail "no memory alert on Linux"
 else
   [ "$(events alert.firing memory_high)" = "$mem0" ] && pass "memory cannot be measured on this platform, so it never raises a memory alert" || fail "memory alert fired from an unknown value"
