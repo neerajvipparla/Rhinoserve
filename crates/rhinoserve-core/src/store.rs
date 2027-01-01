@@ -18,10 +18,11 @@ const UPSERT_SETTING: &str = "INSERT INTO settings (key, value) VALUES (?1, ?2)
 const PROJECT_COLS: &str = "id,name,repo_url,branch,auto_deploy,env,current_deploy_id,created_at,\
     webhook_secret,parent_id,previews_enabled,preview_domain,max_previews,preview_env,\
     preview_inherit_env,doppler_token,doppler_preview_token,\
-    install_command,build_commands,start_command,health_path,public_port,memory_limit_mb,background";
+    install_command,build_commands,start_command,health_path,public_port,memory_limit_mb,\
+    deploy_key,deploy_key_public,repo_host_keys,background";
 const JOB_RUN_COLS: &str = "id,project_id,deploy_id,job,due,started_at,finished_at,ok,detail,skipped";
 const DEPLOY_COLS: &str = "id,project_id,branch,commit_sha,status,port,pid,error,plan,source,\
-                           created_at,started_at,finished_at";
+                           created_at,started_at,finished_at,commit_message";
 
 /// A project with its secrets opened, or marked `unreadable`.
 fn project_row(key: Option<&SecretKey>, r: &Row) -> crate::sql::Result<Project> {
@@ -56,9 +57,12 @@ fn project_row(key: Option<&SecretKey>, r: &Row) -> crate::sql::Result<Project> 
         public_port: r.get(21)?,
         memory_limit_mb: r.get(22)?,
         background: Default::default(),
+        deploy_key: open("deploy_key", 23)?,
+        deploy_key_public: r.get(24)?,
+        repo_host_keys: r.get(25)?,
         unreadable: None,
     };
-    if let Some(text) = r.get::<Option<String>>(23)? {
+    if let Some(text) = r.get::<Option<String>>(26)? {
         match serde_json::from_str(&text) {
             Ok(settings) => project.background = settings,
             // Going on without the list of kept folders could cost the owner their files.
@@ -143,6 +147,7 @@ fn deploy_row(r: &Row) -> crate::sql::Result<Deploy> {
         created_at: r.get(10)?,
         started_at: r.get(11)?,
         finished_at: r.get(12)?,
+        commit_message: r.get(13)?,
     })
 }
 
@@ -523,6 +528,7 @@ impl Db {
 
     // ---- projects ----
 
+    /// `repo_url` is empty for a project that only receives uploads: see [`Project::has_repo`].
     pub fn create_project(&self, name: &str, repo_url: &str, branch: &str) -> Result<i64> {
         self.with(|c| {
             let exists: bool = c.query_row(
@@ -577,11 +583,12 @@ impl Db {
         })?)
     }
 
-    /// Projects (and previews) that deploy themselves when their branch moves.
+    /// Projects (and previews) that deploy themselves when their branch moves. Without a repository
+    /// there is no branch to watch.
     pub fn list_auto_deploy_projects(&self) -> Result<Vec<Project>> {
         self.with(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT {PROJECT_COLS} FROM projects WHERE auto_deploy = 1 ORDER BY id"
+                "SELECT {PROJECT_COLS} FROM projects WHERE auto_deploy = 1 AND repo_url != '' ORDER BY id"
             ))?;
             Ok(stmt
                 .query_map((), |r| project_row(self.key(), r))?
@@ -610,6 +617,35 @@ impl Db {
     pub fn set_auto_deploy(&self, id: i64, enabled: bool) -> Result<()> {
         self.with(|c| {
             c.execute("UPDATE projects SET auto_deploy = ?2 WHERE id = ?1", params![id, enabled])?;
+            Ok(())
+        })
+    }
+
+    /// Change where a project is fetched from, for its previews as well. Empty: it only receives uploads.
+    pub fn set_repo_url(&self, id: i64, repo_url: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE projects SET repo_url = ?2 WHERE id = ?1 OR parent_id = ?1", params![id, repo_url])?;
+            Ok(())
+        })
+    }
+
+    /// Give a project its own SSH key, as (private, public), or take it away with `None`.
+    pub fn set_deploy_key(&self, id: i64, key: Option<(&str, &str)>) -> Result<()> {
+        self.get_project(id)?; // never write over a secret that cannot be read
+        let sealed = key.map(|(private, _)| secrets::seal(self.key(), "projects", "deploy_key", id, private)).transpose()?;
+        self.with(|c| {
+            c.execute(
+                "UPDATE projects SET deploy_key = ?2, deploy_key_public = ?3 WHERE id = ?1",
+                params![id, sealed, key.map(|(_, public)| public)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Replace the `known_hosts` lines of the Git hosts that were trusted the first time.
+    pub fn set_repo_host_keys(&self, id: i64, lines: Option<&str>) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE projects SET repo_host_keys = ?2 WHERE id = ?1", params![id, lines.filter(|l| !l.is_empty())])?;
             Ok(())
         })
     }
@@ -744,29 +780,31 @@ impl Db {
     ) -> Result<AutoTrigger> {
         self.with(|c| {
             c.transaction(|tx| {
-                let latest: Option<Option<String>> = tx
-                    .query_row(
-                        "SELECT commit_sha FROM deploys WHERE project_id = ?1 AND branch = ?2
-                         ORDER BY id DESC LIMIT 1",
-                        params![project_id, branch],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                match &latest {
-                    None if !allow_first => {
-                        return Ok(AutoTrigger::Skipped("never deployed; deploy it once by hand first"))
-                    }
-                    Some(Some(seen)) if seen == sha => {
-                        return Ok(AutoTrigger::Skipped("this commit already has a deploy"))
-                    }
-                    _ => {}
+                // The newest deploy, and the newest that was built from the repository. An upload says
+                // nothing about the branch: without the second one, the next poll would take the branch
+                // for changed and deploy it over the upload.
+                let latest: Vec<(Option<String>, String)> = tx.query_all(
+                    "SELECT commit_sha, source FROM deploys WHERE project_id = ?1 AND branch = ?2 AND (source <> ?3
+                       OR id = (SELECT MAX(id) FROM deploys WHERE project_id = ?1 AND branch = ?2))
+                     ORDER BY id DESC LIMIT 2",
+                    params![project_id, branch, Deploy::UPLOAD],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if !allow_first && latest.iter().all(|(_, source)| source == Deploy::UPLOAD) {
+                    return Ok(AutoTrigger::Skipped("never deployed; deploy it once by hand first"));
                 }
-                // A queued deploy has not cloned yet, so it will pick up the branch tip anyway.
+                // With an upload as the newest, both count. Otherwise only the newest: a push can go back.
+                let both = latest.first().is_some_and(|(_, source)| source == Deploy::UPLOAD);
+                if latest.iter().take(if both { 2 } else { 1 }).any(|(seen, _)| seen.as_deref() == Some(sha)) {
+                    return Ok(AutoTrigger::Skipped("this commit already has a deploy"));
+                }
+                // A queued deploy has not cloned yet, so it will pick up the branch tip anyway. An
+                // upload will not: it brings files of its own.
                 let queued: Option<i64> = tx
                     .query_row(
-                        "SELECT id FROM deploys WHERE project_id = ?1 AND branch = ?2 AND status = ?3
+                        "SELECT id FROM deploys WHERE project_id = ?1 AND branch = ?2 AND status = ?3 AND source <> ?4
                          ORDER BY id DESC LIMIT 1",
-                        params![project_id, branch, status::QUEUED],
+                        params![project_id, branch, status::QUEUED, Deploy::UPLOAD],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -1484,6 +1522,17 @@ impl Db {
         })
     }
 
+    /// A deploy of a build that was uploaded, with what its sender said about it.
+    pub fn create_upload_deploy(&self, project_id: i64, branch: &str, commit: Option<&str>, message: Option<&str>) -> Result<i64> {
+        self.with(|c| {
+            Ok(c.insert_id(
+                "INSERT INTO deploys (project_id, branch, commit_sha, commit_message, status, source, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![project_id, branch, commit, message, status::QUEUED, Deploy::UPLOAD, now()],
+            )?)
+        })
+    }
+
     pub fn get_deploy(&self, id: i64) -> Result<Option<Deploy>> {
         self.with(|c| {
             Ok(c.query_row(
@@ -1537,6 +1586,14 @@ impl Db {
     pub fn set_deploy_commit(&self, id: i64, sha: &str) -> Result<()> {
         self.with(|c| {
             c.execute("UPDATE deploys SET commit_sha = ?2 WHERE id = ?1", params![id, sha])?;
+            Ok(())
+        })
+    }
+
+    /// The first line of the commit's message, for the list of deploys.
+    pub fn set_deploy_message(&self, id: i64, message: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE deploys SET commit_message = ?2 WHERE id = ?1", params![id, message])?;
             Ok(())
         })
     }
@@ -2224,6 +2281,36 @@ mod tests {
     }
 
     #[test]
+    fn a_push_is_deployed_although_an_upload_is_waiting() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/tmp/r", "main").unwrap();
+        let upload = db.create_upload_deploy(p, "main", Some("aaaaaaaa"), None).unwrap();
+        let Ok(AutoTrigger::Created(push)) = db.create_auto_deploy(p, "main", "bbbbbbbb", "webhook", true) else { panic!("no deploy for the push") };
+        // The next push joins the one before it, not the upload.
+        assert!(matches!(db.create_auto_deploy(p, "main", "cccccccc", "webhook", true), Ok(AutoTrigger::Skipped(_))));
+        let commit = |id| db.get_deploy(id).unwrap().unwrap().commit_sha.unwrap();
+        assert_eq!((commit(upload), commit(push)), ("aaaaaaaa".into(), "cccccccc".into()));
+    }
+
+    #[test]
+    fn an_upload_is_not_replaced_by_a_branch_that_has_not_changed() {
+        let db = Db::open_test().unwrap();
+        let p = db.create_project("api", "/tmp/r", "main").unwrap();
+        let look = |sha: &str| matches!(db.create_auto_deploy(p, "main", sha, "poll", false).unwrap(), AutoTrigger::Created(_));
+        let upload = |sha| db.promote_deploy(p, db.create_upload_deploy(p, "main", sha, None).unwrap()).unwrap();
+        upload(None);
+        assert!(!look("aaaaaaaa"), "nothing was ever built from the branch");
+        let built = db.create_deploy(p, "main", "manual").unwrap();
+        db.set_deploy_commit(built, "aaaaaaaa").unwrap();
+        db.promote_deploy(p, built).unwrap();
+        upload(None);
+        assert!(!look("aaaaaaaa"), "no push since the last build");
+        upload(Some("bbbbbbbb"));
+        assert!(!look("bbbbbbbb"), "the upload was built from this push");
+        assert!(look("cccccccc"), "a new push");
+    }
+
+    #[test]
     fn unfinished_deploys_are_listed_oldest_first() {
         let db = Db::open_test().unwrap();
         let p = db.create_project("api", "/tmp/r", "main").unwrap();
@@ -2338,6 +2425,49 @@ mod tests {
         let g = get();
         assert_eq!((g.install_command, g.build_commands, g.start_command, g.health_path), (None, None, None, None));
     }
+    #[test]
+    fn a_project_without_a_repository_is_never_polled_and_can_get_one_later() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db.create_project("api", "", "main").unwrap();
+        db.set_auto_deploy(id, true).unwrap();
+        assert!(!db.get_project(id).unwrap().unwrap().has_repo());
+        assert!(db.list_auto_deploy_projects().unwrap().is_empty());
+
+        let preview = db.create_preview(id, "api-x", "", "x").unwrap();
+        db.set_repo_url(id, "git@github.com:a/b.git").unwrap();
+        assert_eq!(db.list_auto_deploy_projects().unwrap().len(), 2);
+        assert_eq!(db.get_project(preview).unwrap().unwrap().repo_url, "git@github.com:a/b.git", "previews follow");
+    }
+
+    #[test]
+    fn a_deploy_key_is_encrypted_never_serialized_and_can_be_removed() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db.create_project("api", "git@example.com:a/b.git", "main").unwrap();
+        db.set_deploy_key(id, Some(("PRIVATE-HALF", "ssh-ed25519 AAAA"))).unwrap();
+        db.set_repo_host_keys(id, Some("example.com ssh-ed25519 BBBB")).unwrap();
+        let p = db.get_project(id).unwrap().unwrap();
+        assert_eq!((p.deploy_key.as_deref(), p.deploy_key_public.as_deref()), (Some("PRIVATE-HALF"), Some("ssh-ed25519 AAAA")));
+        assert_eq!(p.repo_host_keys.as_deref(), Some("example.com ssh-ed25519 BBBB"));
+        assert!(!serde_json::to_string(&p).unwrap().contains("PRIVATE"));
+        let stored: String = db.with(|c| Ok(c.query_row("SELECT deploy_key FROM projects", (), |r| r.get(0))?)).unwrap();
+        assert!(!stored.contains("PRIVATE"), "{stored}");
+
+        db.set_deploy_key(id, None).unwrap();
+        db.set_repo_host_keys(id, Some("")).unwrap();
+        let p = db.get_project(id).unwrap().unwrap();
+        assert!(p.deploy_key.is_none() && p.deploy_key_public.is_none() && p.repo_host_keys.is_none());
+    }
+
+    #[test]
+    fn an_uploaded_deploy_keeps_what_its_sender_said() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db.create_project("api", "", "main").unwrap();
+        let d = db.create_upload_deploy(id, "main", Some("abc1234"), Some("Fix login")).unwrap();
+        let d = db.get_deploy(d).unwrap().unwrap();
+        assert!(d.is_upload() && d.status == status::QUEUED);
+        assert_eq!((d.commit_sha.as_deref(), d.commit_message.as_deref()), (Some("abc1234"), Some("Fix login")));
+    }
+
     #[test]
     fn a_public_port_belongs_to_one_project_and_can_be_cleared() {
         let db = Db::open_test().unwrap();

@@ -1,0 +1,7 @@
+# For `cargo test` and `cargo run`: the Git and SSH they start use nothing of the developer's. Apple's Git
+# asks the macOS keychain for every http(s) address, and stores there what worked.
+[env]
+GIT_CONFIG_NOSYSTEM = { value = "1", force = true }
+GIT_CONFIG_GLOBAL = { value = "/dev/null", force = true }
+GIT_TERMINAL_PROMPT = { value = "0", force = true }
+SSH_AUTH_SOCK = { value = "", force = true }

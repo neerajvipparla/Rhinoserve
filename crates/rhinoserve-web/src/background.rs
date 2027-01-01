@@ -109,7 +109,7 @@ pub async fn run_before(state: &AppState, project: &Project, deploy_id: i64, sto
         cwd: state.paths.release_dir(project.id, deploy_id),
         script: command.clone(),
         first: false,
-        env,
+        env: crate::tools::environment(state, &stored.plan, &state.paths.release_dir(project.id, deploy_id), env)?,
         log: log.to_path_buf(),
         timeout: before_timeout(),
     };
@@ -165,6 +165,7 @@ async fn try_sync_workers(state: &AppState, project: i64, deploy_id: i64, log: &
     }
     let project = state.db.get_project(project)?.context("its project is missing")?;
     let env = runtime_env(state, &project, true, Some(log)).await.context("its workers were not started")?;
+    let env = crate::tools::environment(state, &stored.plan, &state.paths.release_dir(project.id, deploy_id), env).context("its workers were not started")?;
     let kept = kept::ready(state, project.id, &stored.background.keep).await.context("its workers were not started")?;
     let memory_mb = memory_limit(state, &project, &stored.plan)?;
     let mut problems = Vec::new();

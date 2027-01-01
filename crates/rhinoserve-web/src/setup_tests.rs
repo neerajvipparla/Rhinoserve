@@ -2,7 +2,7 @@
 //! owner who comes back later get.
 
 use crate::auth_tests::{Client, PASSWORD, location, session, text, with_admin};
-use crate::https::{FakeHost, Host};
+use crate::https::{FakeHost, Host, Mode, start_disable, start_enable};
 use crate::state::{AppState, Opts, test_state, test_state_after_restart, test_state_restarted_with, test_state_with_host};
 use axum::http::StatusCode;
 use rhinoserve_core::auth::sha256_hex;
@@ -34,8 +34,12 @@ fn free_port() -> u16 {
 
 /// What the form on this step sends along unseen, as the page that is open right now has it.
 async fn unseen(owner: &Client, step: &str) -> String {
+    unseen_in(owner, step, step).await
+}
+
+async fn unseen_in(owner: &Client, step: &str, form: &str) -> String {
     let page = text(owner.get(&format!("/setup?step={step}")).await).await;
-    let form = page.split(&format!("action=\"/setup/{step}\"")).nth(1).unwrap_or_else(|| panic!("no form: {page}"));
+    let form = page.split(&format!("action=\"/setup/{form}\"")).nth(1).unwrap_or_else(|| panic!("no form: {page}"));
     let hidden = form.split("</form>").next().unwrap().split("type=\"hidden\" name=\"").skip(1);
     hidden
         .map(|field| {
@@ -259,6 +263,47 @@ async fn a_restart_in_the_middle_of_turning_https_on_does_not_count_as_done() {
 }
 
 #[tokio::test]
+async fn an_address_that_was_checked_before_https_was_changed_has_to_be_checked_again() {
+    let state = test_state_with_host(Host::Fake(FakeHost { ports: (0, free_port()), ..Default::default() }));
+    let owner = owner_of(&state).await;
+    let page = || async { text(owner.get("/setup?step=domain").await).await };
+    for off_first in [false, true] {
+        owner.post("/setup/domain", "domain=dash.example.com&mode=internal").await;
+        https_settled(&state).await;
+        assert!(page().await.contains("own address"));
+        // On the HTTPS page: another kind of certificate, or off and on again.
+        if off_first {
+            start_disable(&state).unwrap();
+            https_settled(&state).await;
+        }
+        start_enable(&state, if off_first { Mode::Internal } else { Mode::Cloudflare }, None).unwrap();
+        https_settled(&state).await;
+        let page = page().await;
+        assert!(page.contains("not known yet whether https://dash.example.com works") && !page.contains("own address"), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn the_address_from_dashboard_host_counts_unless_another_one_was_chosen_and_not_seen_to_work() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    start_enable(&state, Mode::Internal, None).unwrap();
+    https_settled(&state).await;
+    let with_dashboard_host = || async {
+        let after = test_state_restarted_with(&state, Opts { dashboard_host: Some("dash.example.com".into()), ..state.opts.clone() });
+        crate::https::startup(&after).await.unwrap();
+        https_settled(&after).await;
+        text(Client { state: after, ..owner.clone() }.get("/setup?step=domain").await).await
+    };
+    let page = with_dashboard_host().await;
+    assert!(page.contains("own address") && page.contains("https://dash.example.com"), "{page}");
+    // Stopped while another name, sent on the HTTPS page, was waiting for its certificate.
+    state.db.set_setting("https.dashboard_host", "panel.example.com").unwrap();
+    let page = with_dashboard_host().await;
+    assert!(page.contains("whether https://panel.example.com works") && page.contains("value=\"panel.example.com\"") && !page.contains("own address"), "{page}");
+}
+
+#[tokio::test]
 async fn the_recovery_key_takes_the_password_and_has_to_be_confirmed() {
     let state = test_state();
     let owner = owner_of(&state).await;
@@ -344,6 +389,8 @@ async fn a_form_acts_only_on_the_project_its_page_named() {
     }
     let (database, deploy) = (unseen(&owner, "database").await, unseen(&owner, "deploy").await);
     assert_eq!(location(&owner.post("/setup/database", &format!("{database}{url}")).await), "/setup");
+    // Clicked twice: the second one finds what the first one saved.
+    assert_eq!(location(&owner.post("/setup/database", &format!("{database}{url}")).await), "/setup");
     assert_eq!(saved(), [("api".into(), true), ("other".into(), false)]);
 
     // A second tab goes back and makes another project, while the first still shows api.
@@ -412,6 +459,71 @@ async fn a_project_with_its_domain_and_database() {
         assert!(!text(owner.get(page).await).await.contains("s3cret"), "{page}");
     }
     assert!(text(owner.get("/setup").await).await.contains("Deploy api"));
+}
+
+#[tokio::test]
+async fn a_project_for_uploads_needs_only_a_name_and_shows_how_to_upload() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    assert!(text(owner.get("/setup?step=project").await).await.contains("Create project for uploads"));
+    // Nobody gets one by leaving the address out.
+    let res = owner.post("/setup/project", "name=api&branch=main&repo_url=").await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(text(res).await.contains("or choose to upload builds") && state.db.list_projects().unwrap().is_empty());
+    assert_eq!(location(&owner.post("/setup/project", "name=api&uploads=yes").await), "/setup");
+    let p = state.db.list_projects().unwrap().remove(0);
+    assert!(!p.has_repo() && p.branch == "main");
+
+    let page = text(owner.get("/setup?step=deploy").await).await;
+    assert!(page.contains(&format!("http://box.example/api/v1/projects/{}/upload", p.id)) && page.contains("is not encrypted") && !page.contains("action=\"/setup/deploy\""), "{page}");
+    let about = unseen_in(&owner, "project", "address").await;
+    let res = owner.post("/setup/deploy", &about).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(text(res).await.contains("Nothing was deployed: this project has no repository"));
+    for failed in [true, false] {
+        let deploy = state.db.create_upload_deploy(p.id, "main", None, None).unwrap();
+        match failed {
+            true => state.db.fail_deploy(deploy, "it holds no program").unwrap(),
+            false => drop(state.db.promote_deploy(p.id, deploy).unwrap()),
+        }
+        let page = text(owner.get("/setup?step=deploy").await).await;
+        assert!(page.contains(if failed { "Upload api again" } else { "upload it again" }) && !page.contains("action=\"/setup/deploy\"") && !page.contains("address wrong"), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn a_mistyped_address_is_corrected_without_a_new_project() {
+    let state = test_state();
+    let owner = owner_of(&state).await;
+    owner.post("/setup/project", "name=api&branch=main&repo_url=git%40github.com%3Ayuo%2Fapp.git&domain=api.example.com").await;
+    let p = state.db.list_projects().unwrap().remove(0);
+    assert!(text(owner.get("/setup?step=deploy").await).await.contains("create a key for it"));
+    let deploy = state.db.create_deploy(p.id, "main", "manual").unwrap();
+    state.db.fail_deploy(deploy, "github.com found no such repository").unwrap();
+    assert!(text(owner.get("/setup?step=deploy").await).await.contains("href=\"/setup?step=project\">Correct it"));
+
+    let about = unseen_in(&owner, "project", "address").await;
+    let res = owner.post("/setup/address", &format!("{about}repo_url=https%3A%2F%2Fu%3As3cret%40host%2Fr")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let page = text(res).await;
+    assert!(page.contains("must not contain a password") && !page.contains("s3cret"), "{page}");
+    assert_eq!(location(&owner.post("/setup/address", &format!("{about}repo_url=git%40github.com%3Ayou%2Fapp.git")).await), "/setup");
+    let now = state.db.get_project(p.id).unwrap().unwrap();
+    assert_eq!((now.repo_url.as_str(), state.db.project_domains(p.id).unwrap()), ("git@github.com:you/app.git", vec!["api.example.com".to_string()]));
+    assert!(text(owner.get("/setup").await).await.contains("Deploy api again"), "back to what failed");
+    assert!(state.db.recent_audit(1, None).unwrap()[0].action == "project.repo");
+
+    // Nor once it is live: the next push would put another app in its place.
+    state.db.promote_deploy(p.id, state.db.create_deploy(p.id, "main", "manual").unwrap()).unwrap();
+    assert!(!text(owner.get("/setup?step=project").await).await.contains("/setup/address"));
+    assert_eq!(owner.post("/setup/address", &format!("{about}repo_url=%2Fother")).await.status(), StatusCode::CONFLICT);
+    assert_eq!(state.db.get_project(p.id).unwrap().unwrap().repo_url, "git@github.com:you/app.git");
+
+    // Not on another project that has its number by now.
+    state.db.delete_project(p.id).unwrap();
+    let next = state.db.create_project("next", "/r", "main").unwrap();
+    assert_eq!(owner.post("/setup/address", &format!("{about}repo_url=%2Fother")).await.status(), StatusCode::CONFLICT);
+    assert_eq!(state.db.get_project(next).unwrap().unwrap().repo_url, "/r");
 }
 
 #[tokio::test]

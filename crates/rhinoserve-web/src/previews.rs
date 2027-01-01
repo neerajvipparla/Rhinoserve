@@ -76,6 +76,9 @@ pub fn create(state: &AppState, parent: &Project, branch: &str) -> Result<(Proje
     if parent.parent_id.is_some() {
         bail!("a preview cannot have previews of its own");
     }
+    if !parent.has_repo() {
+        bail!(crate::sources::NO_REPO);
+    }
     validate_branch(branch).map_err(anyhow::Error::msg)?;
     let _guard = state.preview_lock.lock().unwrap_or_else(|e| e.into_inner());
 

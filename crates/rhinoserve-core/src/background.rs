@@ -25,6 +25,13 @@ pub struct Background {
     pub jobs: BTreeMap<String, Job>,
 }
 
+impl Background {
+    /// Every command in here.
+    pub fn commands(&self) -> impl Iterator<Item = &str> {
+        self.before.iter().chain(self.workers.values()).chain(self.jobs.values().map(|j| &j.run)).map(String::as_str)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {

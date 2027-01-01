@@ -17,7 +17,8 @@ pub const TABLES: &[(&str, &[&str], &str)] = &[
         &[
             "id", "name", "repo_url", "branch", "auto_deploy", "env", "current_deploy_id", "created_at", "webhook_secret",
             "parent_id", "previews_enabled", "preview_domain", "max_previews", "preview_env", "preview_inherit_env",
-            "doppler_token", "doppler_preview_token", "install_command", "build_commands", "start_command", "health_path", "public_port", "memory_limit_mb", "background",
+            "doppler_token", "doppler_preview_token", "install_command", "build_commands", "start_command", "health_path", "public_port", "memory_limit_mb",
+            "deploy_key", "deploy_key_public", "repo_host_keys", "background",
         ],
         "id",
     ),
@@ -28,7 +29,7 @@ pub const TABLES: &[(&str, &[&str], &str)] = &[
     ),
     (
         "deploys",
-        &["id", "project_id", "branch", "commit_sha", "status", "port", "pid", "error", "plan", "source", "created_at", "started_at", "finished_at"],
+        &["id", "project_id", "branch", "commit_sha", "status", "port", "pid", "error", "plan", "source", "created_at", "started_at", "finished_at", "commit_message"],
         "id",
     ),
     ("job_runs", &["id", "project_id", "deploy_id", "job", "due", "started_at", "finished_at", "ok", "detail", "skipped"], "id"),

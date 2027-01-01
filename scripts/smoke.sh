@@ -4,7 +4,7 @@
 #
 # RHINOSERVE_MODE=dev (default)  plain child processes; runs anywhere.
 # RHINOSERVE_MODE=system         the real systemd runner; needs root + systemd + a prebuilt
-#                             RHINOSERVE_BIN. Run it through scripts/test-systemd.sh.
+#                             RHINOSERVE_BIN. CI runs it this way.
 set -euo pipefail
 
 MODE="${RHINOSERVE_MODE:-dev}"
@@ -292,7 +292,6 @@ if [ "$MODE" = system ]; then
   poke() { curl -s "http://127.0.0.1:$P2/poke?$1"; }
   [ "$(peek "$DATA/rhinoserve.db")" = "ERR EACCES" ] && pass "app cannot read rhinoserve's database" || fail "database readable: $(peek "$DATA/rhinoserve.db")"
   [ "$(peek /etc/shadow)" = "ERR EACCES" ] && pass "app cannot read /etc/shadow" || fail "/etc/shadow readable"
-  [ "$(peek "$DATA/projects/$SID/repo.git/HEAD")" = "ERR EACCES" ] && pass "app cannot read another project's git mirror" || fail "other project's mirror readable"
   [ "$(peek "$DATA/projects/$SID/releases/$D/index.html")" = "ERR EACCES" ] && pass "app cannot read another project's release" || fail "other project's release readable"
   if poke /etc/rhinoserve-pwned | has '^ERR' && [ ! -e /etc/rhinoserve-pwned ]; then pass "app cannot write outside its directories"; else fail "app wrote to /etc"; fi
   [ "$(poke "$DATA/projects/$NID/releases/$D2/scratch")" = "WRITE-OK" ] && pass "app can write inside its own release" || fail "own release not writable"

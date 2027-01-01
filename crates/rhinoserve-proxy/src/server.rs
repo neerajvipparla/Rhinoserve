@@ -7,7 +7,8 @@
 //! * to send a whole request head, within [`Limits::head`] of connecting or of the last response
 //!   (so that is also how long an idle keep-alive connection lasts);
 //! * to send more of a request body, or to take more of a response, within [`Limits::stall`]. The
-//!   dashboard, which has no large uploads, wants the *whole* body within [`Limits::head`].
+//!   dashboard wants the *whole* body within [`Limits::head`], unless the one who reads it knows who
+//!   is sending and asked for a [`LongBody`].
 //!
 //! Waiting for an *app* is not limited here; the proxy does that. All listeners share one limit on
 //! open connections. At the limit, a new visitor takes the place of the connection that has been
@@ -419,15 +420,28 @@ impl AsyncWrite for ClientIo {
 struct RequestBody {
     inner: Incoming,
     waiting: Arc<Waiting>,
-    /// Count from the first wait to the end of the body, not each wait by itself. Otherwise a byte
-    /// now and then would keep a request going for ever.
-    as_a_whole: bool,
+    /// Count each wait by itself, not from the first one to the end of the body. Then a byte now and
+    /// then keeps a request going for ever.
+    piece_by_piece: Arc<AtomicBool>,
 }
 
 impl RequestBody {
-    fn new(inner: Incoming, waiting: &Arc<Waiting>, as_a_whole: bool) -> Self {
+    fn new(inner: Incoming, waiting: &Arc<Waiting>, piece_by_piece: Arc<AtomicBool>) -> Self {
         waiting.uploading.store(true, Relaxed);
-        Self { inner, waiting: waiting.clone(), as_a_whole }
+        Self { inner, waiting: waiting.clone(), piece_by_piece }
+    }
+}
+
+/// Comes with every request to the dashboard, as an extension.
+#[derive(Clone)]
+pub struct LongBody(Arc<AtomicBool>);
+
+impl LongBody {
+    /// Let this request's body take as long as it needs, as long as something of it arrives every
+    /// [`Limits::head`]. Only for a sender who has signed in, and with a limit of its own on how long
+    /// and how many: each holds one of the dashboard's places.
+    pub fn allow(&self) {
+        self.0.store(true, Relaxed);
     }
 }
 
@@ -439,7 +453,7 @@ impl HttpBody for RequestBody {
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
         let waiting = match &polled {
             Poll::Pending => true,
-            Poll::Ready(Some(Ok(_))) => self.as_a_whole && !self.inner.is_end_stream(),
+            Poll::Ready(Some(Ok(_))) => !self.piece_by_piece.load(Relaxed) && !self.inner.is_end_stream(),
             Poll::Ready(_) => false,
         };
         mark(&self.waiting.body, waiting);
@@ -593,10 +607,14 @@ impl Proxy {
         let head = if self.is_trusting_local_forwarding() && peer.ip().to_canonical().is_loopback() { LOCAL_PROXY_HEAD } else { head };
 
         let socket = io.stream.as_raw_fd();
-        let service = service_fn(|req: hyper::Request<Incoming>| {
+        let service = service_fn(|mut req: hyper::Request<Incoming>| {
+            let piece_by_piece = Arc::new(AtomicBool::new(!dashboard));
+            if dashboard {
+                req.extensions_mut().insert(LongBody(piece_by_piece.clone()));
+            }
             let response = Serving::new(&waiting).map(|serving| {
                 let body = |inner: Incoming| {
-                    if inner.is_end_stream() { Body::empty() } else { Body::new(RequestBody::new(inner, &waiting, dashboard)) }
+                    if inner.is_end_stream() { Body::empty() } else { Body::new(RequestBody::new(inner, &waiting, piece_by_piece)) }
                 };
                 (handler(peer, req.map(body)), serving)
             });

@@ -64,18 +64,41 @@ pub fn validate_branch(branch: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Read a file a repository controls, refusing symlinks. Releases are extracted from untrusted
-/// git content, and rhinoserve reads `package.json` etc. with its own privileges: a symlink to
-/// `/etc/shadow` must not be followed (a TOML parse error would even echo the content).
-pub fn read_regular(path: &std::path::Path) -> std::io::Result<String> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::other(format!(
-            "{} must be a regular file (not a symlink)",
-            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
-        )));
+/// The largest file [`read_regular`] reads. Lock files of big projects have one or two MB.
+const MAX_REPO_FILE: u64 = 4 << 20;
+
+/// Read a text file of a repository that is checked out in `root`. Releases are extracted from
+/// untrusted git content, and rhinoserve reads `package.json` etc. with its own privileges: a
+/// symlink to `/etc/shadow` must not be followed (a TOML parse error would even echo the content),
+/// and neither must a folder that is a link. Only for a release that nobody else can change yet.
+///
+/// Windows PowerShell saves text as UTF-16, and some editors put a mark in front of UTF-8. Both are
+/// read as what they mean.
+pub fn read_regular(root: &std::path::Path, file: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    use std::io::{Error, Read};
+    let file = file.as_ref();
+    let path = root.join(file);
+    let refuse = |why: &str| Error::other(format!("{} {why}", file.display()));
+    let named = |e: Error| Error::new(e.kind(), format!("{}: {e}", file.display()));
+    if !std::fs::symlink_metadata(&path).map_err(named)?.is_file() {
+        return Err(refuse("must be a regular file (not a symlink)"));
     }
-    std::fs::read_to_string(path)
+    if !path.canonicalize().map_err(named)?.starts_with(root.canonicalize()?) {
+        return Err(refuse("is outside the repository: a folder in its path is a symlink"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path).and_then(|f| f.take(MAX_REPO_FILE + 1).read_to_end(&mut bytes)).map_err(named)?;
+    if bytes.len() as u64 > MAX_REPO_FILE {
+        return Err(refuse(&format!("is larger than {} MB, which is more than Rhino Serve reads", MAX_REPO_FILE >> 20)));
+    }
+    let utf16 = |text: &[u8], unit: fn([u8; 2]) -> u16| String::from_utf16(&text.as_chunks().0.iter().map(|b| unit(*b)).collect::<Vec<_>>()).ok();
+    match bytes.as_slice() {
+        [0xff, 0xfe, text @ ..] => utf16(text, u16::from_le_bytes),
+        [0xfe, 0xff, text @ ..] => utf16(text, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, text @ ..] => String::from_utf8(text.into()).ok(),
+        _ => String::from_utf8(bytes).ok(),
+    }
+    .ok_or_else(|| refuse("is not a text file. Save it as UTF-8, then push again"))
 }
 
 /// `scheme`, `user:password` (if any), and the rest of a `scheme://` URL.
@@ -134,6 +157,9 @@ pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("the repository address must not contain spaces");
     }
+    if (url.starts_with("ssh://") || url.starts_with("git@")) && crate::ssh::address(url).is_none() {
+        return Err("write an SSH address as git@host:owner/repo.git, or with a port as ssh://git@host:2222/owner/repo.git");
+    }
     // A password here would end up in git's configuration, in process lists and in logs. A bare
     // user name in front of an https host is usually a token, so that is refused too; and so is a
     // port that is not a number, which is what a password with a slash in it looks like.
@@ -142,7 +168,7 @@ pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
         let odd_port = authority.split_once(':').is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()));
         if user.is_some_and(|u| scheme != "ssh" || u.contains(':')) || (scheme != "file" && odd_port) {
             return Err("the repository address must not contain a password or token. For a private repository use its SSH address, \
-                        git@host:owner/repo.git, and give this server's SSH key read access to it");
+                        git@host:owner/repo.git, and create a key for it on the project page");
         }
     }
     let ok = ["https://", "http://", "ssh://", "git://", "file://", "/"]
@@ -168,18 +194,50 @@ mod tests {
     }
 
     #[test]
-    fn read_regular_refuses_symlinks_and_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real.txt");
-        std::fs::write(&real, "hello").unwrap();
-        assert_eq!(read_regular(&real).unwrap(), "hello");
+    fn read_regular_reads_only_plain_files_inside_the_repository() {
+        use std::os::unix::fs::symlink;
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = dir.path();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/a.txt"), "hello").unwrap();
+        std::fs::write(outside.path().join("a.txt"), "secret").unwrap();
+        assert_eq!(read_regular(root, "real/a.txt").unwrap(), "hello");
 
-        let link = dir.path().join("link.txt");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let err = read_regular(&link).unwrap_err().to_string();
-        assert!(err.contains("regular file"), "{err}");
-        assert!(read_regular(dir.path()).is_err());
-        assert_eq!(read_regular(&dir.path().join("missing")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        symlink(root.join("real/a.txt"), root.join("link.txt")).unwrap();
+        let err = read_regular(root, "link.txt").unwrap_err().to_string();
+        assert!(err.contains("link.txt must be a regular file"), "{err}");
+        assert!(read_regular(root, "real").is_err());
+        let missing = read_regular(root, "missing").unwrap_err();
+        assert!(missing.kind() == std::io::ErrorKind::NotFound && missing.to_string().starts_with("missing: "), "{missing}");
+
+        // A folder on the way that is a link: fine inside the repository, and nowhere else.
+        symlink("real", root.join("same")).unwrap();
+        symlink(outside.path(), root.join("away")).unwrap();
+        assert_eq!(read_regular(root, "same/a.txt").unwrap(), "hello");
+        for file in ["away/a.txt".to_string(), format!("../{}/a.txt", outside.path().file_name().unwrap().display()), outside.path().join("a.txt").display().to_string()] {
+            let err = read_regular(root, &file).unwrap_err().to_string();
+            assert!(err.contains("is outside the repository"), "{file}: {err}");
+        }
+
+        std::fs::write(root.join("big"), vec![b'x'; MAX_REPO_FILE as usize]).unwrap();
+        assert!(read_regular(root, "big").is_ok());
+        std::fs::write(root.join("big"), vec![b'x'; MAX_REPO_FILE as usize + 1]).unwrap();
+        let err = read_regular(root, "big").unwrap_err().to_string();
+        assert!(err.contains("big is larger than 4 MB"), "{err}");
+    }
+
+    #[test]
+    fn read_regular_reads_what_windows_saves_and_names_the_file_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |bytes: &[u8]| {
+            std::fs::write(dir.path().join("list.txt"), bytes).unwrap();
+            read_regular(dir.path(), "list.txt").map_err(|e| e.to_string())
+        };
+        let wide = |mark: u16, bytes: fn(u16) -> [u8; 2]| std::iter::once(mark).chain("flask é\r\n".encode_utf16()).flat_map(bytes).collect::<Vec<u8>>();
+        assert_eq!(read(&wide(0xfeff, u16::to_le_bytes)).unwrap(), "flask é\r\n");
+        assert_eq!(read(&wide(0xfeff, u16::to_be_bytes)).unwrap(), "flask é\r\n");
+        assert_eq!(read("\u{feff}flask".as_bytes()).unwrap(), "flask");
+        assert_eq!(read(b"caf\xe9").unwrap_err(), "list.txt is not a text file. Save it as UTF-8, then push again");
     }
 
     #[test]

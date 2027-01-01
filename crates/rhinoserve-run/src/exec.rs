@@ -76,6 +76,20 @@ pub fn lchown(path: &Path, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Write a new file that only rhinoserve's own user can read, replacing whatever was there.
+pub fn write_private(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(content))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 /// A new, empty directory that only rhinoserve's own user can enter, replacing whatever was there.
 /// A release is filled in and read here before [`hand_over`] gives it to the project.
 pub fn private_dir(dir: &Path) -> Result<()> {
@@ -182,26 +196,6 @@ pub async fn run_logged(cmd: Command, log: &Path, timeout: Duration) -> Result<E
     run_to(cmd, out.try_clone()?.into(), out.into(), timeout).await
 }
 
-/// [`run_logged`] for git. Its messages can quote the repository's address, and one saved by an
-/// older version may have a password in it: that is removed on the way to the log.
-pub async fn run_git(cmd: Command, log: &Path, timeout: Duration) -> Result<ExitStatus> {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let mut log = open_log(log)?;
-    let (out, into) = std::io::pipe()?;
-    let copy = tokio::task::spawn_blocking(move || {
-        let (mut out, mut line) = (BufReader::new(out), Vec::new());
-        // Line by line, but without keeping an endless one in memory.
-        while out.by_ref().take(64 * 1024).read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            let _ = log.write_all(rhinoserve_core::util::redact_urls(&String::from_utf8_lossy(&line)).as_bytes());
-            line.clear();
-        }
-    });
-    let status = run_to(cmd, into.try_clone()?.into(), into.into(), timeout).await;
-    // Ends when everything that could write has; do not wait for long if something got away.
-    let _ = tokio::time::timeout(Duration::from_secs(5), copy).await;
-    status
-}
-
 async fn run_to(mut cmd: Command, stdout: Stdio, stderr: Stdio, timeout: Duration) -> Result<ExitStatus> {
     cmd.stdin(Stdio::null())
         .stdout(stdout)
@@ -231,26 +225,6 @@ async fn run_to(mut cmd: Command, stdout: Stdio, stderr: Stdio, timeout: Duratio
             bail!("timed out after {}s", timeout.as_secs())
         }
     }
-}
-
-/// Run a command and capture its stdout (used for `git rev-parse`). stderr is appended to `log`.
-pub async fn run_capture(mut cmd: Command, log: &Path, timeout: Duration) -> Result<String> {
-    let err = open_log(log)?;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(err))
-        .process_group(0)
-        .kill_on_drop(true);
-    let child = cmd.spawn().context("spawning command")?;
-    let mut guard = GroupGuard(child.id().map(|p| p as i32));
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out after {}s", timeout.as_secs()))??;
-    guard.0 = None;
-    if !output.status.success() {
-        bail!("command exited with {}", output.status);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(test)]

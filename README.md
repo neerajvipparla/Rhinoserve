@@ -8,6 +8,8 @@ a SQLite file (or your own PostgreSQL).
 
 - **Push to deploy.** GitHub (or Gitea) webhooks, with a polling fallback for repos that cannot send them.
 - **Zero-downtime swaps.** The new release must pass a health gate before the proxy switches to it. The old one drains, then stops. A failed build leaves the live release untouched.
+- **Private repositories.** Each project can have its own read-only SSH key, made on the server and shown with the steps for GitHub, GitLab and others. Builds and apps cannot read it.
+- **Upload a finished build.** Build in GitHub Actions or anywhere else and send a `.tar.gz` with an API token. Recommended for Rust, and for servers with 1 GB of memory. Only the packages of a Python app are still installed on the server. The project page has ready examples.
 - **Branch previews.** Any other branch gets its own URL, with its own variables, and is cleaned up when the branch is deleted.
 - **More than a web process.** Workers, scheduled jobs, a command before each deploy (migrations), and folders that survive deploys.
 - **Built-in reverse proxy.** Host routing, WebSocket tunnelling, per-project rate limiting and fixed public ports.
@@ -20,7 +22,6 @@ a SQLite file (or your own PostgreSQL).
 > - **No TLS yet.** The proxy and dashboard speak plain HTTP. Terminate TLS in front of Rhino Serve, and add `--secure-cookies` so that the session cookie is never sent over plain HTTP. You can leave that out only if the TLS proxy runs on this machine and sends `X-Forwarded-Proto: https`; if it reaches the dashboard through `--proxy-bind`, that also takes `--trust-local-proxy`.
 > - **Keep a copy of the secret key.** Variables, webhook secrets and tokens are encrypted in the database with the key in `/etc/rhinoserve/secret.key`. Without it they are gone: run `rhinoserve key export` and keep what it prints somewhere else.
 > - **Apps may bind `0.0.0.0`**, so block their ports at your firewall; only the proxy's ports need to be public.
-> - Only public repos and repos reachable with an SSH key in the agent work. There are no per-project deploy keys yet.
 
 ## How a deploy works
 
@@ -55,7 +56,7 @@ are deleted.
 | To run | `git`, and `curl` (alert and Doppler delivery shell out to it) |
 | Dev mode (`--dev`) | macOS or Linux. Apps run as plain child processes. |
 | Production mode | Linux with systemd, running as root. Without `--dev`, `serve` refuses to start otherwise. Builds also need the D-Bus system bus (on Debian and Ubuntu: the `dbus` package); without it, live apps keep running and deploys fail with a message that says so. |
-| Your apps | Their toolchains (`node`, `go`, `cargo`, ...) must be on the system `PATH` |
+| Your apps | Nothing to install for Node.js, Python and Go: see [Versions](#nodejs-python-and-go-versions). Rust apps are best built elsewhere; to build one here, install `cargo` for all users. In dev mode, apps use what your computer has |
 
 ## Quickstart (local, dev mode)
 
@@ -80,35 +81,35 @@ Without a browser, `rhinoserve init --username admin` makes the account and asks
 
 ## Running on a server
 
+On a server with systemd and D-Bus (Ubuntu 24.04 and 26.04, Debian 12 and 13), as root:
+
 ```sh
-sudo ./rhinoserve init --username admin
-sudo ./rhinoserve serve \
-  --bind 127.0.0.1:8080 \
-  --proxy-bind 0.0.0.0:80 \
-  --dashboard-host rhinoserve.example.com
+sudo target/release/rhinoserve install   # from a build for Linux; asks about swap if the server has none
 ```
 
-- Data goes in `/srv/rhinoserve` unless you set `--data-dir`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`.
-- `--dashboard-host` serves the dashboard through the proxy on that hostname.
+`install` puts the program in `/usr/local/bin`, sets up a systemd service that starts with the server,
+and prints a private link that makes your account and sets up the rest in the browser. It works once,
+for an hour; `sudo rhinoserve setup-link` prints a new one. Run `install` again at any time: it repairs
+what is missing and leaves your data, your settings and a healthy service alone. Once there is a published release, this does the same
+without building anything:
+
+```sh
+curl -fsSL https://github.com/neerajvipparla/rhinoserve/releases/latest/download/install.sh | sudo sh
+```
+
+- The dashboard listens on `127.0.0.1:8080`, which only the server itself can reach. Open it through `ssh -L 8080:127.0.0.1:8080 <server>`, or serve it on a domain with `install --dashboard-host rhinoserve.example.com`. Apps are on port 80.
+- Settings are in `/etc/rhinoserve/rhinoserve.env` (see [Configuration](#configuration)). After a change, run `systemctl restart rhinoserve`. Apps run in units of their own, so they keep running.
+- Data goes in `/srv/rhinoserve` unless you give `rhinoserve --data-dir <folder> install`. The path must not contain whitespace or sit under `/tmp`, `/home` or `/run`. Databases that Rhino Serve took out of use, and that may have something the current one does not, are kept in its folder `set-aside`; only you delete those.
 - For previews, point a wildcard DNS record at the server. Add each project's domains in the dashboard.
 - For HTTPS, use the dashboard's *HTTPS* page instead of putting anything in front of Rhino Serve yourself (see Features). It moves Rhino Serve's proxy off ports 80 and 443 on its own.
-- There is no `rhinoserve install` command yet. Run `serve` under whatever supervises your processes. An unshipped, example-only systemd unit:
 
-  ```ini
-  [Unit]
-  Description=rhinoserve
-  After=network-online.target
-
-  [Service]
-  ExecStart=/usr/local/bin/rhinoserve serve --bind 127.0.0.1:8080 --proxy-bind 0.0.0.0:80 --dashboard-host rhinoserve.example.com
-  Restart=on-failure
-  KillMode=process
-
-  [Install]
-  WantedBy=multi-user.target
-  ```
-
-  Apps run in their own transient units, so they keep running while Rhino Serve restarts. On startup Rhino Serve adopts the ones that are still healthy.
+| To | Run as root |
+|---|---|
+| Update to the newest release | `rhinoserve update` (`--check` only looks). If the new version does not start, the old one comes back with its database. |
+| Go back to the version before | `rhinoserve update --rollback`. If that version needs the database from before, it asks first, and keeps the one in use now. |
+| Remove Rhino Serve and keep the data | `rhinoserve uninstall`. Installing it again picks up where you left off. |
+| Remove the data as well | `rhinoserve uninstall --delete-data` |
+| Move a server from serveit, the old name | `rhinoserve install --from-serveit`, with the new program. Apps are down for a short while. If it does not work, serveit comes back. |
 
 ## Deploying an app
 
@@ -117,8 +118,9 @@ Rhino Serve picks the first match, in this order:
 | Found in repo | Stack | Default build | Default start |
 |---|---|---|---|
 | `Cargo.toml` | Rust | `cargo build --release` | `./target/release/<package name>` |
-| `go.mod` | Go | `go build -o app .` | `./app` |
+| `go.mod` | Go | `go build -o app .`, or `./cmd/<name>` instead of `.` if that is the only program | `./app` |
 | `package.json` | Node | `pnpm`, `yarn` or `npm ci` by lockfile (else `npm install`), then the `build` script if there is one | the `start` script, else `main`, else `index.js` |
+| `uv.lock`, `poetry.lock`, `requirements.txt`, `pyproject.toml` | Python | uv, Poetry or pip, into a `.venv` of each release | the `web:` line of a `Procfile`, else a Django, FastAPI or Flask app in the usual files. Without `gunicorn` or `uvicorn` in your list, Rhino Serve adds the one it needs |
 | `index.html` | Static site | none | served by Rhino Serve |
 
 Your app must listen on **`$PORT`**. Rhino Serve assigns a fresh port per release, so a redeploy never
@@ -127,6 +129,22 @@ changes what the proxy exposes.
 Nothing detected, or the guess is wrong? Either add a `rhinoserve.toml` to the repo, or fill in the
 **Build and start commands** card on the project page (dashboard values replace anything from
 `rhinoserve.toml` or detection; blank fields leave detection in charge).
+
+### Node.js, Python and Go versions
+
+In production mode Rhino Serve downloads the version your repo asks for and keeps it for as long as a
+release uses it. The build log says which one it picked and why. The first file that names one counts:
+
+| | Looks in | Otherwise |
+|---|---|---|
+| Node.js | `.nvmrc`, `.node-version`, `engines.node` in `package.json`, `.tool-versions` | 24 |
+| Python | `.python-version`, `runtime.txt`, `requires-python` in `pyproject.toml`, `.tool-versions` | 3.13 |
+| Go | `toolchain` and then `go` in `go.mod`, `.tool-versions` | the newest |
+| pnpm, Yarn | `packageManager` in `package.json`, then the format of the lock file | |
+
+Ranges work (`>=20 <23`, `>=3.11,<3.14`). A Node.js or Go that you installed on the server for all users is
+used instead when its version fits. The downloads go to `/opt/rhinoserve/tools`, which apps can read but not
+change, and need about 600 MB of free disk space.
 
 ```toml
 [app]
@@ -385,11 +403,11 @@ cargo test --workspace           # unit tests; runs on SQLite
 scripts/smoke.sh                 # end to end in dev mode (needs git, curl, node, npm, python3, lsof)
 scripts/loadtest.sh              # proxy, rate limit and resource behaviour under load
 scripts/bench.sh [label]         # throughput and resource numbers
-scripts/test-systemd.sh          # the smoke test against real systemd, in a throwaway Docker container
-scripts/test-postgres.sh         # the whole suite against PostgreSQL, in throwaway Docker containers
+scripts/test-postgres-tls.sh     # the database tests that need TLS, with this machine's own PostgreSQL
 ```
 
-Docker is used only by the last two test scripts. Rhino Serve itself never uses it.
+The same smoke test against real systemd, and the whole suite against PostgreSQL, run on GitHub's
+Linux machines: see [CONTRIBUTING.md](CONTRIBUTING.md). Nothing here uses Docker.
 
 The dashboard is server-rendered ([maud](https://maud.lambda.xyz)) with one embedded stylesheet and
 no JavaScript beyond the live log streams, so there is no Node build step.
@@ -404,7 +422,7 @@ Its "As built" section records where the code differs from the original design.
 3. ✅ Serve: proxy, health-gated swap, drain, rollback, domains, rate limiting, systemd runner
 4. ✅ Triggers: webhooks, polling, auto-deploy, branch previews
 5. ✅ Observability: logs, metrics, uptime, alerts, audit log
-6. **Next:** TLS (ACME), `rhinoserve install`. Done: encrypted secrets, API tokens, two-factor sign-in
-7. Later: workers and cron, Python stack, multi-server agent mode, managed services
+6. **Next:** TLS (ACME). Done: encrypted secrets, API tokens, two-factor sign-in, `rhinoserve install`
+7. Later: workers and cron, multi-server agent mode, managed services
 
 Rhino Serve is modeled on [Ox](https://deploywithox.com) and Coolify.

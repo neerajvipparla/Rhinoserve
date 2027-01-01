@@ -3,10 +3,12 @@ name = "rhinoserve-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
 argon2 = "0.5"
+base64 = "0.22"
 bytes = "1"
 hmac = "0.12"
 jiff = { version = "1.2.0", default-features = false, features = ["std", "tzdb-zoneinfo"] }

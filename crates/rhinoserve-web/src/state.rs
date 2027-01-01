@@ -49,6 +49,13 @@ pub struct Inner {
     /// One build at a time on the whole machine: two at once are what runs a small server out of
     /// memory. First come, first served.
     pub(crate) build_turn: Arc<tokio::sync::Semaphore>,
+    /// Uploads being received: project, user and token. Each can take a good
+    /// part of a small disk, so there are few places; see `uploads::Place`.
+    pub(crate) uploads: Mutex<Vec<(i64, i64, Option<i64>)>>,
+    /// Why the last look for new commits failed, by project.
+    pub(crate) source_problems: Mutex<HashMap<i64, String>>,
+    /// Held while tools are installed or cleared out, so neither happens twice or to the other.
+    pub(crate) tools_lock: tokio::sync::Mutex<()>,
     /// Serializes preview creation so two webhooks for one new branch make one preview.
     pub(crate) preview_lock: Mutex<()>,
     /// (window start, events) for audit entries anyone can cause without logging in.
@@ -101,6 +108,9 @@ impl AppState {
             project_locks: Mutex::default(),
             deploy_tasks: Mutex::default(),
             build_turn: Arc::new(tokio::sync::Semaphore::new(1)),
+            uploads: Mutex::default(),
+            source_problems: Mutex::default(),
+            tools_lock: Default::default(),
             preview_lock: Mutex::default(),
             unauth_audit: Mutex::new((Instant::now(), 0)),
             passwords: Default::default(),

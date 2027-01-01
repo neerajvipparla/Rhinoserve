@@ -36,6 +36,7 @@ const COLUMNS: &[(&str, &str, &str, &str)] = &[
     ("projects", "webhook_secret", "the webhook secret of project", "NULL"),
     ("projects", "doppler_token", "the Doppler token of project", "NULL"),
     ("projects", "doppler_preview_token", "the Doppler token for previews of project", "NULL"),
+    ("projects", "deploy_key", "the SSH key of project", "NULL"),
     ("users", "totp_secret", "the two-factor key of user", "NULL"),
 ];
 
@@ -904,7 +905,7 @@ mod tests {
         damage(&db, "settings", "value", "key = 'alert_webhook_secret'");
         let damaged = all_raw(&db);
         let listed = db.clear_unreadable(&key, false, true).unwrap();
-        assert_eq!((listed.values.len(), listed.key, listed.removed), (7, KeyFit::Belongs, false), "{:?}", listed.values);
+        assert_eq!((listed.values.len(), listed.key, listed.removed), (8, KeyFit::Belongs, false), "{:?}", listed.values);
         assert!(listed.values.contains(&format!("the two-factor key of user {u}")), "{:?}", listed.values);
         assert_eq!(all_raw(&db), damaged);
 
