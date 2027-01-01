@@ -661,10 +661,13 @@ impl Host {
 }
 
 async fn journal_tail() -> String {
-    match run(Command::new("journalctl").args(["-u", SYSTEMD_NAME, "-n", "6", "--no-pager", "-o", "cat"])).await {
-        Ok((_, out)) if !out.trim().is_empty() => format!(" Caddy said: {}", out.trim().replace('\n', " | ")),
-        _ => String::new(),
-    }
+    let journal = run(Command::new("journalctl").args(["-u", SYSTEMD_NAME, "-n", "20", "--no-pager", "-o", "cat"])).await;
+    journal.ok().and_then(|(_, out)| last_error(&out).map(|e| format!(" Caddy said: {e}"))).unwrap_or_default()
+}
+
+/// The last thing that reads like a reason in Caddy's log, where most lines are notes in JSON.
+fn last_error(journal: &str) -> Option<&str> {
+    journal.lines().rev().map(str::trim).find(|l| l.starts_with("Error") || l.contains("\"level\":\"error\""))
 }
 
 /// Download, verify and install Caddy under /opt/rhinoserve.
@@ -1343,6 +1346,17 @@ mod tests {
         assert!(std::fs::read_to_string(&dest).unwrap().contains("echo v2.10.0"));
         assert_eq!(mode(&dest), 0o755);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_reason_caddy_gives_is_found_among_its_notes() {
+        // From the journal of a real server where Caddy could not read its own configuration.
+        let journal = "Starting rhinoserve-caddy.service - Caddy...\n\
+            {\"level\":\"info\",\"ts\":1798782657.27,\"msg\":\"maxprocs: No GOMAXPROCS change to reset\"}\n\
+            Error: reading config from file: open /etc/rhinoserve/caddy/Caddyfile: permission denied\n\
+            rhinoserve-caddy.service: Main process exited, code=exited, status=1/FAILURE\n";
+        assert_eq!(last_error(journal), Some("Error: reading config from file: open /etc/rhinoserve/caddy/Caddyfile: permission denied"));
+        assert_eq!(last_error("{\"level\":\"info\"}\n"), None);
     }
 
     #[test]
