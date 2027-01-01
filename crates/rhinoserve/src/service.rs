@@ -163,8 +163,9 @@ const ONLY_COPY: &str = "only-copy";
 /// rename does that, so whether it is still here says whether it was.
 const NEXT: &str = "next.db";
 /// In `previous`: the change went straight through, and the version after it has worked on the
-/// database that grew out of this one. No kept database is ever deleted without this mark. It is
-/// written last, so whatever is cut short, fails or is not thought of here costs disk space, not data.
+/// database that grew out of this one. Without this mark, a kept database is only deleted right after
+/// it was put in use. The mark is written last, so whatever is cut short, fails or is not thought of
+/// here costs disk space, not data.
 const SPARE: &str = "spare";
 
 /// Is the database in `previous` one that exists nowhere else?
