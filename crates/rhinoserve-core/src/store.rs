@@ -1086,14 +1086,16 @@ impl Db {
     }
 
     /// The most memory each scope used since `since_ts`, and when the first of those samples was taken.
+    /// Builds (`b:`, and `o:` for one that ran out of memory) count however old they are: there is one per
+    /// deploy, and those can be months apart.
     pub fn memory_peaks(&self, since_ts: i64) -> Result<std::collections::HashMap<String, (i64, i64)>> {
         self.with(|c| {
             let mut stmt = c.prepare_cached(
                 "SELECT scope, MAX(mem_bytes), MIN(ts)
-                 FROM (SELECT scope, ts, mem_bytes FROM metrics_15m WHERE ts >= ?1
+                 FROM (SELECT scope, ts, mem_bytes FROM metrics_15m
                        UNION ALL
-                       SELECT scope, ts, mem_bytes FROM metrics_1m WHERE ts >= ?1) AS m
-                 WHERE mem_bytes IS NOT NULL GROUP BY scope",
+                       SELECT scope, ts, mem_bytes FROM metrics_1m) AS m
+                 WHERE mem_bytes IS NOT NULL AND (ts >= ?1 OR scope LIKE 'b:%' OR scope LIKE 'o:%') GROUP BY scope",
             )?;
             Ok(stmt.query_map([since_ts], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<crate::sql::Result<_>>()?)
         })
@@ -1125,9 +1127,15 @@ impl Db {
         })
     }
 
-    /// Drop 15-minute averages older than `before_ts`.
+    /// Drop 15-minute averages older than `before_ts`, but not the newest one of a project's builds.
     pub fn prune_metrics(&self, before_ts: i64) -> Result<usize> {
-        self.with(|c| Ok(c.execute("DELETE FROM metrics_15m WHERE ts < ?1", [before_ts])?))
+        self.with(|c| {
+            Ok(c.execute(
+                "DELETE FROM metrics_15m WHERE ts < ?1 AND NOT ((scope LIKE 'b:%' OR scope LIKE 'o:%')
+                   AND ts = (SELECT MAX(newest.ts) FROM metrics_15m AS newest WHERE newest.scope = metrics_15m.scope))",
+                [before_ts],
+            )?)
+        })
     }
 
     /// Forget a deleted project's history.
@@ -1966,8 +1974,18 @@ mod tests {
         assert_eq!(db2.rollup_metrics(t0 + 400 + day, day).unwrap(), 0, "the bucket is not complete yet");
         assert_eq!(db2.metrics_since("p:1", 0).unwrap().len(), 2);
 
-        assert_eq!(db.prune_metrics(t0).unwrap(), 0, "nothing is older than the oldest bucket");
-        assert_eq!(db.prune_metrics(t0 + 901).unwrap(), 2, "old 15-minute rows can be pruned");
+        // Two builds and one that ran out of memory, all as old as what is deleted now.
+        for (scope, ts, bytes) in [("b:1", t0 - 1800, 900), ("b:1", t0, 700), ("o:2", t0, 500)] {
+            db.record_metric(scope, &sample(ts, None, Some(bytes))).unwrap();
+        }
+        db.rollup_metrics(now, day).unwrap();
+        assert_eq!(db.memory_peaks(recent).unwrap()["b:1"], (900, t0 - 1800), "a build counts however old it is");
+
+        assert_eq!(db.prune_metrics(t0 - 1800).unwrap(), 0, "nothing is older than the oldest bucket");
+        assert_eq!(db.prune_metrics(t0 + 901).unwrap(), 3, "old 15-minute rows can be pruned");
+        let builds = |db: &Db| { let p = db.memory_peaks(recent).unwrap(); (p.get("b:1").copied(), p.get("o:2").copied()) };
+        assert_eq!(builds(&db), (Some((700, t0)), Some((500, t0))), "but not the newest of a build");
+        assert_eq!(db.prune_metrics(t0 + 901).unwrap(), 0);
         db.delete_metrics("p:1").unwrap();
         assert!(db.metrics_since("p:1", 0).unwrap().is_empty());
     }

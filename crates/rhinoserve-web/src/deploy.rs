@@ -354,9 +354,14 @@ fn node_heap_mb(env: &[(String, String)], build_memory_mb: Option<u32>) -> Optio
     build_memory_mb.filter(|_| !theirs).map(|mb| (u64::from(mb) * 3 / 4) as u32)
 }
 
+/// How Node.js ends when its heap is full, directly or through a shell (128 + the signal).
+fn node_heap_full(end: StepEnd, node_heap_mb: Option<u32>) -> bool {
+    const SIGABRT: i32 = 6;
+    node_heap_mb.is_some() && matches!(end, StepEnd::Killed(SIGABRT) | StepEnd::Exited(134))
+}
+
 /// Why a build step failed, in words. `None` if it did not.
 fn build_problem(step: &str, end: StepEnd, memory_mb: Option<u32>, node_heap_mb: Option<u32>) -> Option<String> {
-    const SIGABRT: i32 = 6;
     let more_memory = "To give builds more, start Rhino Serve with a higher --build-memory-mb, \
                        or build the project somewhere else, such as in GitHub Actions, and deploy the result";
     Some(match (end, memory_mb) {
@@ -370,8 +375,7 @@ fn build_problem(step: &str, end: StepEnd, memory_mb: Option<u32>, node_heap_mb:
         (StepEnd::OutOfMemory, None) => format!(
             "`{step}` ran out of memory: the whole server had none left. Stop something else that runs on it, or build the project somewhere else, such as in GitHub Actions, and deploy the result"
         ),
-        // How Node.js ends when its heap is full, directly or through a shell (128 + the signal).
-        (StepEnd::Killed(SIGABRT) | StepEnd::Exited(134), Some(mb)) if node_heap_mb.is_some() => format!(
+        (_, Some(mb)) if node_heap_full(end, node_heap_mb) => format!(
             "`{step}` crashed (exit code 134). If it runs Node.js, it most likely ran out of memory: Node.js may use {} MB of the {mb} MB a build has on this server. {more_memory}",
             node_heap_mb.unwrap_or_default()
         ),
@@ -486,8 +490,8 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
             timeout: deadline.saturating_duration_since(Instant::now()),
         });
         let end = crate::fit::watch_build(state, deploy_id, &mut build_peak, crate::logs::capped(log, end)).await.map_err(|e| anyhow!("`{step}`: {e:#}"))?;
-        if end == StepEnd::OutOfMemory {
-            crate::fit::record_build(state, project_id, build_peak);
+        if end == StepEnd::OutOfMemory || node_heap_full(end, node_heap_mb) {
+            crate::fit::record_build(state, project_id, build_peak, true);
         }
         if let Some(problem) = build_problem(step, end, memory_mb, node_heap_mb) {
             if let Some(hint) = crate::tools::hint(state, &tools, step) {
@@ -498,7 +502,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     }
     drop(turn);
     if plan.install.is_some() || !plan.build.is_empty() {
-        crate::fit::record_build(state, project_id, build_peak);
+        crate::fit::record_build(state, project_id, build_peak, false);
     }
     kept::check(state, project_id, &release, &stored.background.keep)?;
 
@@ -832,7 +836,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     state.db.delete_project(project_id)?;
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
-    let _ = state.db.delete_metrics(&crate::fit::build_scope(project_id));
+    crate::fit::forget_builds(state, project_id);
     state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).remove(&project_id);
     crate::tools::prune(state).await;
     // The project is gone either way; someone has to know that not everything of it is.

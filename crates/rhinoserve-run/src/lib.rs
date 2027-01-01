@@ -80,11 +80,13 @@ pub struct ProcessSpec {
 }
 
 /// See [`Runner::project_memory`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProjectMemory {
     pub bytes: u64,
-    /// How many releases of the app run: two while a deploy switches from one to the other.
-    pub releases: usize,
+    /// What of it the workers and jobs need. Unlike the app, they never run twice during a deploy.
+    pub background: u64,
+    /// Two releases run, or the command before a deploy: for a moment that is more than it needs.
+    pub deploying: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -75,6 +75,8 @@ pub struct Inner {
     pub(crate) jobs: crate::jobs::Jobs,
     /// How big each project's folders were when they were last measured.
     pub(crate) folders: crate::fit::Folders,
+    /// The most memory that each app and its builds used.
+    pub(crate) peaks: crate::fit::Peaks,
 }
 
 #[derive(Clone)]
@@ -123,6 +125,7 @@ impl AppState {
             https,
             jobs: Default::default(),
             folders: Default::default(),
+            peaks: Default::default(),
         }))
     }
 

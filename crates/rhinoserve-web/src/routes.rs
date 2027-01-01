@@ -808,7 +808,8 @@ pub(crate) fn render_project_in(
         note,
         public_port: state.public_ports.status(state, p.id),
         background: crate::background_ui::summary_card(state, p),
-        room: crate::fit::for_project(state, p.id),
+        // Not while a deploy runs: the numbers then include that deploy.
+        room: if deploys.iter().any(|d| status::is_active(&d.status)) { maud::html! {} } else { crate::fit::for_project(state, p.id) },
     }))
 }
 

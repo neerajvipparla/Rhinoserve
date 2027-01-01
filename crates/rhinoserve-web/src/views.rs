@@ -374,7 +374,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                     @for url in other_urls { span { "Also at " (ext_link(&url)) } }
                 }
             }
-            @if !busy { (v.room) }
+            (v.room)
             (stats_row(v))
             (traffic_card(v))
             (routes_card(v))

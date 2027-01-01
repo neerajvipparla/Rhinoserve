@@ -162,9 +162,9 @@ async fn sample_metrics_at(state: &AppState, sampler: &mut Sampler, ts: i64) {
                 let mut point = MetricPoint { ts, ..Default::default() };
                 if let Some(st) = stats {
                     point.cpu = st.cpu_percent;
-                    // With workers and jobs, because the limit is for all of them. Not while a deploy
-                    // switches from one release to the other: for two at once there is extra room.
-                    let all = state.runner.project_memory(project.id).filter(|m| m.releases < 2);
+                    // With workers and jobs, because the limit is for all of them. Not during a deploy:
+                    // for the command before it and for two releases at once there is extra room.
+                    let all = state.runner.project_memory(project.id).filter(|m| !m.deploying);
                     point.mem_bytes = i64::try_from(all.map_or(st.mem_bytes, |m| m.bytes)).ok();
                 }
                 request_columns(&mut point, &delta.unwrap_or_default(), span_s);
@@ -629,7 +629,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_releases_at_once_are_not_an_apps_highest_use() {
+    async fn what_a_deploy_needs_is_not_an_apps_highest_use() {
         use crate::deploy;
         let runner = std::sync::Arc::new(deploy::tests::TroubledRunner::default());
         *runner.apps_are_fine.lock().unwrap() = true;
@@ -638,8 +638,8 @@ mod tests {
         let p = deploy::tests::project(&state, "site", &files);
         let d = deploy::trigger(&state, p, "test").await.unwrap();
         assert_eq!(deploy::tests::finished(&state, d).await.status, "live");
-        for (ts, releases) in [(1_000, 1), (2_000, 2)] {
-            *runner.project.lock().unwrap() = Some(rhinoserve_run::ProjectMemory { bytes: ts as u64, releases });
+        for (ts, deploying) in [(1_000, false), (2_000, true)] {
+            *runner.project.lock().unwrap() = Some(rhinoserve_run::ProjectMemory { bytes: ts as u64, background: 0, deploying });
             sample_metrics_at(&state, &mut Sampler::new(), ts).await;
         }
         let used: Vec<_> = state.db.metrics_since(&format!("p:{p}"), 0).unwrap().into_iter().map(|m| m.mem_bytes).collect();
