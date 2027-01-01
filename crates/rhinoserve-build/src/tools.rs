@@ -3,7 +3,7 @@
 
 use crate::versions::{ANY, LATEST, node_alias};
 use crate::package_json;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rhinoserve_core::models::{Plan, RunKind};
 use rhinoserve_core::util::read_regular;
 use std::collections::HashSet;
@@ -238,9 +238,12 @@ pub(crate) fn modern_yarn(dir: &Path) -> Result<bool> {
 }
 
 /// The names in `requirements.txt`, and in the files it includes, in small letters.
-pub(crate) fn requirement_names(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn requirement_names(dir: &Path) -> Result<HashSet<String>> {
     const TOP: &str = "requirements.txt";
-    let mut names = Vec::new();
+    // All of them together: many files that are each allowed would still fill the memory.
+    const MOST: usize = 4 << 20;
+    let mut read = 0;
+    let mut names = HashSet::new();
     // Each file once, by its real path: one that includes itself, or is included by many, would keep
     // this busy for days.
     let mut seen: HashSet<_> = dir.join(TOP).canonicalize().into_iter().collect();
@@ -251,6 +254,10 @@ pub(crate) fn requirement_names(dir: &Path) -> Result<Vec<String>> {
             Err(_) if file != Path::new(TOP) => continue,
             text => text?,
         };
+        read += text.len();
+        if read > MOST {
+            bail!("{TOP} and the files it includes are larger than {} MB together, which is more than Rhino Serve reads", MOST >> 20);
+        }
         for line in text.lines().map(str::trim) {
             let include = line.strip_prefix("-r").or_else(|| line.strip_prefix("--requirement"));
             if let Some(other) = include.map(|o| o.trim_start_matches([' ', '=']).trim()) {
@@ -370,7 +377,11 @@ mod tests {
         let many = "-r requirements.txt\n-r ./more/../requirements.txt\n-r all/more/list.txt\n".repeat(100);
         let d = repo(&[("requirements.txt", &many), ("more/list.txt", &format!("-r ../requirements.txt\nFlask>=3\n{many}"))]);
         std::os::unix::fs::symlink(".", d.path().join("all")).unwrap();
-        assert_eq!(requirement_names(d.path()).unwrap(), ["flask"]);
+        assert_eq!(requirement_names(d.path()).unwrap(), HashSet::from(["flask".to_string()]));
+        // Nor are many large ones, each of them allowed.
+        let big = "a\n".repeat(1 << 20);
+        let d = repo(&[("requirements.txt", "-r a\n-r b\n-r c\n"), ("a", &big), ("b", &big), ("c", &big)]);
+        assert!(requirement_names(d.path()).unwrap_err().to_string().contains("together"));
     }
 
     #[test]
