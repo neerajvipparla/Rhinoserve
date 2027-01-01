@@ -106,7 +106,9 @@ def check(ok, what, detail=""):
 def send(port, data=b"", many=False):
     s = socket.create_connection(("127.0.0.1", port), timeout=20)
     # Closed without the usual goodbye, so that hundreds of them do not keep ports in use.
-    if many: s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    if many:
+        try: s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError: pass           # macOS, if it has been dropped already; sending will say so
     s.sendall(data)
     return s
 
