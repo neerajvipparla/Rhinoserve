@@ -1087,6 +1087,10 @@ mod tests {
         // ...and without it a self-signed certificate is rejected.
         let err = connect("?sslmode=verify-full").err().expect("self-signed must not verify").to_string();
         assert!(err.to_lowercase().contains("certificate") || err.to_lowercase().contains("tls") || err.to_lowercase().contains("unknown"), "{err}");
+        // Neon's form: channel binding cannot be had, so the certificate is checked for it.
+        let neon = "?sslmode=require&channel_binding=require";
+        assert!(connect(&format!("{neon}&sslrootcert={ca}")).is_ok(), "channel binding asked for, and a good certificate");
+        assert!(connect(neon).is_err(), "channel binding asked for, and a certificate nobody vouches for");
         // A CA file that is not a certificate is a clear error, not a silent skip.
         let bogus = std::env::temp_dir().join("rhinoserve-not-a-cert.pem");
         std::fs::write(&bogus, "nothing here").unwrap();
