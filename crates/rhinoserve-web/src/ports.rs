@@ -59,6 +59,11 @@ impl PublicPorts {
         PortStatus::Failed(why.unwrap_or_else(|| "not listening".into()))
     }
 
+    /// Whether this port is open for this project, and not just saved in its settings.
+    pub fn is_open(&self, port: u16, project: i64) -> bool {
+        self.running().get(&port).is_some_and(|l| l.project == project)
+    }
+
     /// Ports currently open, for tests.
     pub fn open(&self) -> Vec<u16> {
         let mut ports: Vec<u16> = self.running().keys().copied().collect();
@@ -68,7 +73,7 @@ impl PublicPorts {
 }
 
 /// Close a listener and wait until its socket is really gone, so the port can be bound again
-/// straight away. Connections already being served finish on their own.
+/// straight away. Its open connections finish their request and close on their own.
 async fn stop(l: Listener) {
     l.task.abort();
     let _ = l.task.await;
@@ -92,17 +97,29 @@ fn start(state: &AppState, project: i64, addr: SocketAddr, socket: Arc<TcpListen
 ///
 /// New ports are opened before old ones are closed, and a project whose new port cannot be opened
 /// keeps the one it had.
+///
+/// This and [`change`] run in a task of their own, so they are finished even if whoever asked has
+/// closed the page: half a change could leave a wanted port closed, or a failed setting saved.
 pub async fn sync(state: &AppState) -> Vec<(i64, String)> {
-    let _one_at_a_time = state.public_ports.changing.lock().await;
-    sync_locked(state).await.unwrap_or_else(|e| {
-        tracing::error!("reading public ports: {e:#}");
-        Vec::new()
-    })
+    let state = state.clone();
+    let work = async move {
+        let _one_at_a_time = state.public_ports.changing.lock().await;
+        sync_locked(&state).await.unwrap_or_else(|e| {
+            tracing::error!("reading public ports: {e:#}");
+            Vec::new()
+        })
+    };
+    tokio::spawn(work).await.unwrap_or_default()
 }
 
 /// Give a project this public port, or none, and open or close it. If that fails the old setting
 /// is put back and its port stays open. The error says everything that went wrong.
 pub async fn change(state: &AppState, project: i64, wanted: Option<u16>) -> Result<(), String> {
+    let state = state.clone();
+    tokio::spawn(async move { change_now(&state, project, wanted).await }).await.unwrap_or_else(|e| Err(format!("the change was interrupted: {e}")))
+}
+
+async fn change_now(state: &AppState, project: i64, wanted: Option<u16>) -> Result<(), String> {
     let _one_at_a_time = state.public_ports.changing.lock().await;
     let before = state.db.get_project(project).map_err(|e| format!("{e:#}"))?.and_then(|p| p.public_port);
     state.db.set_public_port(project, wanted).map_err(|e| format!("{e:#}"))?;
@@ -191,7 +208,9 @@ async fn sync_locked(state: &AppState) -> anyhow::Result<Vec<(i64, String)>> {
 mod tests {
     use super::*;
     use crate::state::{closes, test_port, test_state};
+    use futures_util::FutureExt;
     use rhinoserve_proxy::Upstream;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn state_with_proxy() -> AppState {
@@ -346,6 +365,39 @@ mod tests {
         let errors = sync(&state).await;
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert_eq!((owner(one), owner(two)), (Some(b), Some(a)));
+    }
+
+    #[tokio::test]
+    async fn a_change_is_finished_even_if_whoever_asked_has_gone() {
+        let state = state_with_proxy().await;
+        let (a, b) = (state.db.create_project("a", "/r", "main").unwrap(), state.db.create_project("b", "/r", "main").unwrap());
+        let (one, two) = (test_port(), test_port());
+        change(&state, a, Some(one)).await.unwrap();
+        change(&state, b, Some(two)).await.unwrap();
+        state.db.set_public_port(a, None).unwrap();
+        state.db.set_public_port(b, Some(one)).unwrap();
+        state.db.set_public_port(a, Some(two)).unwrap();
+
+        // The browser is closed as soon as the work has begun.
+        assert!(sync(&state).now_or_never().is_none());
+        let owner = |port: u16| state.public_ports.running().get(&port).map(|l| l.project);
+        let swapped = async {
+            while (owner(one), owner(two)) != (Some(b), Some(a)) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), swapped).await.expect("the ports were left closed");
+
+        // The same for a setting that turns out not to work, while another port is being closed: the
+        // old one is put back.
+        let (_held, busy) = busy_port();
+        state.db.set_public_port(b, None).unwrap();
+        assert!(change(&state, a, Some(busy)).now_or_never().is_none());
+        tokio::task::yield_now().await; // it starts, and holds this lock until it is done
+        let _done = state.public_ports.changing.lock().await;
+        assert_eq!(state.db.get_project(a).unwrap().unwrap().public_port, Some(two));
+        assert!(state.public_ports.is_open(two, a) && !state.public_ports.is_open(two, b));
+        assert_eq!(state.public_ports.open(), vec![two]);
     }
 
     #[tokio::test]

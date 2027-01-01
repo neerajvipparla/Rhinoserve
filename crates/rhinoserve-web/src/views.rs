@@ -73,6 +73,8 @@ pub fn login(error: Option<&str>, no_users: bool) -> Markup {
 
 pub struct ProjectRow {
     pub project: Project,
+    /// Its fixed public port, if that is really open.
+    pub open_port: Option<u16>,
     pub current: Option<Deploy>,
     pub latest: Option<Deploy>,
     pub domains: Vec<String>,
@@ -174,7 +176,7 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
                                     td.num { @if let Some(ms) = r.totals.as_ref().and_then(|t| t.worst_p95_ms) { (fmt_ms(ms)) } @else { span.muted { "—" } } }
                                     td {
                                         @if r.current.as_ref().is_some_and(|d| d.status == status::LIVE) {
-                                            @match visitor_url(v.host, v.proxy_port, &r.domains, r.project.public_port) {
+                                            @match visitor_url(v.host, v.proxy_port, &r.domains, r.open_port) {
                                                 Some(url) => { a href=(url) { (url) } }
                                                 None => { span.muted { "no domain yet" } }
                                             }

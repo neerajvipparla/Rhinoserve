@@ -208,15 +208,8 @@ impl FromRequestParts<AppState> for ClientIp {
 
     async fn from_request_parts(parts: &mut Parts, _state: &AppState) -> Result<Self, Infallible> {
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
-        let forwarded = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next_back())
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.parse::<std::net::IpAddr>().is_ok());
-        let ip = match (peer, forwarded) {
-            (Some(p), Some(f)) if p.is_loopback() => f,
+        let ip = match (peer, rhinoserve_proxy::forwarded_for(&parts.headers)) {
+            (Some(p), Some(f)) if p.is_loopback() => f.to_string(),
             (Some(p), _) => p.to_string(),
             (None, _) => String::new(),
         };
@@ -376,6 +369,7 @@ async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, head
             previews: preview_counts.get(&project.id).copied().unwrap_or(0),
             last_check,
             totals: totals.remove(&format!("p:{}", project.id)),
+            open_port: project.public_port.filter(|port| state.public_ports.is_open(*port, project.id)),
             project,
         });
     }
@@ -1543,8 +1537,8 @@ mod tests {
         let state = crate::state::test_state();
         let ip = |peer: &str, xff: Option<&str>| {
             let mut b = HttpRequest::builder().uri("/");
-            if let Some(x) = xff {
-                b = b.header("x-forwarded-for", x);
+            for header in xff.iter().flat_map(|x| x.split('|')) {
+                b = b.header("x-forwarded-for", header);
             }
             let mut req = b.body(()).unwrap();
             req.extensions_mut().insert(ConnectInfo::<SocketAddr>(format!("{peer}:1234").parse().unwrap()));
@@ -1553,6 +1547,7 @@ mod tests {
             async move { ClientIp::from_request_parts(&mut parts, &state).await.unwrap().0 }
         };
         assert_eq!(ip("127.0.0.1", Some("203.0.113.9")).await, "203.0.113.9", "our own proxy is believed");
+        assert_eq!(ip("127.0.0.1", Some("1.2.3.4|5.6.7.8, 203.0.113.9")).await, "203.0.113.9", "a proxy may add a header of its own");
         assert_eq!(ip("198.51.100.4", Some("1.2.3.4")).await, "198.51.100.4", "a stranger's header is not");
         assert_eq!(ip("127.0.0.1", Some("not-an-ip")).await, "127.0.0.1");
         assert_eq!(ip("198.51.100.4", None).await, "198.51.100.4");
@@ -1827,6 +1822,13 @@ mod tests {
         let (page, list) = pages().await;
         assert!(page.contains("no domain is set and no public port is open") && !page.contains("Live at"), "{page}");
         assert!(list.contains("no domain yet"));
+
+        // A port that is saved but could not be opened leads nowhere.
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.db.set_public_port(id, Some(taken.local_addr().unwrap().port())).unwrap();
+        assert_eq!(crate::ports::sync(&state).await.len(), 1);
+        let (page, list) = pages().await;
+        assert!(!page.contains("Live at") && list.contains("no domain yet"), "{list}");
 
         let port = crate::state::test_port();
         crate::ports::change(&state, id, Some(port)).await.unwrap();
