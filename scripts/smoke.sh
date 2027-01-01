@@ -388,8 +388,8 @@ expect "a wrong secret is rejected with 401" "$(hook "$AID" push "$body" wrong-s
 expect "a missing signature header is rejected with 401" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H 'Content-Type: application/json' --data-binary "$body" "$BASE/hooks/github/$AID")" '*\[401\]'
 sig=$(printf '%s' "$body" | sign "$SECRET")
 expect "a valid signature over a different body is rejected" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H "X-Hub-Signature-256: $sig" -H 'Content-Type: application/json' --data-binary "${body}x" "$BASE/hooks/github/$AID")" '*\[401\]'
-expect "a project without a webhook secret is a 404" "$(hook "$SID" push "$body")" '*\[404\]'
-expect "an unknown project is a 404" "$(hook 99999 push "$body")" '*\[404\]'
+expect "a project without a webhook secret is refused just like a wrong signature" "$(hook "$SID" push "$body")" '*\[401\]'
+expect "and so is an unknown project" "$(hook 99999 push "$body")" '*\[401\]'
 expect "a form-encoded delivery gets a 415 telling you what to change" "$(curl -s -w ' [%{http_code}]' -H 'X-GitHub-Event: push' -H "X-Hub-Signature-256: $sig" -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$body" "$BASE/hooks/github/$AID")" '*application/json*\[415\]'
 expect "ping answers pong" "$(hook "$AID" ping '{"zen":"hi"}')" '*pong*\[200\]'
 expect "other events are ignored" "$(hook "$AID" issues '{"action":"opened"}')" '*ignored*\[200\]'
@@ -443,7 +443,7 @@ curl -s -b "$JAR" -o /dev/null --data-urlencode 'preview_env=PREVIEW_ONLY=from-p
 out=$(hook "$AID" push "$(push_body feature/x "$(head_of feature/x)")")
 expect "a push to a new branch creates a preview" "$out" '*auto-app-feature-x*"deploying"*\[202\]'
 XID=$(wait_project auto-app-feature-x) && pass "preview auto-app-feature-x is live" || fail "preview did not go live: $XID"
-expect "a preview has no webhook endpoint of its own (404)" "$(hook "$XID" push "$(push_body feature/x "$(head_of feature/x)")")" '*\[404\]'
+expect "a preview has no webhook endpoint of its own" "$(hook "$XID" push "$(push_body feature/x "$(head_of feature/x)")")" '*\[401\]'
 PX=feature-x-auto-app.pv.localhost
 via "$PX" / | has 'auto PREVIEW-x from-preview-env' && pass "the preview serves its own branch at $PX, with the preview variables" || fail "preview content wrong: $(via "$PX" /)"
 via auto.localhost / | has 'auto v4 -' && pass "production is unaffected by the preview" || fail "production changed"
