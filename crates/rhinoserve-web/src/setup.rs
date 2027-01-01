@@ -44,8 +44,8 @@ const CHECK_LIMIT: Duration = Duration::from_secs(10);
 
 /// What the owner said they saved. Nothing else can know.
 const KEY_SAVED: &str = "setup.key_saved";
-/// The domain that was tried, to fill in again if it did not work.
-const DOMAIN: &str = "setup.domain";
+/// What was tried for HTTPS (mode, domain, email), to fill in again if it did not work.
+const TRIED: &str = "setup.https";
 const DATABASE_URL: &str = "DATABASE_URL";
 
 /// What comes after the account.
@@ -244,7 +244,7 @@ pub async fn skip(State(state): State<AppState>, AuthUser(_): AuthUser, Form(f):
 /// Close the setup. What was skipped can still be done from the other pages.
 pub async fn finish(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp) -> Res {
     only_while_open!(state);
-    for key in [DOMAIN, KEY_SAVED, SETUP_STEP] {
+    for key in [TRIED, KEY_SAVED, SETUP_STEP] {
         state.db.delete_setting(key)?;
     }
     state.audit(&user.username, &ip, "setup.finish", "", "");
@@ -324,13 +324,18 @@ fn domain_step(state: &AppState, done: bool, job: &https::Progress) -> Result<Ma
             div.card-actions { (next_button(Step::Domain, true)) a.btn.ghost href="/https" { "Change it on the HTTPS page" } }
         }));
     }
-    let domain = state.db.get_setting(DOMAIN)?.unwrap_or_default();
+    let tried = state.db.get_setting(TRIED)?.unwrap_or_default();
+    let mut tried = tried.splitn(3, ' ');
+    let mut settings = https::Settings::load(&state.db);
+    settings.mode = tried.next().and_then(Mode::parse).unwrap_or(settings.mode);
+    let domain = tried.next().unwrap_or("");
+    settings.email = tried.next().filter(|e| !e.is_empty()).map(str::to_string).or(settings.email);
     let address = match domaincheck::own_public_address() {
         Some(ip) => format!("this server's address, {ip}"),
         None => "this server's public address, which your provider shows".into(),
     };
     let failed = match &job.last {
-        Some(Err(why)) => Some(format!("That did not work, and everything was put back as it was: {why}")),
+        Some(Err(why)) => Some(format!("That did not work: {why}")),
         _ => None,
     };
     Ok(markup! {
@@ -342,7 +347,7 @@ fn domain_step(state: &AppState, done: bool, job: &https::Progress) -> Result<Ma
                     input.input #sd type="text" name="domain" value=(domain) placeholder="dash.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="sdh" required;
                     p.help #sdh { "Before you go on, open your domain's DNS settings and add an A record for this name that points to " (address) "." }
                 }
-                (crate::https_ui::mode_fields(&https::Settings::load(&state.db)))
+                (crate::https_ui::mode_fields(&settings))
                 div.field { button.btn type="submit" { "Turn on HTTPS" } }
             }
             div.card-actions { (next_button(Step::Domain, false)) }
@@ -367,7 +372,8 @@ pub async fn domain(State(state): State<AppState>, AuthUser(user): AuthUser, Cli
     let domain = f.domain.trim();
     let started = match Mode::parse(&f.mode) {
         Some(mode) => {
-            state.db.set_setting(DOMAIN, &domain.chars().take(253).collect::<String>())?;
+            let typed = |text: &str| text.chars().filter(|c| !c.is_whitespace()).take(253).collect::<String>();
+            state.db.set_setting(TRIED, &format!("{} {} {}", mode.as_str(), typed(domain), typed(&f.email)))?;
             https::start_dashboard(&state, domain, mode, Some(f.email.trim().to_string()).filter(|e| !e.is_empty())).map(|()| mode)
         }
         None => Err("Choose how visitors reach this server.".into()),
@@ -385,12 +391,12 @@ pub async fn domain(State(state): State<AppState>, AuthUser(user): AuthUser, Cli
 // ---------- recovery key ----------
 
 fn key_step(done: bool, reveal: Option<&str>) -> Markup {
-    let about = "Passwords, tokens and variables are stored encrypted, with a key that is only on this server. If you lose the server, a backup of its database is readable only with this key.";
+    let about = "Your apps' variables, tokens and webhook secrets are stored encrypted, with a key that is only on this server. If you lose the server, a backup of the database gives them back only together with this key.";
     card(Some("Save your recovery key"), Some(about), markup! {
         @if let Some(key) = reveal {
             pre.log.secret { (key) }
             p.help { "Copy it into your password manager, or print it. Do not keep it only on this server. Anyone who has it and a copy of the database can read every secret." }
-            form method="post" action="/setup/key/saved" {
+            form method="post" action="/setup/key/saved" style="margin-top:16px" {
                 div.field { label.check { input type="checkbox" name="saved" value="yes" required; span { "I saved the recovery key somewhere else than on this server" } } }
                 div.field { button.btn type="submit" { "Go on" } }
             }
@@ -605,7 +611,7 @@ fn deploy_step(state: &AppState, headers: &HeaderMap, project: Option<&Project>,
                 div.card-actions { (finish("btn")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Open the project" } @if !key_saved { a.btn.ghost href="/setup?step=key" { "Save the recovery key" } } }
             }))
         } @else if !status::is_active(&d.status) {
-            (alert("destructive", &format!("The app {} is not running: {}", p.name, d.error.as_deref().unwrap_or("the deploy was stopped"))))
+            (views::failed(d.error.as_deref().unwrap_or("The deploy was stopped")))
             div.row { (button("Try again")) a.btn.outline href=(format!("/projects/{}", p.id)) { "Change its settings" } (finish("btn ghost")) }
         }
         section.card { div.card-header { (head("Build log")) } div.card-content { (log) } }

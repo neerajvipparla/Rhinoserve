@@ -268,6 +268,8 @@ pub struct ProjectPage<'a> {
     pub previews: &'a [PreviewRow],
     /// Where the Git host should send push events, e.g. `https://deploy.example.com/hooks/github/3`.
     pub hook_url: &'a str,
+    /// It only works on this machine.
+    pub hook_is_local: bool,
     pub poll_secs: Option<u64>,
     pub uptime: &'a UptimeView,
     pub resources: &'a ResourceView,
@@ -382,7 +384,7 @@ pub fn project(v: &ProjectPage) -> Markup {
 
             (card(Some("Domains"), Some("Hostnames the proxy serves for this project, one per line."), html! {
                 form method="post" action=(format!("/projects/{}/domains", p.id)) {
-                    textarea name="domains" spellcheck="false" placeholder="api.example.com" { (v.domains.join("\n")) }
+                    textarea name="domains" aria-label="Domains, one per line" spellcheck="false" placeholder="api.example.com" { (v.domains.join("\n")) }
                     @if v.proxy_port.is_none() {
                         p.help { "The proxy is off, so these do not work yet. Start Rhino Serve with " code { "--proxy-bind 0.0.0.0:80" } "." }
                     }
@@ -655,7 +657,8 @@ fn auto_deploy_section(v: &ProjectPage) -> Markup {
                     strong { "Webhook" }
                     p.help style="margin:2px 0 12px" { "In your repository: Settings → Webhooks → Add webhook." }
                     dl.kv {
-                        dt { "Payload URL" } dd { code #webhook-url { (v.hook_url) } }
+                        dt { "Payload URL" } dd { code #webhook-url { (v.hook_url) }
+                            @if v.hook_is_local { p.help { "Your Git host cannot reach this address. " a href="/https" { "Give this dashboard a domain" } " first, and the right address shows here." } } }
                         dt { "Content type" } dd { code { "application/json" } }
                         dt { "Secret" } dd { code #webhook-secret { (secret) } }
                         dt { "Events" } dd { "Just the push event" }
@@ -718,7 +721,7 @@ fn previews_section(v: &ProjectPage) -> Markup {
         }
         (card(Some("Deploy any branch"), Some("Build a branch as a preview on demand, whether or not previews are switched on."), html! {
             form method="post" action=(format!("/projects/{}/previews", p.id)) {
-                div.row { input.input #pb type="text" name="branch" placeholder="feature/login" style="flex:1;min-width:200px" required; button.btn type="submit" { "Deploy preview" } }
+                div.row { input.input #pb type="text" name="branch" aria-label="Branch to preview" placeholder="feature/login" style="flex:1;min-width:200px" required; button.btn type="submit" { "Deploy preview" } }
             }
         }))
     }
@@ -746,6 +749,11 @@ pub(crate) const LOG_JS: &str = r#"
 })();
 "#;
 
+/// A failed deploy's error, and where to look next.
+pub(crate) fn failed(error: &str) -> Markup {
+    alert("destructive", &format!("{} The log below shows what happened. Fix the cause, then deploy again.", ui::sentence(error)))
+}
+
 pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
     let src = format!("/projects/{}/deploys/{}/stream", p.id, d.id);
     page(&format!("Deploy #{}", d.id), Some(user), Nav::Projects, false, html! {
@@ -766,8 +774,8 @@ pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
                 a.btn.outline.sm href=(format!("/projects/{}/deploys/{}/app-log", p.id, d.id)) { "App output" }
             }
         }
-        @if let Some(e) = &d.error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
-        pre.log #log data-src=(src) {}
+        @if let Some(e) = &d.error { div style="margin-bottom:16px" { (failed(e)) } }
+        pre.log #log tabindex="0" aria-label="Build log" data-src=(src) {}
         script { (PreEscaped(LOG_JS)) }
     })
 }
@@ -789,7 +797,7 @@ pub fn app_logs(user: &str, p: &Project, d: &Deploy, choices: &[Deploy]) -> Mark
                 a.chip href=(format!("/projects/{}/logs?deploy={}", p.id, c.id)) aria-current=[(c.id == d.id).then_some("true")] { "#" (c.id) }
             }
         }
-        pre.log #log data-src=(src) {}
+        pre.log #log tabindex="0" aria-label="App output" data-src=(src) {}
         script { (PreEscaped(LOG_JS)) }
     })
 }

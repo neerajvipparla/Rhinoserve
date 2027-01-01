@@ -163,7 +163,7 @@ async fn the_domain_step_turns_https_on_and_a_failure_is_shown_with_what_was_typ
     for works in [true, false] {
         let state = test_state_with_host(Host::Fake(FakeHost { ports: (0, 8443), no_dns: (!works).into(), ..Default::default() }));
         let owner = owner_of(&state).await;
-        let res = owner.post("/setup/domain", "domain=dash.example.com&mode=letsencrypt&email=").await;
+        let res = owner.post("/setup/domain", "domain=dash.example.com&mode=cloudflare&email=me%40example.com").await;
         assert_eq!(location(&res), "/setup");
         let mut page = text(owner.get("/setup").await).await;
         for _ in 0..200 {
@@ -179,6 +179,7 @@ async fn the_domain_step_turns_https_on_and_a_failure_is_shown_with_what_was_typ
             assert_eq!(location(&owner.post("/setup/skip", "step=domain").await), "/setup");
         } else {
             assert!(page.contains("That did not work") && page.contains("dash.example.com does not") && page.contains("value=\"dash.example.com\""), "{page}");
+            assert!(page.contains("value=\"cloudflare\" checked") && page.contains("me@example.com"), "what was chosen is still there: {page}");
         }
     }
     let state = test_state();
@@ -299,6 +300,11 @@ async fn the_webhook_address_is_the_one_other_machines_can_use() {
         page.split("id=\"webhook-url\">").nth(1).expect("a webhook").split('<').next().unwrap().to_string()
     };
     assert_eq!(shown(owner.clone()).await, "http://box.example/hooks/github/1");
+    let unreachable = |client: Client| async move { text(client.get("/projects/1").await).await.contains("Your Git host cannot reach this address") };
+    assert!(!unreachable(owner.clone()).await);
+    let mut tunnel = owner.clone();
+    tunnel.headers[0].1 = "localhost:8080".into();
+    assert!(unreachable(tunnel).await);
     assert_eq!(shown(owner.clone().with("x-forwarded-proto", "https")).await, "https://box.example/hooks/github/1");
 
     // Given a name with HTTPS, that is the address, even for someone looking through a tunnel.
@@ -311,5 +317,6 @@ async fn the_webhook_address_is_the_one_other_machines_can_use() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     owner.headers[0].1 = "localhost:8080".into();
+    assert!(!unreachable(owner.clone()).await);
     assert_eq!(shown(owner).await, "https://dash.example.com/hooks/github/1");
 }

@@ -775,6 +775,7 @@ fn render_project_in(
         parent: parent.as_ref(),
         previews: &preview_rows,
         hook_url: &hook_url,
+        hook_is_local: is_local(&host_of(headers)) && hook_url.contains(headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost")),
         poll_secs: state.opts.poll_interval.map(|d| d.as_secs()),
         uptime: &uptime,
         resources: &resources,

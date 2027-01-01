@@ -221,7 +221,7 @@ pub fn status_badge(status: &str) -> Markup {
 
 /// A message as a sentence. Many of them are also printed after "error: " on the command line, so
 /// they start in lower case there. Something that is a name or an output is left as it is.
-fn sentence(text: &str) -> String {
+pub(crate) fn sentence(text: &str) -> String {
     let text = text.trim();
     let first = text.split(' ').next().unwrap_or("");
     let mut out = text.to_string();
