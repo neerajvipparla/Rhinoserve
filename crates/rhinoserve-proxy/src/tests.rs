@@ -6,9 +6,17 @@ use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// End this process if it is still here in five minutes. A broken limit makes a test wait for ever,
+/// and stopping `cargo test` does not always stop the tests.
+fn give_up_in_the_end() {
+    // SAFETY: only sets a timer. Nothing else here uses it, and its signal ends the process.
+    unsafe { libc::alarm(300) };
+}
+
 /// A tiny app: `/` says who it is, `/slow` takes 600ms, `/len` reports the body size, `/hdrs`
 /// echoes the forwarding headers it received.
 async fn spawn_app(name: &'static str) -> u16 {
+    give_up_in_the_end();
     let app = Router::new()
         .route("/", get(move || async move { format!("app {name}") }))
         .route(
@@ -79,6 +87,7 @@ async fn spawn_proxy(proxy: &Arc<Proxy>) -> SocketAddr {
 
 /// On `[::1]:0`, clients have another address than on `127.0.0.1:0`.
 async fn spawn_proxy_on(proxy: &Arc<Proxy>, bind: &str) -> SocketAddr {
+    give_up_in_the_end();
     let listener = TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(proxy.clone().serve(listener, std::future::pending()));

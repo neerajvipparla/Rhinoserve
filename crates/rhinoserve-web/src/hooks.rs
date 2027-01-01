@@ -244,6 +244,16 @@ mod tests {
         (Body::from_stream(stream), read)
     }
 
+    async fn until_free(slots: usize) {
+        for _ in 0..1_000 {
+            if READING.available_permits() == slots {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{} reading slots are free, not {slots}", READING.available_permits());
+    }
+
     #[tokio::test]
     async fn every_refusal_looks_the_same_and_an_empty_secret_accepts_nothing() {
         let _turn = SLOTS.lock().await;
@@ -324,9 +334,7 @@ mod tests {
 
         // One address can only have half of them, and waits for its own before it is refused.
         let mut slow = slow_ones("198.51.100.1");
-        while READING.available_permits() > BODIES / 2 {
-            tokio::task::yield_now().await;
-        }
+        until_free(BODIES / 2).await;
         let (body, read) = endless();
         let started = tokio::time::Instant::now();
         assert_eq!(post_from("198.51.100.1", &state, 1, Some(&signature), body).await.0, 503);
@@ -336,9 +344,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(100));
 
         slow.extend(slow_ones("198.51.100.2"));
-        while READING.available_permits() > 0 {
-            tokio::task::yield_now().await;
-        }
+        until_free(0).await;
         let (body, read) = endless();
         let (code, why) = post(&state, 1, Some(&signature), body).await;
         assert_eq!(code, 503, "{why}");
