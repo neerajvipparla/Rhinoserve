@@ -343,8 +343,11 @@ SH
 D=$(deploy "$W"); goes_live "$D"
 check "a build cannot have logind keep its user's processes running" stays_in
 tell "$D"
-REACHABLE=$(build_log "$W" "$D" | grep '^reachable: ' | grep -v -E '^reachable: /run/systemd/(journal|resolve)/' || true)
-check "the only sockets it can connect to are for logging and DNS" [ -z "$REACHABLE" ]
+# Besides logging and DNS: uuidd only hands out numbers. Names with an @ are not files and cannot be
+# hidden; iSCSI and multipath take orders from root only.
+HARMLESS='^reachable: (/run/systemd/(journal|resolve)/.*|/run/uuidd/request|@/org/kernel/linux/storage/multipathd|@ISCSIADM_ABSTRACT_NAMESPACE)$'
+REACHABLE=$(build_log "$W" "$D" | grep '^reachable: ' | grep -v -E "$HARMLESS" || true)
+check "it cannot connect to anything that does things for it ($REACHABLE)" [ -z "$REACHABLE" ]
 check "a build can look up names" has '.' <<<"$(build_log "$W" "$D" | grep '^dns: ' | cut -d' ' -f3-)"
 check "and so can an app" has '.' <<<"$(via ways-out /dns)"
 tidy
@@ -569,16 +572,17 @@ check "with its user" gone "sv-$Z"
 
 # What an unfinished deletion, or one by an older version, can leave behind.
 userdel "sv-$Z" 2>/dev/null || true; rm -rf "$DATA/projects/$Z"
-useradd --system --user-group --no-create-home --home-dir "$DATA/projects/$Z/home" --shell /usr/sbin/nologin "sv-$Z"
+useradd --system --user-group --no-create-home --home-dir "$DATA/projects/$Z/home" --shell /usr/sbin/nologin --comment left-over "sv-$Z"
 mkdir -p "$DATA/projects/$Z/home" "$DATA/projects/$Z/logs"; echo token >"$DATA/projects/$Z/home/.npmrc"; echo old >"$DATA/projects/$Z/logs/build-1.log"
 chown -R "sv-$Z:sv-$Z" "$DATA/projects/$Z/home"
 as_project "$Z" sleep 7777 & sleep 0.3
 N=$(create newcomer)
 check "(precondition) a new project gets the number of the one deleted last" [ "$N" = "$Z" ]
-check "it gets none of its files" no_files "$N"
-check "nor its user" gone "sv-$N"
+D=$(deploy "$N"); check "its first deploy goes live" went_live "$D"
+check "it gets none of its files" [ ! -e "$DATA/projects/$N/home/.npmrc" ]
+check "nor its logs" [ ! -e "$DATA/projects/$N/logs/build-1.log" ]
+check "nor its user" [ "$(getent passwd "sv-$N" | grep -c left-over)" = 0 ]
 check "nor its processes" no_process 'sleep 7777'
-D=$(deploy "$N"); check "and it works" went_live "$D"
 
 echo "a full disk"
 stop_server TERM

@@ -259,7 +259,8 @@ Where the code differs from, or narrows, the design above:
   takes its build turn *before* its project's lock, so a waiting one does not block a stop or rollback,
   and gives the turn back before the app is started. All build steps share one 30-minute deadline
   (`RHINOSERVE_BUILD_TIMEOUT_SECS`). A deploy is refused with under 256 MB of free disk. A build log over
-  10 MB keeps its first 5 and last 2 MB.
+  10 MB keeps its first 5 and last 2 MB. Build and app logs are kept for a project's newest 10 deploys,
+  its releases on disk and deploys still going; the rest are deleted after each deploy and at startup.
 - **Restart:** apps die with Rhino Serve in dev mode, so on startup Rhino Serve relaunches each project's
   live release from its stored plan on a fresh port. Deploys that were cloning, building or starting
   are failed with a message (whatever still runs for them is stopped first); queued ones run again.
@@ -297,7 +298,9 @@ Where the code differs from, or narrows, the design above:
   `rhinoserve.toml`; a per-client-IP token bucket per project, in memory, so it resets on restart.
   The key is always the IP; header-keyed limits are not built.
 - **Shutdown:** SIGTERM/Ctrl-C stops accepting, gives open connections 5s (SSE streams and
-  WebSockets would otherwise block forever), then ends any build and stops the apps (dev mode).
+  WebSockets would otherwise block forever), then stops the apps (dev mode). The queue closes and builds end when the signal arrives,
+  not after those 5s, or the end of one build would begin the next. If systemd says the machine is
+  shutting down, a build that ends is left to the next start to report.
 - **Systemd runner (`rhinoserve-run/src/systemd.rs`):**
   - One transient unit per release, `rhinoserve-<deploy-id>.service`, created with `systemd-run
     --collect`. Apps outlive rhinoserve: shutdown leaves them running and startup *adopts* a unit that
@@ -311,6 +314,12 @@ Where the code differs from, or narrows, the design above:
     task that waits for it does not stop it: cancel, shutdown and startup do that by name. Apps and
     builds are both made by `Unit` in `systemd.rs`, which sets the user, variables, log, memory limit
     and sandbox.
+  - Nothing outside the unit may run things for a project, or the unit would not hold it. Two ways did
+    (seen on Ubuntu 24.04): asking logind over D-Bus to let the user "linger", and logging in over SSH
+    with a key written to `~/.ssh`. Both start `user@<uid>.service`, which has no limits and runs
+    whatever is in `~/.config/systemd/user`. So units see neither `/run/dbus` nor the snapd sockets, and
+    of `/run/systemd` only `resolve` (DNS) and `journal`; and the account is expired, which PAM refuses.
+    `scripts/e2e/engine.sh` tries every socket a build can find.
   - One system user per project, `sv-<project id>`, created on first deploy and removed when the
     project is deleted. Builds and the app both run as it. Builds start from a cleared
     environment (`PATH`, `HOME`, `TMPDIR`, project variables). Toolchains must be on the system `PATH` (per-user installs such as nvm are
@@ -339,11 +348,15 @@ Where the code differs from, or narrows, the design above:
     a release is extracted and read while only root can enter its directory, and then handed to the
     project user from the inside out, top directory last, without following symlinks. Root does not
     walk or read it again: the user may have processes that swap a directory for a link meanwhile.
+  - Deleting a project ends every process of its user, deletes its files, removes the user and, last,
+    the database row, so a deletion that was cut short can be repeated. SQLite reuses the number of the
+    project deleted last, so a project's first deploy clears away anything already there under its number.
   - Filesystem: `umask 077` in non-dev mode; data root `0711`, `projects/<id>` `0711`, everything
     else private to root, database files forced to `0600`.
   - Known gaps: apps may bind `0.0.0.0` (the firewall that hides direct ports is part of
     `rhinoserve install`, milestone 6); the data directory must not contain whitespace and must not be
-    under `/tmp`, `/home` or `/run`; no per-app CPU limits yet.
+    under `/tmp`, `/home` or `/run`; no per-app CPU limits yet. A local mail server that runs commands
+    from `~/.forward` (Postfix does by default) would run a project's outside its unit.
 - **Auto-deploy (webhooks and polling):**
   - `POST /hooks/github/{project id}` accepts GitHub (and GitHub-compatible, e.g. Gitea) `push`
     events. The `X-Hub-Signature-256` HMAC-SHA256 is verified over the exact request bytes, in

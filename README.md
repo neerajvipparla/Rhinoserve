@@ -43,6 +43,9 @@ Builds run one at a time on the whole server, in the order they were asked for. 
 build with everything it started; deploys that were still queued run after the restart. A build may
 take 30 minutes.
 
+Logs are kept for the newest 10 deploys of a project and for every release still on disk. Older ones
+are deleted.
+
 ## Requirements
 
 | | |
@@ -256,7 +259,8 @@ both run as it, from a cleared environment, in a transient unit with `NoNewPrivi
 `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, kernel and cgroup
 protections, a syscall filter, `TasksMax`, and the cloud metadata address (`169.254.169.254`)
 blocked. Variables reach the app through a root-owned `0600` env file, never a command line.
-Repository files like `rhinoserve.toml` are read without following symlinks.
+Repository files like `rhinoserve.toml` are read without following symlinks. These users cannot log in, and
+cannot reach the system's D-Bus, so no other service runs anything for them outside the unit.
 
 **Memory.** A new project's app may use 512 MB; change that in the project's settings, or clear it
 there and set `app.memory` in `rhinoserve.toml` (the setting wins if both are set). An app that goes
