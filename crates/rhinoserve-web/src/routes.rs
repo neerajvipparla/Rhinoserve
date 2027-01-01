@@ -61,6 +61,9 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}/settings", post(save_settings))
         .route("/projects/{id}/doppler", post(save_doppler))
         .route("/projects/{id}/commands", post(save_commands))
+        .route("/projects/{id}/background", get(crate::background_ui::page_get).post(crate::background_ui::save))
+        .route("/projects/{id}/folders/delete", post(crate::background_ui::delete_folder))
+        .route("/projects/{id}/jobs/run", post(crate::background_ui::run_job))
         .route("/projects/{id}/public-port", post(save_public_port))
         .route("/projects/{id}/domains", post(save_domains))
         .route("/projects/{id}/auto-deploy", post(save_auto_deploy))
@@ -756,6 +759,7 @@ fn render_project_in(
         route_hours,
         note,
         public_port: state.public_ports.status(state, p.id),
+        background: crate::background_ui::summary_card(state, p),
     }))
 }
 
@@ -1176,6 +1180,40 @@ async fn delete_project(State(state): State<AppState>, AuthUser(user): AuthUser,
 #[derive(Deserialize)]
 struct LogQuery {
     deploy: Option<i64>,
+    /// Instead of the app's output, that of this worker of the release.
+    worker: Option<String>,
+    /// Or that of this run of a scheduled job.
+    run: Option<i64>,
+}
+
+/// A log that can be followed: whose it is, and where it is.
+pub struct LogOf {
+    pub deploy: rhinoserve_core::models::Deploy,
+    /// `None`: the app's.
+    pub title: Option<String>,
+    /// What to ask for to get the same of another release. `None` if there is no such thing.
+    pub query: Option<String>,
+    pub path: std::path::PathBuf,
+}
+
+/// Every name in a path comes from the database here, not from the request.
+fn log_of(state: &AppState, project: &Project, q: &LogQuery) -> Res<Option<LogOf>> {
+    if let Some(run) = q.run {
+        let Some(run) = state.db.get_job_run(run)?.filter(|r| r.project_id == project.id) else { return Ok(None) };
+        let Some(deploy) = state.db.get_deploy(run.deploy_id)? else { return Ok(None) };
+        let (path, title) = (crate::jobs::log_path(state, &run), Some(format!("Job {}, run {}", run.job, run.id)));
+        return Ok(Some(LogOf { deploy, title, query: None, path }));
+    }
+    let Some(deploy) = log_deploy(state, project, q.deploy)? else { return Ok(None) };
+    let Some(worker) = &q.worker else {
+        let path = state.paths.app_log(project.id, deploy.id);
+        return Ok(Some(LogOf { deploy, title: None, query: Some(String::new()), path }));
+    };
+    if !crate::background::of_release(&deploy)?.workers.contains_key(worker) {
+        return Ok(None);
+    }
+    let path = crate::background::worker_log(state, project.id, deploy.id, worker);
+    Ok(Some(LogOf { deploy, title: Some(format!("Worker {worker}")), query: Some(format!("&worker={worker}")), path }))
 }
 
 /// The release whose output to show: the one asked for, else the live one, else the newest.
@@ -1193,11 +1231,16 @@ fn log_deploy(state: &AppState, project: &Project, wanted: Option<i64>) -> Res<O
 
 async fn app_log_page(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<i64>, Query(q): Query<LogQuery>) -> Res {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
-    let Some(deploy) = log_deploy(&state, &p, q.deploy)? else {
-        return Ok(html(views::error_page(Some(&user.username), 404, "This project has no deploys yet, so there is no output to show.")));
+    let Some(log) = log_of(&state, &p, &q)? else {
+        let why = if q.worker.is_some() || q.run.is_some() { "There is no such log." } else { "This project has no deploys yet, so there is no output to show." };
+        return Ok(html(views::error_page(Some(&user.username), 404, why)));
+    };
+    let stream = match q.run {
+        Some(run) => format!("run={run}"),
+        None => format!("deploy={}{}", log.deploy.id, log.query.as_deref().unwrap_or_default()),
     };
     let choices = state.db.list_deploys(id, 30)?;
-    Ok(html(views::app_logs(&user.username, &p, &deploy, &choices)))
+    Ok(html(views::app_logs(&user.username, &p, &log, &stream, &choices)))
 }
 
 /// How often an open log stream checks that its session still exists.
@@ -1213,8 +1256,7 @@ async fn app_log_stream(
     headers: HeaderMap,
 ) -> Res<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
-    let deploy = log_deploy(&state, &p, q.deploy)?.ok_or(AppError::NotFound)?;
-    let path = state.paths.app_log(id, deploy.id);
+    let path = log_of(&state, &p, &q)?.ok_or(AppError::NotFound)?.path;
     let stream = async_stream::stream! {
         let mut log = Follower::new(&path, 16 * 1024);
         let mut checked = Instant::now();

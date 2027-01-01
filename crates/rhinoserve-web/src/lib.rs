@@ -5,6 +5,7 @@ pub mod alerts;
 #[cfg(test)]
 mod auth_tests;
 pub mod background;
+pub mod background_ui;
 pub mod caddy;
 pub mod charts;
 pub mod domaincheck;
