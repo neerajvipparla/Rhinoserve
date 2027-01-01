@@ -1,3 +1,4 @@
+mod client;
 mod install;
 mod owner;
 mod service;
@@ -22,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "rhinoserve", version, about = "Light, Docker-free deploys and a dashboard for your backends")]
+#[command(name = "rhinoserve", version, about = "Light, Docker-free deploys and a dashboard for your backends", after_help = "For AI agents: `rhinoserve help --agents`")]
 struct Cli {
     /// Where rhinoserve keeps its database, repos, releases and logs.
     /// Defaults to ./.rhinoserve with --dev, otherwise /srv/rhinoserve.
@@ -50,6 +51,10 @@ struct Cli {
     #[arg(long, global = true, env = "RHINOSERVE_SECRET_KEY_FILE")]
     secret_key_file: Option<PathBuf>,
 
+    /// For the commands that talk to a server (`login`, `deploy`, ...): print one JSON object.
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -69,6 +74,8 @@ enum DbCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Client(client::Command),
     /// Set up this server: run Rhino Serve as a service that starts by itself. Safe to run again.
     Install(install::Args),
     /// Update to the newest version, and go back by itself if that one does not start.
@@ -203,6 +210,21 @@ async fn main() -> Result<()> {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20)
     };
+    let arguments: Vec<_> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if arguments == ["help", "--agents"] {
+        print!("{}", client::AGENTS);
+        return Ok(());
+    }
+    // Refused before anything could repeat it in a message.
+    if arguments.iter().any(|a| client::has_token(a)) {
+        eprintln!("error: an API token was given as an argument, where other users of this computer can see it. Revoke it on the Account page, and send the new one on standard input: rhinoserve login <address> < token-file");
+        std::process::exit(2);
+    }
+    let cli = Cli::parse();
+    // The client needs no log, no data directory and no database.
+    if let Command::Client(command) = cli.command {
+        std::process::exit(client::run(command, cli.json).await);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -210,7 +232,6 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
     if let Command::CaddyConfig { dashboard, upstream, email, internal, http_port, https_port, cloudflare } = &cli.command {
         let options = rhinoserve_web::caddy::CaddyOptions {
             dashboard: dashboard.clone(),
@@ -282,7 +303,7 @@ async fn main() -> Result<()> {
     };
 
     match cli.command {
-        Command::Db { .. } => unreachable!("handled above"),
+        Command::Db { .. } | Command::Client(_) => unreachable!("handled above"),
         Command::Init { username, password_stdin } => init(&db, &username, password_stdin),
         Command::SetupLink { bind } => {
             let bind = match bind {

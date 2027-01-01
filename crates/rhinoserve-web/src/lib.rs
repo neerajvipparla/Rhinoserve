@@ -2,6 +2,9 @@
 
 pub mod account;
 pub mod alerts;
+pub mod api;
+#[cfg(test)]
+mod api_tests;
 #[cfg(test)]
 mod auth_tests;
 pub mod background;

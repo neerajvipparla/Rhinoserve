@@ -706,8 +706,8 @@ fn describe(plan: &Plan) -> String {
 }
 
 /// Delete what a project no longer needs: release directories beyond what rollback needs, and old
-/// logs. The live release is always kept (after a rollback it may not be the newest id), plus the
-/// newest others; logs are kept for those, the newest [`KEEP_LOGS`] deploys and any still going.
+/// logs. The live release is always kept (after a rollback it may not be the newest id), plus those
+/// that were live last; logs are kept for those, the newest [`KEEP_LOGS`] deploys and any still going.
 ///
 /// Needs the project's lock: a rollback could be starting one of the releases this deletes.
 async fn prune(state: &AppState, project_id: i64, _lock: &tokio::sync::MutexGuard<'_, ()>) {
@@ -725,7 +725,9 @@ fn prune_now(state: &AppState, project_id: i64) -> Result<()> {
     let Some(project) = state.db.find_project(project_id)? else {
         return Ok(());
     };
-    let runnable = state.db.runnable_deploys(project_id)?;
+    let mut runnable = state.db.runnable_deploys(project_id)?;
+    // The ones that were live last, as a rollback picks them: the newest may be the bad ones.
+    runnable.sort_by_key(|d| std::cmp::Reverse((d.finished_at, d.id)));
     // A job goes on in the release it was started in.
     let busy: HashSet<i64> = state.db.running_job_runs()?.iter().filter(|r| r.project_id == project_id).map(|r| r.deploy_id).collect();
     let mut others = runnable.iter().map(|d| d.id).filter(|id| Some(*id) != project.current_deploy_id && !busy.contains(id));
@@ -782,6 +784,55 @@ pub async fn stop_project(state: &AppState, project_id: i64) -> Result<()> {
     // that was open when it was stopped.
     state.db.resolve_alert("down", &format!("p:{project_id}"))?;
     rest.context("the app was stopped, but one of its workers or jobs may still be running")
+}
+
+/// Run the current release again, without building it: to start a stopped project, or to restart one
+/// that runs, for example after its variables changed. A release keeps its number and so its process
+/// can only run once: a restart stops the app first and is unavailable until it is healthy again. If it
+/// does not get healthy, the project is recorded as stopped. Returns false if there was nothing to do.
+pub async fn start(state: &AppState, project_id: i64, restart: bool) -> Result<bool> {
+    let lock = state.project_lock(project_id);
+    let _guard = lock.lock().await;
+    let project = state.db.get_project(project_id)?.context("project not found")?;
+    let current = project.current_deploy_id.context("nothing has been deployed yet. Deploy the project first")?;
+    let deploy = state.db.get_deploy(current)?.context("live deploy row is missing")?;
+    let running = deploy.status == status::LIVE;
+    if running && !restart {
+        return Ok(false);
+    }
+    if !running && deploy.status != status::STOPPED {
+        bail!("the current release cannot be started (it is {})", deploy.status);
+    }
+    // Everything that can be found wrong without stopping the app is looked at first.
+    let plan: Plan = serde_json::from_str(deploy.plan.as_deref().context("this release has no recorded plan")?)?;
+    if !state.paths.release_dir(project_id, current).is_dir() {
+        bail!("this release's files are missing. Deploy again");
+    }
+    let log = state.paths.build_log(project_id, current);
+    let env = runtime_env(state, &project, true, Some(&log)).await?;
+    append_log(&log, if running { "restart" } else { "start" });
+    if running {
+        if let Some(old) = state.proxy.set_upstream(project_id, None, None) {
+            old.wait_drained(DRAIN_TIMEOUT).await;
+        }
+        state.runner.stop(current, STOP_GRACE).await;
+    }
+    let result = async {
+        // Workers keep their environment until they are started again.
+        background::stop_workers(state, project_id).await?;
+        let port = start_and_gate(state, &project, current, &plan, env, Some(&log)).await?;
+        go_live(state, project_id, current, port, &plan, &log).await
+    }
+    .await;
+    if let Err(e) = &result {
+        append_log(&log, &format!("it did not start: {e:#}"));
+        state.runner.stop(current, STOP_GRACE).await;
+        state.runner.fit_memory(project_id).await;
+        if running {
+            record(current, || state.db.mark_stopped(current, Some(&format!("{e:#}")))).await?;
+        }
+    }
+    result.map(|()| true)
 }
 
 /// Stop the project's running release and remove everything it owns.

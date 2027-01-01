@@ -1231,17 +1231,26 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "rhinoserve-core",
  "rhinoserve-proxy",
  "rhinoserve-run",
  "rhinoserve-web",
  "rpassword",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]

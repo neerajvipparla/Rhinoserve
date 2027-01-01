@@ -99,6 +99,13 @@ pub fn router(state: AppState) -> Router {
         // It counts for itself, and never holds more than a piece in memory.
         .route("/api/v1/projects/{id}/upload", post(crate::uploads::upload).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/deploys/{id}", get(api_deploy))
+        .route("/api/v1/deploys/{id}/log", get(crate::api::build_log))
+        .route("/api/v1/projects/{id}/logs", get(crate::api::app_log))
+        .route("/api/v1/projects/{id}/env", get(crate::api::env_list).post(crate::api::env_change))
+        .route("/api/v1/projects/{id}/rollback", post(crate::api::rollback))
+        .route("/api/v1/projects/{id}/stop", post(crate::api::stop))
+        .route("/api/v1/projects/{id}/start", post(crate::api::start))
+        .route("/api/v1/projects/{id}/restart", post(crate::api::restart))
         .route("/projects/{id}/logs", get(app_log_page))
         .route("/projects/{id}/logs/stream", get(app_log_stream))
         .route("/static/app.css", get(app_css))
@@ -131,6 +138,8 @@ pub fn router(state: AppState) -> Router {
         .route("/audit", get(audit_page))
         .route("/api/v1/audit", get(api_audit))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
+        // Outside the guard, so that what it refuses under /api/ is JSON as well.
+        .layer(axum::middleware::from_fn(crate::api::json_errors))
         .with_state(state)
 }
 
@@ -150,9 +159,25 @@ impl<E: Into<anyhow::Error>> From<E> for AppError {
     }
 }
 
+impl AppError {
+    /// What went wrong, for the API. The dashboard shows a page that says it.
+    fn message(&self) -> String {
+        match self {
+            Self::NotFound => "there is nothing at this address. It may have been deleted".into(),
+            Self::TooManyRequests => "too many failed sign-ins. Try again in a few minutes".into(),
+            Self::Busy => "too many people are signing in right now. Try again in a few seconds".into(),
+            Self::Internal(e) => match e.downcast_ref() {
+                Some(SqlError::Unreadable(why)) => format!("something stored here is damaged: {why}"),
+                _ => "something went wrong. Try again. If it happens again, run journalctl -u rhinoserve on the server".into(),
+            },
+        }
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        match self {
+        let message = crate::api::Message(self.message());
+        let mut response = match self {
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
                 Html(views::error_page(None, 404, "There is nothing at this address. It may have been deleted.").into_string()),
@@ -178,15 +203,18 @@ impl IntoResponse for AppError {
                 // Names the secret and says what to do. Only people who are signed in, or have just
                 // given the right password, get to load one.
                 if let Some(SqlError::Unreadable(why)) = e.downcast_ref() {
-                    return html_status(StatusCode::INTERNAL_SERVER_ERROR, views::error_page(None, 500, &format!("Something stored here is damaged: {why}.")));
-                }
+                    html_status(StatusCode::INTERNAL_SERVER_ERROR, views::error_page(None, 500, &format!("Something stored here is damaged: {why}.")))
+                } else {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Html(views::error_page(None, 500, "Something went wrong. Try again. If it happens again, the reason is in the server's log: run journalctl -u rhinoserve on the server.").into_string()),
                 )
                     .into_response()
+                }
             }
-        }
+        };
+        response.extensions_mut().insert(message);
+        response
     }
 }
 
@@ -1211,12 +1239,12 @@ async fn delete_project(State(state): State<AppState>, AuthUser(user): AuthUser,
 }
 
 #[derive(Deserialize)]
-struct LogQuery {
-    deploy: Option<i64>,
+pub struct LogQuery {
+    pub(crate) deploy: Option<i64>,
     /// Instead of the app's output, that of this worker of the release.
-    worker: Option<String>,
+    pub(crate) worker: Option<String>,
     /// Or that of this run of a scheduled job.
-    run: Option<i64>,
+    pub(crate) run: Option<i64>,
 }
 
 /// A log that can be followed: whose it is, and where it is.
@@ -1230,7 +1258,7 @@ pub struct LogOf {
 }
 
 /// Every name in a path comes from the database here, not from the request.
-fn log_of(state: &AppState, project: &Project, q: &LogQuery) -> Res<Option<LogOf>> {
+pub(crate) fn log_of(state: &AppState, project: &Project, q: &LogQuery) -> Res<Option<LogOf>> {
     if let Some(run) = q.run {
         let Some(run) = state.db.get_job_run(run)?.filter(|r| r.project_id == project.id) else { return Ok(None) };
         let Some(deploy) = state.db.get_deploy(run.deploy_id)? else { return Ok(None) };
@@ -1746,7 +1774,7 @@ async fn deploy_stream(
 }
 
 /// What to show in place of a build log that was cleared out. Every deploy that ended had one.
-fn log_was_deleted(path: &FsPath, db: &rhinoserve_core::db::Db, deploy: i64) -> Option<String> {
+pub(crate) fn log_was_deleted(path: &FsPath, db: &rhinoserve_core::db::Db, deploy: i64) -> Option<String> {
     let ended = || db.get_deploy(deploy).ok().flatten().is_some_and(|d| status::is_terminal(&d.status));
     (!path.exists() && ended()).then(|| {
         format!("[rhinoserve] this log was deleted to save space: logs are kept for the newest {} deploys of a project\n", deploy::KEEP_LOGS)
@@ -1783,21 +1811,36 @@ async fn app_log(State(state): State<AppState>, _u: AuthUser, Path((id, did)): P
 
 // ---------- JSON API ----------
 
-async fn api_projects(State(state): State<AppState>, auth: ApiAuth) -> Res<Json<Vec<rhinoserve_core::models::Project>>> {
+/// A project as the API shows it: the stored fields, where it is served and how its release is doing.
+fn api_view(state: &AppState, project: &rhinoserve_core::models::Project, domains: Vec<String>) -> Res<serde_json::Value> {
+    let current = match project.current_deploy_id {
+        Some(id) => state.db.get_deploy(id)?,
+        None => None,
+    };
+    let mut view = serde_json::to_value(project)?;
+    view["domains"] = domains.into();
+    view["status"] = current.map(|d| d.status).into();
+    Ok(view)
+}
+
+async fn api_projects(State(state): State<AppState>, auth: ApiAuth) -> Res<Json<Vec<serde_json::Value>>> {
+    let mut domains = state.db.domains_by_project()?;
     let mut projects = state.db.list_projects()?;
     projects.retain(|p| auth.may_see(p));
-    Ok(Json(projects))
+    let views = projects.iter().map(|p| api_view(&state, p, domains.remove(&p.id).unwrap_or_default()));
+    Ok(Json(views.collect::<Res<_>>()?))
 }
 
 async fn api_project(State(state): State<AppState>, _auth: ApiAuth, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
     let project = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
     let deploys = state.db.list_deploys(id, 30)?;
-    Ok(Json(serde_json::json!({ "project": project, "deploys": deploys })))
+    let view = api_view(&state, &project, state.db.project_domains(id)?)?;
+    Ok(Json(serde_json::json!({ "project": view, "deploys": deploys })))
 }
 
 async fn api_trigger(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
     if !state.db.get_project(id)?.ok_or(AppError::NotFound)?.has_repo() {
-        return Ok((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": crate::sources::NO_REPO }))).into_response());
+        return Ok((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": crate::sources::NO_REPO, "code": "no_repository" }))).into_response());
     }
     let did = deploy::trigger(&state, id, "api").await?;
     state.audit(&auth.actor(), &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, api"));
