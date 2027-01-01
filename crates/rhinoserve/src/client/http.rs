@@ -214,7 +214,7 @@ pub fn read(url: &str, status: StatusCode, body: &[u8]) -> Result<Value, Fail> {
     let message = told.map_or_else(|| format!("{url} answered {status}. Check that the address is a Rhino Serve dashboard, and that it is running"), str::to_string);
     Err(match status.as_u16() {
         401 => Fail::auth(format!("{message}. Make a new token on the Account page, then run `rhinoserve login {url}`")),
-        403 => Fail::auth(message),
+        403 => Fail { exit: super::AUTH, code: code.unwrap_or("forbidden").to_string(), message },
         // A proxy in front, or a server that is starting or busy: worth another try.
         429 | 502..=504 => Fail { exit: super::UNREACHABLE, code: code.unwrap_or("unavailable").to_string(), message },
         _ if told.is_none() => Fail::unreachable(message),

@@ -124,3 +124,18 @@ async fn an_error_while_waiting_for_a_deploy_is_not_a_failed_deploy() {
     assert!(e.message.contains("something went wrong") && e.message.contains("Deploy 4 may still be going"), "{}", e.message);
     served.await.unwrap();
 }
+
+#[test]
+fn fit_shows_the_servers_words_for_a_new_app_and_every_project() {
+    let verdict = |fits: &str, advice: &[&str]| json!({ "fits": fits, "why": format!("because {fits}."), "advice": advice });
+    let answer = json!({
+        "new_app": verdict("tight", &[]),
+        "projects": [{ "name": "shop\u{1b}[2J", "deploy": verdict("no", &["Build it elsewhere"]) }],
+        "notes": ["All limits together are more than the server has."],
+    });
+    let text = fit(&answer);
+    let rows: Vec<_> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    assert_eq!(rows[0], "(a new app) tight because tight.");
+    assert!(rows[1].starts_with("shop") && rows[1].ends_with("no because no.") && !text.contains('\u{1b}'), "{text:?}");
+    assert_eq!(rows[2..], ["Build it elsewhere.", "All limits together are more than the server has."]);
+}

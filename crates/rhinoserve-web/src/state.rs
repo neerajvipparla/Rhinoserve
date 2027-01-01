@@ -73,6 +73,10 @@ pub struct Inner {
     /// HTTPS through a Caddy that rhinoserve installs and runs.
     pub https: crate::https::Https,
     pub(crate) jobs: crate::jobs::Jobs,
+    /// How big each project's folders were when they were last measured.
+    pub(crate) folders: crate::fit::Folders,
+    /// The most memory that each app and its builds used.
+    pub(crate) peaks: crate::fit::Peaks,
 }
 
 #[derive(Clone)]
@@ -120,6 +124,8 @@ impl AppState {
             proxy_ctl: Default::default(),
             https,
             jobs: Default::default(),
+            folders: Default::default(),
+            peaks: Default::default(),
         }))
     }
 

@@ -112,6 +112,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/proxy/stats", get(api_proxy_stats))
         .route("/system", get(system_page))
         .route("/api/v1/system/metrics", get(api_system_metrics))
+        .route("/api/v1/server", get(crate::fit::api))
         .route("/api/v1/projects/{id}/metrics", get(api_project_metrics))
         .route("/api/v1/projects/{id}/routes", get(api_project_routes))
         .route("/alerts", get(alerts_page))
@@ -627,12 +628,13 @@ async fn dashboard(State(state): State<AppState>, AuthUser(user): AuthUser, head
         traffic: &traffic,
         window: (since, util::now()),
         gap_secs: chart_gap(&state),
+        room: crate::fit::tile(&state),
     })))
 }
 
 async fn new_project_page(State(state): State<AppState>, AuthUser(user): AuthUser) -> Res {
     let repos = local_repos(&state).await;
-    Ok(html(views::new_project(&user.username, None, "", "", "main", &repos)))
+    Ok(html(views::new_project(&user.username, None, "", "", "main", &repos, crate::fit::for_new_app(&state))))
 }
 
 /// Most folders offered on the new-project form.
@@ -691,7 +693,7 @@ async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser,
             let repo = safe_to_repeat(repo);
             Ok(html_status(
                 StatusCode::BAD_REQUEST,
-                views::new_project(&user.username, Some(&msg), name, repo, branch, &local_repos(&state).await),
+                views::new_project(&user.username, Some(&msg), name, repo, branch, &local_repos(&state).await, crate::fit::for_new_app(&state)),
             ))
         }
         Ok(id) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
@@ -834,6 +836,8 @@ pub(crate) fn render_project_in(
         note,
         public_port: state.public_ports.status(state, p.id),
         background: crate::background_ui::summary_card(state, p),
+        // Not while a deploy runs: the numbers then include that deploy.
+        room: if deploys.iter().any(|d| status::is_active(&d.status)) { maud::html! {} } else { crate::fit::for_project(state, p.id) },
     }))
 }
 
@@ -1399,6 +1403,7 @@ async fn system_page(State(state): State<AppState>, AuthUser(user): AuthUser) ->
         firing: &firing,
         unrouted: state.proxy.unrouted(),
         database: &state.db.describe(),
+        room: crate::fit::system_card(&state),
     })))
 }
 

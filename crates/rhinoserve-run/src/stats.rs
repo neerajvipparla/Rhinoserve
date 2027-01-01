@@ -76,6 +76,49 @@ pub fn parse_total_memory_mb(text: &str) -> Option<u32> {
     u32::try_from(kb / 1024).ok()
 }
 
+/// The machine's memory in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MachineMemory {
+    pub total: u64,
+    /// What programs can still get without swapping, as the kernel sees it: files it only keeps in
+    /// memory to be faster count as free.
+    pub available: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+}
+
+pub fn parse_machine_memory(text: &str) -> Option<MachineMemory> {
+    let bytes = |key: &str| -> Option<u64> {
+        let kb: u64 = text.lines().find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse().ok())?;
+        Some(kb * 1024)
+    };
+    Some(MachineMemory {
+        total: bytes("MemTotal:")?,
+        available: bytes("MemAvailable:")?,
+        swap_total: bytes("SwapTotal:").unwrap_or(0),
+        swap_free: bytes("SwapFree:").unwrap_or(0),
+    })
+}
+
+/// What a cgroup's processes need, in bytes: with what is in swap, and without files that the kernel
+/// only keeps in memory to be faster. Those it gives up before anything runs out of memory, so
+/// `memory.current` alone makes an app that reads or writes files look far bigger than it is.
+pub fn cgroup_memory(dir: &std::path::Path) -> Option<u64> {
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let number = |file: &str| read(file)?.trim().parse::<u64>().ok();
+    Some(needed_memory(number("memory.current")?, number("memory.swap.current").unwrap_or(0), &read("memory.stat")?))
+}
+
+fn needed_memory(current: u64, swap: u64, stat: &str) -> u64 {
+    let given_up: u64 = stat
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(key, _)| matches!(*key, "active_file" | "inactive_file" | "slab_reclaimable"))
+        .filter_map(|(_, n)| n.trim().parse::<u64>().ok())
+        .sum();
+    current.saturating_sub(given_up) + swap
+}
+
 /// The machine as a whole.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HostSample {
@@ -119,6 +162,13 @@ pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
     let st = statvfs(path)?;
     #[allow(clippy::unnecessary_cast)] // the field widths differ between Linux and macOS
     Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+/// The size of the disk holding `path`, and what is free on it as in [`disk_free_bytes`].
+pub fn disk_bytes(path: &std::path::Path) -> Option<(u64, u64)> {
+    let st = statvfs(path)?;
+    #[allow(clippy::unnecessary_cast)] // the field widths differ between Linux and macOS
+    Some(((st.f_blocks as u64).saturating_mul(st.f_frsize as u64), disk_free_bytes(path)?))
 }
 
 fn disk_used_pct(path: &std::path::Path) -> Option<f64> {
@@ -215,6 +265,20 @@ mod tests {
         assert_eq!(parse_meminfo(""), None);
         assert_eq!(parse_total_memory_mb("MemFree: 5 kB\nMemTotal:        2014204 kB\n"), Some(1966));
         assert_eq!(parse_total_memory_mb(""), None);
+    }
+
+    #[test]
+    fn files_kept_in_memory_do_not_count_as_needed_and_swap_does() {
+        let text = "MemTotal: 1000000 kB\nMemFree: 50000 kB\nMemAvailable: 400000 kB\nSwapTotal: 2097148 kB\nSwapFree: 2000000 kB\n";
+        let m = parse_machine_memory(text).unwrap();
+        assert_eq!((m.total, m.available, m.swap_total, m.swap_free), (1_024_000_000, 409_600_000, 2_147_479_552, 2_048_000_000));
+        assert_eq!(parse_machine_memory("MemTotal: 1 kB\n"), None, "no MemAvailable: unknown, not zero");
+
+        let stat = "anon 100\nfile 700\nshmem 50\ninactive_file 400\nactive_file 250\nslab_reclaimable 30\nslab 40\n";
+        assert_eq!(needed_memory(900, 60, stat), 280, "without 680 of files, with 60 of swap");
+        assert_eq!(needed_memory(100, 0, stat), 0, "the files are read a moment later than the sum, and may be more by then");
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(cgroup_memory(dir.path()), None, "a unit that is gone is unknown, not zero");
     }
 
     #[test]

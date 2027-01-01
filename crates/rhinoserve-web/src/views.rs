@@ -108,6 +108,8 @@ pub struct DashboardPage<'a> {
     pub traffic: &'a [(i64, f64, f64)],
     pub window: (i64, i64),
     pub gap_secs: i64,
+    /// Whether another app fits.
+    pub room: Markup,
 }
 
 pub fn dashboard(v: &DashboardPage) -> Markup {
@@ -138,6 +140,7 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
                 (stat("Apps up", &format!("{}/{}", s.apps_up, s.apps_total),
                     Some(&if s.apps_down > 0 { format!("{} not responding", s.apps_down) } else { "all responding".to_string() }),
                     if s.apps_down > 0 { "bad" } else if s.apps_total > 0 { "good" } else { "" }))
+                (v.room)
             }
             @if !total_rpm.is_empty() {
                 (card(Some("Traffic"), Some("Requests per minute across every project, last 24 hours"), html! {
@@ -205,11 +208,12 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
 
 // ---------- new project ----------
 
-pub fn new_project(user: &str, error: Option<&str>, name: &str, repo: &str, branch: &str, local_repos: &[String]) -> Markup {
+pub fn new_project(user: &str, error: Option<&str>, name: &str, repo: &str, branch: &str, local_repos: &[String], room: Markup) -> Markup {
     page("New project", Some(user), Nav::Projects, false, html! {
         a.crumb href="/" { (icon("back")) "Projects" }
         (page_head("New project", Some("One app, built from a Git repository or uploaded as a finished build."), html! {}))
         @if let Some(e) = error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
+        (room)
         form method="post" action="/projects" style="max-width:640px" {
             (card(None, None, html! {
                 div.field { label for="n" { "Name" } input.input #n type="text" name="name" value=(name) placeholder="my-api" required; p.help { "Lowercase letters, digits and dashes." } }
@@ -299,6 +303,8 @@ pub struct ProjectPage<'a> {
     pub public_port: crate::ports::PortStatus,
     /// The card about workers, jobs and kept folders.
     pub background: Markup,
+    /// Whether the next deploy fits.
+    pub room: Markup,
 }
 
 pub fn project(v: &ProjectPage) -> Markup {
@@ -368,6 +374,7 @@ pub fn project(v: &ProjectPage) -> Markup {
                     @for url in other_urls { span { "Also at " (ext_link(&url)) } }
                 }
             }
+            (v.room)
             (stats_row(v))
             (traffic_card(v))
             (routes_card(v))
@@ -586,7 +593,7 @@ fn traffic_card(v: &ProjectPage) -> Markup {
     let any = !(r.rpm.is_empty() && r.cpu.is_empty() && r.mem_mb.is_empty());
     html! {
         @if any {
-            (card(Some("Resources"), Some("Last 24 hours. Requests are counted by the proxy; CPU and memory are the app's own."), html! {
+            (card(Some("Resources"), Some("Last 24 hours. Requests are counted by the proxy. CPU is the app's own; memory is that of the app, its workers and its jobs."), html! {
                 div.charts {
                     (charts::chart_multi("Requests", "/min", &[
                         Series { label: "requests", color: "var(--chart-1)", points: &r.rpm },
@@ -943,6 +950,8 @@ pub struct SystemPage<'a> {
     /// Where rhinoserve's own data lives, e.g. `SQLite /srv/rhinoserve/rhinoserve.db` or
     /// `PostgreSQL db.xyz.supabase.co:5432/postgres` (never a password).
     pub database: &'a str,
+    /// What needs how much of it, and what is left.
+    pub room: Markup,
 }
 
 pub fn system(v: &SystemPage) -> Markup {
@@ -959,6 +968,7 @@ pub fn system(v: &SystemPage) -> Markup {
                 (stat("Unrouted requests", &fmt_count(v.unrouted as i64), Some("unknown host, since start"), ""))
                 (stat("Database", v.database.split_once(' ').map_or(v.database, |(kind, _)| kind), Some(v.database.split_once(' ').map_or("", |(_, rest)| rest)), ""))
             }
+            (v.room)
             (card(Some("Machine"), Some("Disk and memory are percent used; CPU load is the one-minute load average as a percent of the CPU count."), html! {
                 div.charts {
                     (charts::chart("CPU load", "%", &v.load, v.window, v.gap_secs, 100.0, None))

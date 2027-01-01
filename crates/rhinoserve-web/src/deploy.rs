@@ -29,7 +29,7 @@ fn build_timeout() -> Duration {
 }
 /// A deploy is not started with less free disk space than this: it would fail half way with errors
 /// that do not say why, and the database and the live apps need to write too.
-const MIN_FREE_MB: u64 = 256;
+pub(crate) const MIN_FREE_MB: u64 = 256;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
 const HEALTH_PASSES: u32 = 3;
 const STOP_GRACE: Duration = Duration::from_secs(15);
@@ -354,9 +354,14 @@ fn node_heap_mb(env: &[(String, String)], build_memory_mb: Option<u32>) -> Optio
     build_memory_mb.filter(|_| !theirs).map(|mb| (u64::from(mb) * 3 / 4) as u32)
 }
 
+/// How Node.js ends when its heap is full, directly or through a shell (128 + the signal).
+fn node_heap_full(end: StepEnd, node_heap_mb: Option<u32>) -> bool {
+    const SIGABRT: i32 = 6;
+    node_heap_mb.is_some() && matches!(end, StepEnd::Killed(SIGABRT) | StepEnd::Exited(134))
+}
+
 /// Why a build step failed, in words. `None` if it did not.
 fn build_problem(step: &str, end: StepEnd, memory_mb: Option<u32>, node_heap_mb: Option<u32>) -> Option<String> {
-    const SIGABRT: i32 = 6;
     let more_memory = "To give builds more, start Rhino Serve with a higher --build-memory-mb, \
                        or build the project somewhere else, such as in GitHub Actions, and deploy the result";
     Some(match (end, memory_mb) {
@@ -370,8 +375,7 @@ fn build_problem(step: &str, end: StepEnd, memory_mb: Option<u32>, node_heap_mb:
         (StepEnd::OutOfMemory, None) => format!(
             "`{step}` ran out of memory: the whole server had none left. Stop something else that runs on it, or build the project somewhere else, such as in GitHub Actions, and deploy the result"
         ),
-        // How Node.js ends when its heap is full, directly or through a shell (128 + the signal).
-        (StepEnd::Killed(SIGABRT) | StepEnd::Exited(134), Some(mb)) if node_heap_mb.is_some() => format!(
+        (_, Some(mb)) if node_heap_full(end, node_heap_mb) => format!(
             "`{step}` crashed (exit code 134). If it runs Node.js, it most likely ran out of memory: Node.js may use {} MB of the {mb} MB a build has on this server. {more_memory}",
             node_heap_mb.unwrap_or_default()
         ),
@@ -391,6 +395,10 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     check_disk(state)?;
     // Fetched before anything is cloned or built, so a Doppler problem stops the deploy early.
     let env = runtime_env(state, &project, false, Some(log)).await?;
+
+    if let Some(warning) = crate::fit::log_warning(state, &project) {
+        append_log(log, &warning);
+    }
 
     // ---- clone / fetch ----
     db.set_deploy_status(deploy_id, status::CLONING)?;
@@ -468,6 +476,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     }
     check_disk(state)?; // the clone may have taken what was left
     let deadline = Instant::now() + build_timeout();
+    let mut build_peak = 0;
     for (i, step) in plan.install.iter().chain(plan.build.iter()).enumerate() {
         append_log(log, &format!("$ {step}"));
         let end = state.runner.run_build_step(BuildStep {
@@ -480,7 +489,10 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
             log: log.to_path_buf(),
             timeout: deadline.saturating_duration_since(Instant::now()),
         });
-        let end = crate::logs::capped(log, end).await.map_err(|e| anyhow!("`{step}`: {e:#}"))?;
+        let end = crate::fit::watch_build(state, deploy_id, &mut build_peak, crate::logs::capped(log, end)).await.map_err(|e| anyhow!("`{step}`: {e:#}"))?;
+        if end == StepEnd::OutOfMemory || node_heap_full(end, node_heap_mb) {
+            crate::fit::record_build(state, project_id, build_peak, true);
+        }
         if let Some(problem) = build_problem(step, end, memory_mb, node_heap_mb) {
             if let Some(hint) = crate::tools::hint(state, &tools, step) {
                 append_log(log, hint);
@@ -489,6 +501,10 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         }
     }
     drop(turn);
+    // Also if there is nothing to build any more: that is one way out of a build that had too little memory.
+    if !uploaded || plan.install.is_some() || !plan.build.is_empty() {
+        crate::fit::record_build(state, project_id, build_peak, false);
+    }
     kept::check(state, project_id, &release, &stored.background.keep)?;
 
     // ---- start next to the old release, gate on health, then swap ----
@@ -872,6 +888,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     state.db.delete_project(project_id)?;
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
+    crate::fit::forget_builds(state, project_id);
     state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).remove(&project_id);
     crate::tools::prune(state).await;
     // The project is gone either way; someone has to know that not everything of it is.
@@ -1459,6 +1476,10 @@ pub(crate) mod tests {
         pub apps_are_fine: std::sync::Mutex<bool>,
         /// Projects whose memory limit was worked out again.
         pub fitted: std::sync::Mutex<Vec<i64>>,
+        pub machine: std::sync::Mutex<Option<rhinoserve_run::MachineMemory>>,
+        /// What a project, and a build, needs.
+        pub project: std::sync::Mutex<Option<rhinoserve_run::ProjectMemory>>,
+        pub build: std::sync::Mutex<Option<u64>>,
     }
 
     #[async_trait::async_trait]
@@ -1519,6 +1540,18 @@ pub(crate) mod tests {
         }
         fn build_memory_mb(&self) -> Option<u32> {
             Some(1000)
+        }
+        fn machine_memory(&self) -> Option<rhinoserve_run::MachineMemory> {
+            *self.machine.lock().unwrap()
+        }
+        fn project_memory(&self, _: i64) -> Option<rhinoserve_run::ProjectMemory> {
+            *self.project.lock().unwrap()
+        }
+        fn build_memory(&self, _: i64) -> Option<u64> {
+            *self.build.lock().unwrap()
+        }
+        async fn stats(&self, _: i64) -> Option<rhinoserve_run::InstanceStats> {
+            self.project.lock().unwrap().map(|_| rhinoserve_run::InstanceStats { cpu_percent: None, mem_bytes: 1 })
         }
         async fn ran_out_of_memory(&self, _: i64) -> bool {
             true

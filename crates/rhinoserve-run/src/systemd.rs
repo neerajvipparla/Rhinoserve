@@ -866,7 +866,7 @@ impl Runner for SystemdRunner {
                 dir
             }
         };
-        let mem_bytes: u64 = std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse().ok()?;
+        let mem_bytes = crate::stats::cgroup_memory(&dir)?;
         let usec = crate::stats::parse_cpu_stat(&std::fs::read_to_string(dir.join("cpu.stat")).ok()?)?;
         let now = std::time::Instant::now();
         let previous = self.last_cpu.lock().unwrap().insert(instance, (now, usec));
@@ -1012,6 +1012,16 @@ impl Runner for SystemdRunner {
         self.build_memory_mb
     }
 
+    fn project_memory(&self, project: i64) -> Option<crate::ProjectMemory> {
+        // Where systemd puts a slice follows from its name, so nobody has to be asked.
+        slice_memory(&Path::new("/sys/fs/cgroup/rhinoserve.slice").join(slice_name(project)))
+    }
+
+    fn build_memory(&self, deploy: i64) -> Option<u64> {
+        // Builds name no slice, and systemd then puts them here.
+        crate::stats::cgroup_memory(&Path::new("/sys/fs/cgroup/system.slice").join(format!("{}.service", build_unit_name(deploy))))
+    }
+
     async fn ran_out_of_memory(&self, instance: i64) -> bool {
         let unit = format!("{}.service", unit_name(instance));
         ctl("systemctl", &["show", "-p", "Result", "--value", &unit])
@@ -1116,6 +1126,16 @@ impl Runner for SystemdRunner {
     }
 }
 
+fn slice_memory(dir: &Path) -> Option<crate::ProjectMemory> {
+    let units: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let is = |unit: &str, kinds: &[&str]| kinds.iter().any(|kind| unit.starts_with(&format!("rhinoserve-{kind}-")));
+    Some(crate::ProjectMemory {
+        bytes: crate::stats::cgroup_memory(dir)?,
+        background: units.iter().filter(|u| is(u, &["worker", "job"])).filter_map(|u| crate::stats::cgroup_memory(&dir.join(u))).sum(),
+        deploying: parse_unit_list(&units.join("\n")).len() > 1 || units.iter().any(|u| is(u, &["build"])),
+    })
+}
+
 /// The app instances in a listing of `rhinoserve-*` units. Builds and the Caddy service have no number
 /// right after `rhinoserve-` and are left out.
 fn parse_unit_list(text: &str) -> Vec<i64> {
@@ -1131,6 +1151,28 @@ fn parse_unit_list(text: &str) -> Vec<i64> {
 mod tests {
     use super::*;
     use crate::alloc_port;
+
+    #[test]
+    fn a_project_is_its_app_workers_and_jobs_and_a_deploy_is_noticed() {
+        let slice = tempfile::tempdir().unwrap();
+        let unit = |name: &str, bytes: u64| {
+            let dir = slice.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("memory.current"), bytes.to_string()).unwrap();
+            std::fs::write(dir.join("memory.stat"), "active_file 1\n").unwrap();
+        };
+        let seen = || slice_memory(slice.path()).unwrap();
+        unit("", 1001);
+        unit("rhinoserve-42.service", 101);
+        unit("rhinoserve-worker-7-42-queue.service", 301);
+        unit("rhinoserve-job-7-3-nightly.service", 51);
+        assert_eq!(seen(), crate::ProjectMemory { bytes: 1000, background: 350, deploying: false });
+        unit("rhinoserve-build-43.service", 201);
+        assert_eq!(seen(), crate::ProjectMemory { bytes: 1000, background: 350, deploying: true }, "the command before a deploy");
+        std::fs::remove_dir_all(slice.path().join("rhinoserve-build-43.service")).unwrap();
+        unit("rhinoserve-43.service", 101);
+        assert!(seen().deploying, "two releases");
+    }
 
     fn spec(kind: RunKind) -> StartSpec {
         StartSpec {

@@ -14,6 +14,7 @@ pub mod charts;
 pub mod domaincheck;
 pub mod deploy;
 pub mod doppler;
+pub mod fit;
 pub mod hooks;
 pub mod https;
 pub mod https_ui;
@@ -94,6 +95,7 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
     }
     tokio::spawn(monitor::run(state.clone(), stop_rx.clone()));
     tokio::spawn(jobs::run(state.clone(), stop_rx.clone()));
+    tokio::spawn(fit::run(state.clone(), stop_rx.clone()));
     if let Some(interval) = state.opts.check_interval {
         tokio::spawn(monitor::run_checks(state.clone(), interval, stop_rx.clone()));
     }

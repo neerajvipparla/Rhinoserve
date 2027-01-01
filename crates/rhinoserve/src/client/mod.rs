@@ -85,6 +85,9 @@ pub enum Command {
     Logout,
     /// List the projects this token can see.
     Projects,
+    /// Will it fit? Whether the server has room for another app, and for each project's next deploy.
+    /// Needs a token for everything, because the answer is about the whole server.
+    Fit,
     /// Show a project: where it runs and its latest deploys.
     Status {
         /// Its name. Without it, the project that deploys this Git repository.
@@ -274,6 +277,11 @@ async fn execute(command: Command, json: bool) -> Result<(), Fail> {
             Ok(())
         }
         Command::Projects => projects(&mut server()?, json).await,
+        Command::Fit => {
+            let answer = server()?.get("/api/v1/server").await?;
+            if json { print_json(&answer) } else { print(&fit(&answer)) };
+            Ok(())
+        }
         Command::Status { project } => status(&mut server()?, project, json).await,
         Command::Deploy { project, upload, with_env_files, wait, timeout } => {
             let mut server = server()?;
@@ -424,6 +432,18 @@ async fn projects(server: &mut Server, json: bool) -> Result<(), Fail> {
         print(&format!("{:<24} {:<10} {}\n", line(&p.name), line(p.view["status"].as_str().unwrap_or("-")), line(&domains.join(" "))));
     }
     Ok(())
+}
+
+/// The server's answer to "will it fit?". It finds the words, so that they are the same everywhere.
+fn fit(answer: &Value) -> String {
+    let verdict = |name: &str, v: &Value| {
+        let text = |v: &Value| line(v.as_str().unwrap_or(""));
+        let advice = v["advice"].as_array().into_iter().flatten().map(|a| format!("    {}.\n", text(a)));
+        format!("{:<24} {:<8} {}\n{}", line(name), text(&v["fits"]), text(&v["why"]), advice.collect::<String>())
+    };
+    let projects = answer["projects"].as_array().into_iter().flatten().map(|p| verdict(p["name"].as_str().unwrap_or(""), &p["deploy"]));
+    let notes = answer["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|n| format!("{}\n", line(n)));
+    std::iter::once(verdict("(a new app)", &answer["new_app"])).chain(projects).chain(notes).collect()
 }
 
 fn one_deploy(d: &Value) -> String {

@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use dev::DevRunner;
-pub use stats::{HostSample, InstanceStats};
+pub use stats::{HostSample, InstanceStats, MachineMemory};
 pub use systemd::SystemdRunner;
 
 /// Everything needed to start one instance of a release.
@@ -77,6 +77,16 @@ pub struct ProcessSpec {
     pub memory_mb: Option<u32>,
     /// How long a job may take. `None` for a worker, which is started again whenever it ends.
     pub timeout: Option<Duration>,
+}
+
+/// See [`Runner::project_memory`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectMemory {
+    pub bytes: u64,
+    /// What of it the workers and jobs need. Unlike the app, they never run twice during a deploy.
+    pub background: u64,
+    /// Two releases run, or the command before a deploy: for a moment that is more than it needs.
+    pub deploying: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,6 +279,21 @@ pub trait Runner: Send + Sync {
     /// The most memory a build may use. `None` means no limit is enforced.
     fn build_memory_mb(&self) -> Option<u32> {
         None
+    }
+
+    /// What a project's app, workers and jobs need together right now. `None`: cannot be measured.
+    fn project_memory(&self, _project: i64) -> Option<ProjectMemory> {
+        None
+    }
+
+    /// What the running build step of a deploy needs right now.
+    fn build_memory(&self, _deploy: i64) -> Option<u64> {
+        None
+    }
+
+    /// The memory of the whole machine.
+    fn machine_memory(&self) -> Option<MachineMemory> {
+        stats::parse_machine_memory(&std::fs::read_to_string("/proc/meminfo").ok()?)
     }
 
     /// Was running out of memory what last stopped this instance? Ask before stopping it, which

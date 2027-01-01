@@ -71,6 +71,7 @@ time. If the log was rotated or cut meanwhile, `data` starts with a line that sa
 | `GET /api/v1/projects/{id}/metrics?hours=` | `{"hours", "points"}`. |
 | `GET /api/v1/projects/{id}/routes?hours=` | `{"hours", "routes"}`: requests per route. |
 | `GET /api/v1/projects/{id}/uptime` | `{"window_hours", "checks", "ok", "up_pct", "last", "down_alert"}`. |
+| `GET /api/v1/server` | Will it fit? `{"new_app", "memory", "disk", "projects", "notes"}`. `new_app` and each project's `deploy` are `{"fits": "yes", "tight", "no" or "unknown", "about": "build", "memory" or "disk", "why", "guess", "advice"}`. Sizes are in bytes, `null` is "not known". |
 | `GET /api/v1/system/metrics?hours=` | `{"hours", "points"}`. |
 | `GET /api/v1/proxy/stats` | `{"unrouted", "projects"}`. |
 | `GET /api/v1/alerts` | `{"webhook_configured", "firing", "recent"}`. |
@@ -107,6 +108,7 @@ plain text on standard error and exit code 2.
 | `logout` | `{"logged_out": true}` |
 | `projects` | `{"projects": [...]}` |
 | `status` | `{"project": ..., "deploys": [at most 10]}` |
+| `fit` | As `GET /api/v1/server` |
 | `deploy` | `{"project", "deploy_id"}` |
 | `deploy --wait` | `{"project", "deploy_id", "status": "live", "deploy": ...}`; the build log goes to standard error |
 | `logs` | `{"deploy_id", "log"}` |
