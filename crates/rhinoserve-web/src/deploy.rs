@@ -22,8 +22,12 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
-/// For all of a deploy's build steps together.
-const BUILD_TIMEOUT: Duration = Duration::from_secs(1800);
+/// For all of a deploy's build steps together. Overridable for tests, and for a project that really
+/// takes longer (up to a day).
+fn build_timeout() -> Duration {
+    let secs = std::env::var("RHINOSERVE_BUILD_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).filter(|s| (1..=86_400).contains(s));
+    Duration::from_secs(secs.unwrap_or(30 * 60))
+}
 /// A deploy is not started with less free disk space than this: it would fail half way with errors
 /// that do not say why, and the database and the live apps need to write too.
 const MIN_FREE_MB: u64 = 256;
@@ -270,7 +274,7 @@ fn build_problem(step: &str, end: StepEnd, memory_mb: Option<u32>, node_heap_mb:
             "`{step}` crashed, most likely out of memory: Node.js may use {} MB of the {mb} MB a build has on this server. {more_memory}",
             node_heap_mb.unwrap_or_default()
         ),
-        (StepEnd::TimedOut, _) => format!("the build took longer than {} minutes and was stopped while running `{step}`", BUILD_TIMEOUT.as_secs() / 60),
+        (StepEnd::TimedOut, _) => format!("the build was stopped while running `{step}`: it took longer than {} seconds", build_timeout().as_secs()),
         (StepEnd::Exited(code), _) => format!("`{step}` exited with code {code}"),
         (StepEnd::Killed(signal), _) => format!("`{step}` was ended by signal {signal}"),
     })
@@ -359,7 +363,7 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
         build_env.push(("NODE_OPTIONS".into(), format!("--max-old-space-size={mb}")));
     }
     check_disk(state)?; // the clone may have taken what was left
-    let deadline = Instant::now() + BUILD_TIMEOUT;
+    let deadline = Instant::now() + build_timeout();
     for step in plan.install.iter().chain(plan.build.iter()) {
         append_log(log, &format!("$ {step}"));
         let end = state.runner.run_build_step(BuildStep {
@@ -1086,7 +1090,7 @@ mod tests {
         {
             let steps = runner.steps.lock().unwrap();
             assert_eq!(steps.len(), 2);
-            assert!(steps.iter().all(|s| node_options(s) == ["--max-old-space-size=750"] && s.deploy == d && s.timeout <= BUILD_TIMEOUT));
+            assert!(steps.iter().all(|s| node_options(s) == ["--max-old-space-size=750"] && s.deploy == d && s.timeout <= build_timeout()));
         }
 
         // No setting: the file counts. The project's own NODE_OPTIONS are left alone.
@@ -1134,7 +1138,7 @@ mod tests {
         }
         assert_eq!(why(StepEnd::Exited(3), Some(1000), Some(750)), "`npm run build` exited with code 3");
         assert_eq!(why(StepEnd::Killed(11), None, None), "`npm run build` was ended by signal 11");
-        assert!(why(StepEnd::TimedOut, None, None).contains("longer than 30 minutes"));
+        assert!(why(StepEnd::TimedOut, None, None).contains("longer than 1800 seconds"));
     }
 
     #[test]
