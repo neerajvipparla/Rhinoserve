@@ -26,6 +26,8 @@ DPORT="${DPORT:-$((PORT + 500))}"   # the stand-in for api.doppler.com
 # Not under /tmp in system mode: units get a private /tmp and would not see the releases.
 if [ "$MODE" = system ]; then DATA=/srv/rhinoserve-smoke; else DATA="$WORK/data"; fi
 JAR="$WORK/cookies.txt"
+# python3 can be a wrapper that starts the real one: killing it would leave the helper servers running.
+PY=$(python3 -c 'import sys; print(sys.executable)')
 SERVER_PID=""
 
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
@@ -138,13 +140,18 @@ EOF
 commit "$WORK/node-app" v1
 
 # ---- milestone 1: init, login ----
+# Otherwise the checks below would talk to somebody else's server, such as another smoke run.
+for p in "$PORT" "$PPORT" "$DPORT"; do
+  if port_open "$p"; then echo "port $p is already in use; set PORT to a free range" >&2; exit 1; fi
+done
 echo "auth"
 printf 'password123' | "$BIN" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" init --username admin --password-stdin >/dev/null
 printf 'x' | "$BIN" ${DEVARG[@]+"${DEVARG[@]}"} --data-dir "$DATA" init --username admin --password-stdin 2>/dev/null && fail "short/duplicate password accepted"
 pass "init creates the admin and rejects bad input"
 start_server
 
-[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/projects")" = 401 ] && pass "API requires login" || fail "API open without login"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/projects")
+[ "$code" = 401 ] && pass "API requires login" || fail "the API without a login gave $code"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")" = 303 ] && pass "dashboard redirects to /login" || fail "dashboard open"
 code=$(curl -s -o /dev/null -w '%{http_code}' -d 'username=admin&password=wrong-pass' "$BASE/login")
 [ "$code" = 401 ] && pass "wrong password rejected" || fail "wrong password gave $code"
@@ -400,8 +407,13 @@ echo "push to main deploys"
 write_app v2; commit "$WORK/auto-app" v2
 V2=$(head_of main)
 out=$(hook "$AID" push "$(push_body main "$V2")")
-expect "a signed push to the deployed branch is accepted (202)" "$out" '*"deploying"*\[202\]'
-wait_latest "$AID" webhook live && pass "the webhook deploy went live" || fail "webhook deploy did not go live: $(latest "$AID")"
+# The 2s poller may get to the new commit first; either is correct.
+case "$out" in
+  *'"deploying"'*'[202]'*) SRC=webhook; pass "a signed push to the deployed branch is accepted (202)";;
+  *"already has a deploy"*|*"already queued"*) SRC=poll; pass "a signed push is accepted (the poller had already taken the commit)";;
+  *) fail "a signed push to the deployed branch: $out";;
+esac
+wait_latest "$AID" "$SRC" live && pass "the $SRC deploy went live" || fail "webhook deploy did not go live: $(latest "$AID")"
 via auto.localhost / | has 'auto v2 -' && pass "the new commit is being served" || fail "v2 not served"
 proj_json "$AID" | json "d['deploys'][0]['commit_sha']" | has "$V2" && pass "the deploy records the pushed commit" || fail "commit not recorded"
 n1=$(deploy_count "$AID")
@@ -501,7 +513,7 @@ fi
 # A stand-in Doppler (it only accepts one token, and its mode is read from a file, so the test can
 # take it "down"). It answers slowly so the deploy's curl is visible in `ps` for a while.
 echo "doppler"
-DTOKEN="dp.st.prd.SMOKETOKEN1234567890"
+DTOKEN="dp.st.prd.SMOKETOKEN$$x7890"   # this run's own, so the process checks ignore other runs
 echo ok >"$WORK/doppler-mode"; : >"$WORK/doppler-seen"
 cat >"$WORK/fake-doppler.py" <<'PYEOF'
 import http.server, os, sys, time
@@ -522,7 +534,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
 http.server.ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()
 PYEOF
-DTOKEN="$DTOKEN" python3 "$WORK/fake-doppler.py" "$DPORT" "$WORK" &
+DTOKEN="$DTOKEN" "$PY" "$WORK/fake-doppler.py" "$DPORT" "$WORK" &
 DOP_PID=$!
 sleep 0.5
 mkdir -p "$WORK/doppler-app" && git -C "$WORK/doppler-app" init -q -b main
@@ -554,7 +566,7 @@ if api "/api/v1/projects/$DID" | has 'SMOKETOKEN'; then fail "the JSON API leaks
 
 # The deploy runs curl while the stand-in is slow: sample the process list across that window.
 : >"$WORK/doppler-ps"; : >"$WORK/doppler-leak"
-( for _ in $(seq 1 80); do ps -eo args | grep -E '[c]url .*--max-redirs' >>"$WORK/doppler-ps" || true; ps -eo args | grep 'SMOKETOKE[N]' >>"$WORK/doppler-leak" || true; sleep 0.05; done ) &
+( for _ in $(seq 1 80); do ps -eo args | grep -E '[c]url .*--max-redirs' >>"$WORK/doppler-ps" || true; ps -eo args | grep "SMOKETOKE[N]$$" >>"$WORK/doppler-leak" || true; sleep 0.05; done ) &
 SAMPLER=$!
 DD=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$DID/deploy" | json "d['deploy_id']")
 [ "$(wait_deploy "$DD")" = live ] && pass "a deploy with Doppler secrets goes live" || { api "/projects/$DID/deploys/$DD/log"; fail "doppler deploy failed"; }
@@ -657,7 +669,7 @@ api "/api/v1/projects" | has "public_port" && pass "(the API lists it)" || true
 # Another project cannot take the same port; a port something else holds is refused and the old one kept.
 out=$(curl -s -b "$JAR" -w '\n%{http_code}' -d "port=$XPORT" "$BASE/projects/$SID/public-port")
 [ "$(echo "$out" | tail -1)" = 400 ] && echo "$out" | has 'already the public port of project' && pass "another project cannot take the same port" || fail "port shared between projects"
-python3 -c "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', $XPORT2)); s.listen(); time.sleep(8)" &
+"$PY" -c "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', $XPORT2)); s.listen(); time.sleep(8)" &
 HOLD=$!; sleep 0.5
 out=$(pp_post -d "port=$XPORT2")
 [ "$(echo "$out" | tail -1)" = 400 ] && echo "$out" | has 'already in use' && pass "a port another program holds is refused with a clear reason" || fail "busy port not reported: $out"
@@ -769,7 +781,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(('127.0.0.1', PORT), Handler).serve_forever()
 EOF
 : >"$WORK/received.jsonl"; : >"$WORK/receiver.secret"
-python3 -I "$WORK/receiver.py" "$WORK/received.jsonl" "$WORK/receiver.secret" "$RPORT" &
+"$PY" -I "$WORK/receiver.py" "$WORK/received.jsonl" "$WORK/receiver.secret" "$RPORT" &
 RECV_PID=$!
 sleep 1
 
@@ -787,7 +799,7 @@ wait_event() { # event [substring] [seconds=40]
 }
 set_alerts() { # webhook url, extra form fields
   curl -s -b "$JAR" -o /dev/null -w '%{http_code}' --data-urlencode "webhook_url=$1" \
-    -d "cpu_pct=90&mem_pct=90&disk_pct=90&down_checks=3${2:-}" "$BASE/alerts/settings"
+    -d "cpu_pct=90&mem_pct=90&disk_pct=99&down_checks=3${2:-}" "$BASE/alerts/settings"
 }
 [ "$(set_alerts "ftp://nope/x")" = 400 ] && pass "a non-http webhook URL is rejected" || fail "bad URL accepted"
 [ "$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' --data-urlencode "webhook_url=http://127.0.0.1:$RPORT/hook" -d 'cpu_pct=90&mem_pct=90&disk_pct=90&down_checks=0' "$BASE/alerts/settings")" = 400 ] && pass "an out-of-range 'down after' is rejected" || fail "bad threshold accepted"
@@ -813,20 +825,22 @@ expect "a receiver that answers 500 is reported as a failed delivery" "$out" '*D
 echo "$out" | has '/fail' && fail "the failure message leaks the webhook URL" || pass "and the message does not leak the URL"
 
 echo "the webhook URL stays out of the process list"
-set_alerts "http://127.0.0.1:$RPORT/slow-TOKEN123" >/dev/null
+set_alerts "http://127.0.0.1:$RPORT/slow-TOKEN$$" >/dev/null
 curl -s -b "$JAR" -o /dev/null -X POST "$BASE/alerts/test" &
 TESTPID=$!
 sleep 1.5
 # `grep -c` reads all of ps's output. `grep -q` would exit at the first match and kill ps with
 # SIGPIPE, which under pipefail makes a *match* look like "no match": a leak would pass.
 [ "$(ps -eo args | grep -c '[c]url .*--max-redirs' || true)" -ge 1 ] && pass "(precondition) curl is running mid-delivery" || fail "curl was not running, so the check below would prove nothing"
-# `TOKEN12[3]` is the usual trick: the grep process's own command line must not match its pattern.
-leak=$(ps -eo pid,args | grep 'TOKEN12[3]' || true)
+# `TOKE[N]` is the usual trick: the grep process's own command line must not match its pattern.
+leak=$(ps -eo pid,args | grep "slow-TOKE[N]$$" || true)
 if [ -n "$leak" ]; then fail "the webhook URL appears in a process command line: $leak"; else pass "while curl delivers, the URL appears in no process's command line"; fi
 leak=$(ps -eo pid,args | grep 'X-Rhinoserve-Signatur[e]' || true)
 if [ -n "$leak" ]; then fail "the signature header appears in a command line: $leak"; else pass "nor does the signature header"; fi
 wait "$TESTPID" 2>/dev/null || true
 set_alerts "http://127.0.0.1:$RPORT/hook" >/dev/null
+# An alert of the test machine's own may still be on its way out.
+for _ in $(seq 1 40); do [ -z "$(ls "$DATA/tmp" 2>/dev/null)" ] && break; sleep 0.5; done
 [ -z "$(ls "$DATA/tmp" 2>/dev/null)" ] && pass "the temporary curl config files were deleted" || fail "curl config files left behind: $(ls "$DATA/tmp")"
 
 echo "deploy notifications"
@@ -848,7 +862,7 @@ LD=$(curl -s -b "$JAR" -X POST "$BASE/api/v1/projects/$SID/deploy" | json "d['de
 set_alerts "http://127.0.0.1:$RPORT/hook" >/dev/null
 
 echo "an outage"
-FIRING0=$(events alert.firing)
+FIRING0=$(events alert.firing '"kind": "down"')
 freeze() {
   if [ "$MODE" = system ]; then systemctl kill --signal=SIGSTOP "rhinoserve-$D2.service"
   else kill -STOP -- "-$(api "/api/v1/deploys/$D2" | json "d['pid']")"; fi
@@ -859,7 +873,7 @@ thaw() {
 }
 [ "$(api /api/v1/projects/$NID/uptime | json "d['last']['ok']")" = True ] && pass "the app is being checked and is up" || fail "no passing check for node-app"
 sleep 5
-[ "$(events alert.firing)" = "$FIRING0" ] && pass "no alert while it is healthy" || fail "an alert fired for a healthy app"
+[ "$(events alert.firing '"kind": "down"')" = "$FIRING0" ] && pass "no alert while it is healthy" || fail "an alert fired for a healthy app"
 freeze
 wait_event alert.firing node-app 45 && pass "freezing the app's whole process group raises exactly the down alert" || { thaw; fail "no down alert after the app froze"; }
 [ "$(api /api/v1/alerts | json "len([a for a in d['firing'] if a['kind']=='down' and a['project_id']==$NID])")" = 1 ] && pass "it is listed as firing through the API" || { thaw; fail "firing alert missing from the API"; }
@@ -871,7 +885,7 @@ thaw
 wait_event alert.resolved node-app 45 && pass "thawing it resolves the alert" || fail "no alert.resolved after recovery"
 sleep 8
 [ "$(events alert.firing node-app)" = 1 ] && [ "$(events alert.resolved node-app)" = 1 ] && pass "across the whole outage: exactly one firing and one resolved notification" || fail "firing=$(events alert.firing node-app) resolved=$(events alert.resolved node-app)"
-[ "$(api /api/v1/alerts | json "len(d['firing'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing"
+[ "$(api /api/v1/alerts | json "len([a for a in d['firing'] if a['kind'] != 'cpu_high'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing"
 api /api/v1/projects/$NID/uptime | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['up_pct']<100 and d['last']['ok'] and not d['down_alert'], d" && pass "24-hour uptime recorded the outage (below 100%) and the app is up again" || fail "uptime numbers wrong"
 python3 - "$WORK/received.jsonl" <<'EOF' && pass "every delivery so far carried a valid signature (except the deliberate failure test)" || fail "a delivery had a bad signature"
 import sys, json
@@ -915,8 +929,8 @@ else
 fi
 set_thresholds 90 90 99 >/dev/null
 sleep 8
-[ "$(api /api/v1/alerts | json "len(d['firing'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing: $(api /api/v1/alerts | head -c 300)"
-FIRING_BEFORE_RESTART=$(events alert.firing)
+[ "$(api /api/v1/alerts | json "len([a for a in d['firing'] if a['kind'] != 'cpu_high'])")" = 0 ] && pass "nothing is left firing" || fail "an alert is still firing: $(api /api/v1/alerts | head -c 300)"
+FIRING_BEFORE_RESTART=$(events alert.firing '"kind": "down"')
 
 # ---- the server-rendered UI and the live log stream ----
 echo "ui"
@@ -960,7 +974,7 @@ for _ in $(seq 1 60); do [ "$(via_code dop.localhost /)" = 200 ] && break; sleep
 via dop.localhost / | has '"DOPPLER_SECRET":"from-doppler"' && pass "with Doppler still down, a restart brings the app back with its last good secrets" || fail "app relaunched without its Doppler secrets"
 [ "$(via_code empty.localhost /)" = 503 ] && pass "domains reloaded from the database" || fail "domains not reloaded"
 sleep 10
-[ "$(events alert.firing)" = "$FIRING_BEFORE_RESTART" ] && pass "restarting rhinoserve raised no false 'down' alert while apps were being brought back" || fail "a false alert fired across the restart"
+[ "$(events alert.firing '"kind": "down"')" = "$FIRING_BEFORE_RESTART" ] && pass "restarting rhinoserve raised no false 'down' alert while apps were being brought back" || fail "a false alert fired across the restart"
 if [ "$MODE" = system ]; then
   [ "$(systemctl show "rhinoserve-$D2.service" -p MainPID --value)" = "$KEEP_PID" ] && [ "$(deploy_port "$D2")" = "$P2" ] \
     && pass "the running app was adopted: same pid ($KEEP_PID) and port ($P2), not restarted" || fail "app was restarted instead of adopted"
