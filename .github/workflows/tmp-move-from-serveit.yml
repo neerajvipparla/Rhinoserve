@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
       - run: |
-          git worktree add ../serveit 604a2ee
-          (cd ../serveit && cargo build --locked -p serveit)
+          git worktree add "$RUNNER_TEMP/old" 604a2ee
+          (cd "$RUNNER_TEMP/old" && cargo build --locked -p serveit)
           cargo build --locked -p rhinoserve
-      - run: sudo RHINOSERVE_MODE=system RHINOSERVE_BIN="$PWD/target/debug/rhinoserve" SERVEIT_BIN="$PWD/../serveit/target/debug/serveit" scripts/e2e/install.sh
+      - run: sudo RHINOSERVE_MODE=system RHINOSERVE_BIN="$PWD/target/debug/rhinoserve" SERVEIT_BIN="$RUNNER_TEMP/old/target/debug/serveit" scripts/e2e/install.sh
