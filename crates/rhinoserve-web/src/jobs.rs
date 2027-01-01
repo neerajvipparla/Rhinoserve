@@ -152,7 +152,7 @@ pub async fn run_now(state: &AppState, project_id: i64, name: &str) -> Result<()
     let live = state.proxy.upstream_of(project_id).context("the project is not running, and jobs only run while it is")?;
     let deploy = state.db.get_deploy(live.instance)?.context("its deploy is missing")?;
     let jobs = of_release(&deploy)?.jobs;
-    let job = jobs.get(name).context("the live version has no such job. If you just added it, deploy first")?;
+    let job = jobs.get(name).context("the live release has no such job. If you just added it, deploy first")?;
     if !start(state, &project, live.instance, name, job, None).await? {
         bail!("`{name}` is still running");
     }
@@ -331,7 +331,7 @@ mod tests {
             all_over(&state).await;
             runs(&state, p).iter().filter_map(|r| r.due).map(|d| d - TEN).collect::<Vec<_>>()
         };
-        assert_eq!(due(TEN + 120).await, [0; 0], "10:00 was before this version was live");
+        assert_eq!(due(TEN + 120).await, [0; 0], "10:00 was before this release was live");
         assert_eq!(due(TEN + 599).await, [0; 0]);
         assert_eq!(due(TEN + 600).await, [600]);
         assert_eq!(due(TEN + 600).await, [600], "not twice");

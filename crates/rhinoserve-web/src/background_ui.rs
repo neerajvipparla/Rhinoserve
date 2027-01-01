@@ -180,7 +180,7 @@ pub fn summary_card(state: &AppState, p: &Project) -> Markup {
     let live = p.current_deploy_id.and_then(|id| state.db.get_deploy(id).ok().flatten()).and_then(|d| background::of_release(&d).ok());
     let summary = live.map(|b| b.summary()).filter(|s| s != "nothing");
     card(Some("Workers, jobs and files"), Some("Processes that run next to the app, commands on a schedule or before each deploy, and folders that survive deploys."), html! {
-        @if let Some(summary) = summary { p { "The live version has " (summary) "." } }
+        @if let Some(summary) = summary { p { "The live release has " (summary) "." } }
         div.field { a.btn.outline href=(format!("/projects/{}/background", p.id)) { "Open" } }
     })
 }
@@ -222,7 +222,7 @@ fn workers(v: &View) -> Markup {
                     }
                 } }
             } } }
-            Some(_) => { (empty("The live version has no workers.")) }
+            Some(_) => { (empty("The live release has no workers.")) }
             None if v.workers.is_none() => { (empty("Nothing is live. Rhino Serve could not find out whether a worker still runs: systemd did not answer.")) }
             None if strays(v).is_empty() => { (empty("Nothing is live, so no worker runs.")) }
             None => {}
@@ -240,7 +240,7 @@ fn workers(v: &View) -> Markup {
 fn strays(v: &View) -> Vec<String> {
     let wanted = |name: &str| v.live.as_ref().is_some_and(|(deploy, b)| b.workers.keys().any(|w| worker_name(v.project.id, *deploy, w) == name));
     let prefix = worker_prefix(v.project.id);
-    let of = |name: &str| name.strip_prefix(&prefix)?.split_once('-').map(|(deploy, worker)| format!("`{worker}` of version {deploy}"));
+    let of = |name: &str| name.strip_prefix(&prefix)?.split_once('-').map(|(deploy, worker)| format!("`{worker}` of release {deploy}"));
     v.workers.iter().flatten().filter(|w| !wanted(&w.name)).map(|w| of(&w.name).unwrap_or_else(|| w.name.clone())).collect()
 }
 
@@ -276,7 +276,7 @@ fn jobs_card(v: &View) -> Markup {
                     }
                 } } }
             } } }
-            Some(_) => { (empty("The live version has no scheduled jobs.")) }
+            Some(_) => { (empty("The live release has no scheduled jobs.")) }
             None => { (empty("Nothing is live. Jobs only run while the project does.")) }
         }
     })
@@ -312,14 +312,14 @@ fn folders(v: &View) -> Markup {
     card_flush("Kept folders", html! {}, html! {
         @if v.folders.is_empty() { (empty("No folder is kept. Everything the app writes into its own directory is gone after the next deploy.")) }
         @else { div.table-wrap { table {
-            thead { tr { th { "Folder" } th { "Size" } th { "Used by the live version" } th {} } }
+            thead { tr { th { "Folder" } th { "Size" } th { "Used by the live release" } th {} } }
             tbody { @for (folder, size) in &v.folders { tr {
                 td.mono { (folder.path) }
                 td.nowrap { @match size { Some(bytes) => { (fmt_bytes(i64::try_from(*bytes).unwrap_or(i64::MAX))) } None => { span.muted { "too many files to count quickly" } } } }
                 td { @if folder.in_use { "yes" } @else { "no" } }
                 td.num { @if !folder.in_use {
                     form method="post" action=(format!("/projects/{}/folders/delete", v.project.id))
-                        data-confirm=(format!("Delete {} and every file in it? This cannot be undone. If you go back to a version that used it, it will be empty.", folder.path)) onsubmit="return confirm(this.dataset.confirm)" {
+                        data-confirm=(format!("Delete {} and every file in it? This cannot be undone. If you go back to a release that used it, it will be empty.", folder.path)) onsubmit="return confirm(this.dataset.confirm)" {
                         input type="hidden" name="name" value=(folder.path);
                         button.btn.destructive.sm type="submit" { (icon("trash")) "Delete files" }
                     }
@@ -347,18 +347,18 @@ fn settings(v: &View) -> Markup {
         (card(Some("Folders to keep"), Some("Folders inside the project that survive every deploy and rollback, such as uploads or a SQLite database."), form("keep", html! {
             @for what in &v.left_behind { (alert("", what)) }
             @if let (Some(release), true) = (&v.release, v.left_behind.is_empty()) {
-                (alert("", &format!("Does the app store files in such a folder already? They are not copied into the kept one. They stay with the current version, in {release}, and are deleted with it once {KEEP_RELEASES} newer ones have gone live. Copy what you need before that")))
+                (alert("", &format!("Does the app store files in such a folder already? They are not copied into the kept one. They stay with the current release, in {release}, and are deleted with it once {KEEP_RELEASES} newer ones have gone live. Copy what you need before that")))
             }
             div.field { label for="bk" { "Folders, one per line" }
                 textarea #bk name="keep" rows="3" spellcheck="false" placeholder="uploads" { (set.keep.join("\n")) }
                 (from_file(file.keep.iter().map(String::as_str).collect()))
-                p.help { "The first time, a folder starts with the files the repository has there. After that the kept files stay as they are, whatever the repository says. During a deploy the old and the new version use it at the same time." } }
+                p.help { "The first time, a folder starts with the files the repository has there. After that the kept files stay as they are, whatever the repository says. During a deploy the old and the new release use it at the same time." } }
         })))
-        (card(Some("Command before each deploy"), Some("For database migrations. It runs once in the new version, after the build. If it fails, the old version stays live."), form("before", html! {
+        (card(Some("Command before each deploy"), Some("For database migrations. It runs once in the new release, after the build. If it fails, the old release stays live."), form("before", html! {
             div.field { label for="bb" { "Command" }
                 input.input #bb type="text" name="before" value=(set.before.as_deref().unwrap_or_default()) placeholder="npm run migrate" spellcheck="false" autocomplete="off";
                 (from_file(file.before.iter().map(String::as_str).collect()))
-                p.help { "The old version is still running when this command changes the database, so both versions have to work with the result. A rollback does not run it." } }
+                p.help { "The old release is still running when this command changes the database, so both releases have to work with the result. A rollback does not run it." } }
         })))
         (card(Some("Workers"), Some("Processes that run as long as the app does, without a port, such as one that takes work from a queue."), form("workers", html! {
             @for (i, (name, command)) in set.workers.iter().map(|(n, c)| (n.as_str(), c.as_str())).chain([("", "")]).enumerate() {
@@ -368,7 +368,7 @@ fn settings(v: &View) -> Markup {
                 }
             }
             (from_file(file.workers.keys().map(String::as_str).collect()))
-            p.help { "Empty both fields to remove one. A worker that ends is started again after 5 seconds. When a new version goes live, the old workers stop first, with 30 seconds to finish what they are doing." }
+            p.help { "Empty both fields to remove one. A worker that ends is started again after 5 seconds. When a new release goes live, the old workers stop first, with 30 seconds to finish what they are doing." }
         })))
         (card(Some("Scheduled jobs"), Some("Commands that run at set times while the project is live."), form("jobs", html! {
             @let blank = (String::new(), Job { schedule: String::new(), timezone: "UTC".into(), run: String::new(), timeout_minutes: 60 });
@@ -499,7 +499,7 @@ mod tests {
         assert!(!text(owner.get(&path).await).await.contains("should have ended"));
         state.db.mark_stopped(d, None).unwrap();
         let page = text(owner.get(&path).await).await;
-        assert!(page.contains(&format!("still run: `queue` of version {d}.")) && !page.contains("no worker runs"), "{page}");
+        assert!(page.contains(&format!("still run: `queue` of release {d}.")) && !page.contains("no worker runs"), "{page}");
         state.runner.stop_all().await;
         assert!(text(owner.get(&path).await).await.contains("Nothing is live, so no worker runs."));
 

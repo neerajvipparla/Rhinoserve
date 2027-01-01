@@ -158,7 +158,7 @@ pub fn left_behind(state: &AppState, project: &Project, folder: &str) -> Option<
     let release = state.paths.release_dir(project.id, current);
     has_dir(&release, folder).then(|| {
         format!(
-            "Version {current} has a `{folder}` of its own, which may hold files that the app stored: {}. They are not copied, and are deleted with that version once {KEEP_RELEASES} newer ones have gone live.",
+            "Release {current} has a `{folder}` of its own, which may hold files that the app stored: {}. They are not copied, and are deleted with that release once {KEEP_RELEASES} newer ones have gone live.",
             release.join(folder).display()
         )
     })
@@ -248,7 +248,7 @@ pub async fn delete(state: &AppState, project: i64, folder: &str) -> Result<()> 
     let project = state.db.get_project(project)?.context("project not found")?;
     let found = folders(state, &project)?.into_iter().find(|f| f.path == folder).context("this project has no such kept folder")?;
     if found.in_use {
-        bail!("the live version uses `{folder}`. Take it off the list of kept folders and deploy, then delete it");
+        bail!("the live release uses `{folder}`. Take it off the list of kept folders and deploy, then delete it");
     }
     tokio::task::spawn_blocking(move || {
         let _guard = guard; // no release may start using it until this is over
@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(listed().iter().map(|f| (f.path.as_str(), f.in_use)).collect::<Vec<_>>(), [("data", true), ("up/loads", false)]);
         assert!((300_000..600_000).contains(&size(&listed()[1].dir).await.unwrap()));
 
-        assert!(delete(state, project, "data").await.unwrap_err().to_string().contains("the live version uses `data`"));
+        assert!(delete(state, project, "data").await.unwrap_err().to_string().contains("the live release uses `data`"));
         for other in ["../releases", "up+loads", "", "+new", "nope"] {
             assert!(delete(state, project, other).await.unwrap_err().to_string().contains("no such kept folder"), "{other}");
         }
@@ -453,7 +453,7 @@ mod tests {
 
         case.release(&[], &["data", "uploads", "new"]).await.unwrap();
         let log = case.logged();
-        let old = format!("Version {live} has a `data` of its own, which may hold files that the app stored: {}", first.join("data").display());
+        let old = format!("Release {live} has a `data` of its own, which may hold files that the app stored: {}", first.join("data").display());
         assert!(log.contains(&old) && log.contains("once 3 newer ones have gone live") && log.contains("keep/data"), "{log}");
         assert!(!log.contains("has a `uploads` of its own") && !log.contains("has a `new` of its own"), "a link is not followed: {log}");
         assert_eq!(read(first.join("data/app.db")), "rows", "they stay where they are");
