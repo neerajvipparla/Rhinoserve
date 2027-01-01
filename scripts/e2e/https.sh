@@ -8,6 +8,9 @@
 # Only for a throwaway machine: it refuses to start if Rhino Serve's Caddy is already set up, and
 # removes everything it made at the end. Needs: systemd, git, curl, node, npm, python3, ss.
 set -euo pipefail
+# Nothing of the developer's: Apple's Git asks the macOS keychain for every http(s) address, and stores there
+# what worked. Rhino Serve passes this on to the Git it starts.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 
 [ "${RHINOSERVE_MODE:-dev}" = system ] || { echo "skipped: needs RHINOSERVE_MODE=system, root and systemd"; exit 0; }
 BIN="${RHINOSERVE_BIN:?set RHINOSERVE_BIN to the rhinoserve binary}"
