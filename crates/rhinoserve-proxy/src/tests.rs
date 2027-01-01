@@ -682,6 +682,14 @@ async fn limited_proxy(limits: Limits) -> (Arc<Proxy>, SocketAddr, Arc<Upstream>
     (proxy, addr, up)
 }
 
+/// For tests that open very many: closing one leaves nothing behind (TIME_WAIT would use up the
+/// machine's ports).
+async fn connect_one_of_many(addr: SocketAddr) -> TcpStream {
+    let s = TcpStream::connect(addr).await.unwrap();
+    let _ = s.set_zero_linger(); // fails if it has been closed already, which is just as good
+    s
+}
+
 /// How long until the other side closes this connection, ignoring anything it sends first.
 async fn closed_after(s: &mut TcpStream) -> Duration {
     let started = Instant::now();
@@ -783,7 +791,7 @@ async fn two_thousand_idle_connections_do_not_stop_a_new_visitor() {
     let (proxy, addr, _) = limited_proxy(Limits::default()).await;
     let mut idle = Vec::new();
     for i in 0..2_200 {
-        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut s = connect_one_of_many(addr).await;
         if i % 2 == 0 {
             s.write_all(b"GET / HTTP/1.1\r\nHost: app").await.unwrap(); // half a head is idle too
         }
@@ -821,6 +829,26 @@ async fn when_every_connection_is_in_use_visitors_wait_for_one_and_requests_are_
     assert_eq!(fetch(addr, "app.test", "GET", "/", "", b"").await.2, "app one");
     assert!(started.elapsed() > Duration::from_millis(200), "there was no room before one finished");
     assert_eq!((a.await.unwrap().as_str(), b.await.unwrap().as_str()), ("slow one", "slow one"));
+}
+
+#[tokio::test]
+async fn visitors_who_arrive_together_when_there_is_room_for_one_are_all_served_in_turn() {
+    let (_proxy, addr, _) = limited_proxy(limits(1, 60_000, 60_000)).await;
+    let visitors: Vec<_> = (0..10)
+        .map(|_| {
+            tokio::spawn(async move {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await; // the request comes a little later
+                let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n").await;
+                let mut answer = String::new();
+                let _ = s.read_to_string(&mut answer).await;
+                answer.ends_with("app one")
+            })
+        })
+        .collect();
+    for v in visitors {
+        assert!(v.await.unwrap(), "closed to make room for the next before it could ask for anything");
+    }
 }
 
 #[tokio::test]

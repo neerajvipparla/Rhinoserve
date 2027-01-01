@@ -46,7 +46,8 @@ const MAX_HEAD: usize = 64 * 1024;
 /// Head timeout for connections from a trusted reverse proxy on this machine. Longer than the two
 /// minutes Caddy keeps an idle connection, so we never close one it is about to use again.
 const LOCAL_PROXY_HEAD: Duration = Duration::from_secs(150);
-/// How long to wait before trying again when there is no room for a connection.
+/// How long to wait before trying again when there is no room for a connection, and how long a new
+/// one is left alone.
 const RETRY: Duration = Duration::from_millis(50);
 /// Files and sockets this process may have open: a visitor and an app connection for each of
 /// [`Limits::connections`], idle connections to apps, and room to spare.
@@ -83,7 +84,9 @@ struct Waiting {
     /// The listener it came from, and whether that is shutting down.
     listener: u64,
     stop: AtomicBool,
-    /// Rung when `stop` is set, or to make room for a new visitor.
+    /// Asked to make room for a new visitor, and not to be asked again before it has answered.
+    leave: AtomicBool,
+    /// Rung when `stop` or `leave` is set.
     bell: Notify,
 }
 
@@ -140,12 +143,16 @@ impl Connections {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Close the connection that has been idle longest.
+    /// Close the connection that has been idle longest, but not one that has only just arrived:
+    /// when all others are busy, no visitor would get as far as sending a request.
     // ponytail: looks at every connection (2,000 at most, and only when full); a queue ordered by
     // idle time if the limit ever grows much.
     fn evict(&self) {
         let open = self.open();
-        if let Some((_, longest)) = open.values().filter_map(|w| Some((w.idle_since()?, w))).min_by_key(|(since, _)| *since) {
+        let before = now().saturating_sub(RETRY.as_millis() as u64);
+        let idle = open.values().filter(|w| !w.leave.load(Relaxed)).filter_map(|w| Some((w.idle_since()?, w)));
+        if let Some((_, longest)) = idle.filter(|(since, _)| *since <= before).min_by_key(|(since, _)| *since) {
+            longest.leave.store(true, Relaxed);
             longest.bell.notify_one();
         }
     }
@@ -172,6 +179,7 @@ impl Connections {
             return slot;
         }
         let mut slot = pin!(self.slots.clone().acquire_owned());
+        let began = now();
         // Again and again, because the one picked may get a request just before it is told.
         loop {
             self.evict();
@@ -179,7 +187,9 @@ impl Connections {
                 slot = &mut slot => return slot.expect("never closed"),
                 _ = tokio::time::sleep(RETRY) => {}
             }
-            self.warn(|| format!("all {} connections are in use; new visitors have to wait", self.limits.connections));
+            if now() - began > 1_000 {
+                self.warn(|| format!("all {} connections are in use; new visitors have to wait", self.limits.connections));
+            }
         }
     }
 
@@ -394,11 +404,11 @@ impl Proxy {
             mark(&waiting.head, true);
             let listed = Listed::new(&self, waiting.clone());
             let io = ClientIo { stream, waiting, _slot: slot };
-            let connection = self.clone().serve_connection(io, peer, handler.clone());
+            let connection = self.clone().serve_connection(io, listed, peer, handler.clone());
             let unfinished = unfinished.clone();
             tokio::spawn(async move {
                 connection.await;
-                drop((listed, unfinished));
+                drop(unfinished);
             });
         }
         drop(listener);
@@ -407,7 +417,7 @@ impl Proxy {
         finished.closed().await;
     }
 
-    async fn serve_connection<H, F>(self: Arc<Self>, io: ClientIo, peer: SocketAddr, handler: H)
+    async fn serve_connection<H, F>(self: Arc<Self>, io: ClientIo, listed: Listed, peer: SocketAddr, handler: H)
     where
         H: Fn(SocketAddr, Request) -> F + Send + Sync + 'static,
         F: Future<Output = Response> + Send + 'static,
@@ -447,7 +457,9 @@ impl Proxy {
                     if waiting.stop.load(Relaxed) && !stopping {
                         stopping = true;
                         connection.as_mut().graceful_shutdown();
-                    } else if waiting.idle_since().is_some() {
+                    }
+                    // Unless it has just got a request: then another one has to go.
+                    if waiting.leave.swap(false, Relaxed) && waiting.idle_since().is_some() {
                         break;
                     }
                 }
@@ -462,6 +474,7 @@ impl Proxy {
                 }
             }
         }
+        drop(listed); // before its slot is free, so that nobody picks it for closing again
     }
 }
 
@@ -482,5 +495,29 @@ pub fn raise_open_files_limit() {
     }
     if limit.rlim_cur < OPEN_FILES {
         tracing::warn!("only {} files and sockets can be open at once; raise the limit (`LimitNOFILE` in a systemd unit, or `ulimit -n`) to serve many visitors", limit.rlim_cur);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_new_visitor_replaces_another_connection_but_never_a_busy_or_a_new_one() {
+        let connections = Connections::new(Limits::default());
+        let start = now();
+        std::thread::sleep(RETRY * 2);
+        let just_arrived = now();
+        let waiting: Vec<_> = [start + 2, start, start + 1, 0, just_arrived].into_iter().map(|since| Arc::new(Waiting { head: AtomicU64::new(since), ..Default::default() })).collect();
+        connections.open().extend((0..).zip(waiting.clone()));
+        let leaving = || waiting.iter().map(|w| w.leave.load(Relaxed)).collect::<Vec<_>>();
+        connections.evict();
+        assert_eq!(leaving(), [false, true, false, false, false], "the one idle longest");
+        // That one is still on its way out. Picking it again would make this visitor wait.
+        connections.evict();
+        assert_eq!(leaving(), [false, true, true, false, false]);
+        connections.evict();
+        connections.evict();
+        assert_eq!(leaving(), [true, true, true, false, false], "one is being served, and one has only just arrived");
     }
 }
