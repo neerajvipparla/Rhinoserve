@@ -223,12 +223,34 @@ start_server
 has "the variables of project 2" <"$LOG" && settings_page | has from-before-encryption && pass "one damaged value is named at the start, and the other projects work" || fail "start with a damaged value"
 says_damaged() { curl -s -b "$JAR" "$BASE/projects/2" | has "the variables of project 2 cannot be read"; }
 says_damaged && [ "$(post /projects/2/deploy)" = 500 ] && pass "its own project says what is wrong and does not deploy" || fail "the damaged project did not say so"
-rhinoserve key clear-unreadable >"$WORK/out" && has "nothing was changed" <"$WORK/out" && has "the variables of project 2" <"$WORK/out" && says_damaged && pass "clear-unreadable lists it, and changes nothing" || fail "clear-unreadable: $(cat "$WORK/out")"
+rhinoserve key clear-unreadable >"$WORK/out" && has "nothing was changed" <"$WORK/out" && has "the variables of project 2" <"$WORK/out" && has "damaged, or encrypted with another key" <"$WORK/out" && has "make a copy of the database" <"$WORK/out" && says_damaged && pass "clear-unreadable lists it, says to copy the database first, and changes nothing" || fail "clear-unreadable: $(cat "$WORK/out")"
 mv "$KEY" "$WORK/key.kept"; BEFORE="$(stored)"
 rhinoserve key clear-unreadable --delete >"$WORK/out" 2>&1 && fail "secrets were removed for a missing key file"
 has "key import" <"$WORK/out" && [ "$(stored)" = "$BEFORE" ] && pass "with the key file missing it removes nothing and points to the recovery key" || fail "clear-unreadable without a key: $(cat "$WORK/out")"
 mv "$WORK/key.kept" "$KEY"
 rhinoserve key clear-unreadable --delete >/dev/null && ! says_damaged && settings_page | has from-before-encryption && pass "with --delete it removes that value and no other" || fail "clear-unreadable --delete"
+
+# ---- a lost key, and the database of another server ----
+echo "two keys"
+copy_db() { python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))' "$1" "$2"; }
+save_env() { [ "$(post /projects/2/settings -d 'branch=main' --data-urlencode "env=$1")" = 303 ] || fail "could not save variables: $(cat "$WORK/page.html")"; }
+env_of_2() { curl -s -b "$JAR" "$BASE/projects/2"; }
+copy_db "$DATA/rhinoserve.db" "$WORK/other-server.db"
+mv "$KEY" "$WORK/key.kept"
+rhinoserve key clear-unreadable --delete --key-is-lost >"$WORK/out" && has "Restart rhinoserve first" <"$WORK/out" && pass "after clearing a lost key it says to restart before entering secrets again" || fail "clearing a lost key: $(cat "$WORK/out")"
+stop_server; start_server; save_env "AFTER=the-restart"; stop_server; start_server
+[ -e "$KEY" ] && env_of_2 | has the-restart && pass "then there is a new key, and what is entered stays readable" || fail "secrets entered after losing the key"
+# A backup of a server with another key is put back while this one runs, and something is saved.
+copy_db "$WORK/other-server.db" "$DATA/rhinoserve.db"
+save_env "SINCE=the-restore"
+stop_server; BEFORE="$(stored)"
+refuses_to_start "encrypted with another key"
+has "rhinoserve key import" <"$LOG" && ! has "--delete" <"$LOG" && pass "the database of another server is not run with this server's key" || fail "no way out was named"
+rhinoserve key clear-unreadable --delete >"$WORK/out" 2>&1 && fail "secrets that another key reads were removed"
+has "damaged, or encrypted with another key" <"$WORK/out" && has "key import" <"$WORK/out" && has "make a copy of the database" <"$WORK/out" && [ "$(stored)" = "$BEFORE" ] && pass "clear-unreadable does not call that key right, and removes nothing" || fail "clear-unreadable with two keys: $(cat "$WORK/out")"
+printf '%s\n' "$RECOVERY" | rhinoserve key import >/dev/null
+start_server
+settings_page | has from-before-encryption && pass "with the other server's recovery key its secrets are back" || fail "the other server's secrets are lost"
 
 if grep -q -e "$RECOVERY" -e "$ALL" -e "$SECRET" -e "$PASSWORD" "$LOG"; then fail "a secret is in the server log"; else pass "no secret is in the server log"; fi
 

@@ -7,7 +7,7 @@ use clap::Subcommand;
 use rhinoserve_core::auth;
 use rhinoserve_core::db::Db;
 use rhinoserve_core::models::User;
-use rhinoserve_core::secrets::SecretKey;
+use rhinoserve_core::secrets::{KeyFit, SecretKey};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
@@ -41,7 +41,8 @@ pub enum KeyCommand {
         /// Remove the values listed. This cannot be undone.
         #[arg(long)]
         delete: bool,
-        /// Needed as well when the key file is missing or reads nothing: then every stored secret goes.
+        /// Needed as well unless the key file is known to be this database's: another recovery key may
+        /// still read the values.
         #[arg(long)]
         key_is_lost: bool,
     },
@@ -137,22 +138,26 @@ pub fn clear_unreadable(db: &Db, path: &Path, delete: bool, key_is_lost: bool) -
     }
     if found.removed {
         db.audit("command line", "", "secrets.clear", "unreadable secrets", &found.values.join(", "))?;
-        println!("they are removed. Enter them again on the dashboard before the next deploy of those projects");
+        // A server that is running may still have another key in memory, and would encrypt them with that.
+        println!("they are removed. Restart rhinoserve first, then enter them again on the dashboard before the next deploy of those projects. What is saved before the restart may be unreadable after it");
         if let Some(moved) = found.moved_key {
             println!("the damaged key file is kept as {}", moved.display());
         }
         return Ok(());
     }
-    if found.key_works {
-        println!("nothing was changed. The key is right, so these values are damaged. If a backup of the database has good ones, use that.");
-        println!("to remove them for good: rhinoserve key clear-unreadable --delete");
-        println!("removing a user's two-factor key turns two-factor sign-in off for them.");
-        return Ok(());
+    println!("nothing was changed. They are damaged, or encrypted with another key.");
+    let (why, command) = match found.key {
+        KeyFit::Belongs => ("the key file belongs to this database, so they may have been copied from another server, or a backup of this one may still have good ones.", "--delete"),
+        KeyFit::Unsure => ("the key file reads other secrets here, but this database is not marked as belonging to it, so the database may come from another server.", "--delete --key-is-lost"),
+        KeyFit::OpensNothing => ("that is every secret there, so the key file is missing, damaged or the wrong one.", "--delete --key-is-lost"),
+    };
+    println!("{why}");
+    if found.key != KeyFit::Belongs {
+        println!("first try every recovery key you have with `rhinoserve key import`: the right one brings them back, and one that reads nothing here is refused.");
     }
-    println!("nothing was changed. That is every secret there, so the key file is missing, damaged or the wrong one.");
-    println!("if you have the recovery key, `rhinoserve key import` brings all of them back.");
-    println!("if the key is lost for good, make a copy of the database, then run `rhinoserve key clear-unreadable --delete --key-is-lost`. It removes all of them, and turns two-factor sign-in off.");
-    if delete {
+    println!("to remove them for good, make a copy of the database, then run `rhinoserve key clear-unreadable {command}`.");
+    println!("removing a user's two-factor key turns two-factor sign-in off for them.");
+    if delete && found.key != KeyFit::Belongs {
         bail!("nothing was removed, because --key-is-lost was not given");
     }
     Ok(())

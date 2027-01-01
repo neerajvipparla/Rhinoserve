@@ -278,7 +278,10 @@ Where the code differs from, or narrows, the design above:
   store, bound to table, column and row (`rhs:v1:<nonce, data and tag as hex>`). The key file holds
   the recovery key itself: 128 bits and a checksum in base32. It is never overwritten, and a new one
   is made only for a database with nothing encrypted in it. `Db::unlock` runs before anything else.
-  A key that opens at least one value is the right one; if it opens none, the server does not start.
+  The setting `secrets.key_check` is the mark of the key that belongs to the database. A key that opens
+  it is the right one. One that opens nothing stops the start, and so does one that opens some values
+  but neither the mark nor all the rest: the database is then probably another server's, and running
+  would save more under the wrong key. `key import` solves that, and nothing is changed until then.
   With the right key, a value that cannot be opened is reported at the start and then left alone:
   reading it is an error, nothing is saved over it, and only `rhinoserve key clear-unreadable
   --delete` removes it. Lists of projects still include such a project (`Project::secrets_ok`), so

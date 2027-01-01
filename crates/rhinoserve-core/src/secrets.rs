@@ -295,7 +295,7 @@ pub(crate) fn open(key: Option<&SecretKey>, table: &'static str, column: &'stati
     let fail = |why: &str| crate::sql::SqlError::Unreadable(format!("{place} cannot be read: {why}"));
     let key = key.ok_or_else(|| fail("the secret key is not loaded"))?;
     key.open(&place, &stored).ok_or_else(|| {
-        fail("what is stored is damaged, or was encrypted with another key. Nothing was changed. To see all such values, and to remove them so that they can be entered again, run `rhinoserve key clear-unreadable` on the server as root")
+        fail("what is stored is damaged, or was encrypted with another key. Nothing was changed. To see all such values, and what can be done about them, run `rhinoserve key clear-unreadable` on the server as root")
     })
 }
 
@@ -313,15 +313,32 @@ fn stored_secrets(c: &Conn) -> Result<Vec<(Place, String)>> {
     Ok(out)
 }
 
-/// The sealed values that `key` cannot open. An error if it opens none at all, which is what a wrong
-/// key looks like. Opening a single one proves that it is the right key, because values are
-/// authenticated: then the others are damaged, or were moved.
-fn unreadable<'a>(key: &SecretKey, sealed: &'a [(Place, String)]) -> std::result::Result<Vec<&'a (Place, String)>, WrongKey> {
-    let bad: Vec<_> = sealed.iter().filter(|(p, v)| key.open(p, v).is_none()).collect();
-    if !bad.is_empty() && bad.len() == sealed.len() { Err(WrongKey) } else { Ok(bad) }
+/// Whether a key is the one that a database's secrets were encrypted with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFit {
+    /// It opens [`KEY_CHECK`], or everything. What it cannot open is damaged, or was brought here from
+    /// another server.
+    Belongs,
+    /// It opens something, but not the mark, or there is none. Either that is damaged or lost, or this
+    /// is the database of another server, and this key was used on it since.
+    Unsure,
+    /// It opens nothing, or there is no usable key.
+    OpensNothing,
 }
 
-struct WrongKey;
+/// How `key` fits, and the sealed values that it cannot open. They are damaged, or encrypted with
+/// another key: nobody can tell which without that key.
+fn check<'a>(key: &SecretKey, sealed: &'a [(Place, String)]) -> (KeyFit, Vec<&'a (Place, String)>) {
+    let bad: Vec<_> = sealed.iter().filter(|(p, v)| key.open(p, v).is_none()).collect();
+    let opens_mark = sealed.iter().any(|(p, v)| p.row == KEY_CHECK && key.open(p, v).is_some());
+    let fit = match bad.len() {
+        0 => KeyFit::Belongs,
+        _ if opens_mark => KeyFit::Belongs,
+        n if n == sealed.len() => KeyFit::OpensNothing,
+        _ => KeyFit::Unsure,
+    };
+    (fit, bad)
+}
 
 fn names(places: &[&(Place, String)]) -> String {
     places.iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>().join(", ")
@@ -340,8 +357,8 @@ fn move_aside(path: &Path) -> Result<PathBuf> {
 pub struct Cleared {
     /// The values that cannot be read, by name.
     pub values: Vec<String>,
-    /// Whether the key file is there and can read at least one value (or there are none).
-    pub key_works: bool,
+    /// How the key file fits. Only if it `Belongs` are the values above the exception.
+    pub key: KeyFit,
     /// Whether the values were removed.
     pub removed: bool,
     /// Where a key file that could not be used at all was moved.
@@ -372,7 +389,11 @@ impl Db {
     /// an error and neither the database nor the file has been changed.
     ///
     /// With the right key, single values that cannot be read do not stop the server and every site
-    /// on it: they are left alone, and using them is an error.
+    /// on it: they are left alone, and using them is an error. The same goes for the mark alone.
+    ///
+    /// A key that opens some values, but neither the mark nor all the others, is refused. The
+    /// database then probably belongs to another server, and running would save more secrets under a
+    /// key that has to be replaced, or mark the database as belonging to it.
     ///
     /// The strings returned are for the log: what was done that the owner should know.
     pub fn unlock(self, path: &Path) -> Result<(Db, Vec<String>)> {
@@ -395,14 +416,21 @@ impl Db {
                 key
             }
         };
-        match unreadable(&key, &sealed) {
-            Err(WrongKey) => bail!("{} is not the key that {} was encrypted with. {advice}", path.display(), self.describe()),
-            Ok(bad) if !bad.is_empty() => notes.push(format!(
-                "{} stored secret(s) cannot be read, though the key is right: {}. They were left as they are, and what needs them fails until this is solved. `rhinoserve key clear-unreadable` says how",
+        let (fit, bad) = check(&key, &sealed);
+        match fit {
+            KeyFit::OpensNothing => bail!("{} is not the key that {} was encrypted with. {advice}", path.display(), self.describe()),
+            KeyFit::Unsure if bad.iter().any(|(p, _)| p.row != KEY_CHECK) => bail!(
+                "{} reads some of the secrets in {}, but not these: {}. They are damaged, or encrypted with another key: the database may come from another server. Nothing was changed. If you have that server's recovery key, run `rhinoserve key import`, then start again. `rhinoserve key clear-unreadable` says what else can be done, and changes nothing by itself",
+                path.display(),
+                self.describe(),
+                names(&bad)
+            ),
+            _ if !bad.is_empty() => notes.push(format!(
+                "{} stored secret(s) cannot be read, though others can: {}. They are damaged, or encrypted with another key. They were left as they are, and what needs them fails until this is solved. `rhinoserve key clear-unreadable` says how",
                 bad.len(),
                 names(&bad)
             )),
-            Ok(_) => {}
+            _ => {}
         }
 
         let mode = std::fs::metadata(path)?.permissions().mode();
@@ -466,25 +494,22 @@ impl Db {
         })
     }
 
-    /// The stored secrets that cannot be read with the key at `path`: damaged ones, or all of them if
+    /// The stored secrets that cannot be read with the key at `path`: single ones, or all of them if
     /// the key is lost. With `delete` they are removed, which cannot be undone. Nothing else ever
     /// removes them.
     ///
-    /// If the key file is missing or reads nothing, the likely reason is that it is not the right one,
-    /// and deleting would destroy secrets that the right one can still read. Then `delete` does nothing
-    /// unless `key_is_lost` is given as well.
+    /// Unless the key file is known to belong to this database, the likely reason is that another key
+    /// does, and deleting would destroy secrets that the other one can still read. Then `delete` does
+    /// nothing unless `key_is_lost` is given as well.
     pub fn clear_unreadable(&self, path: &Path, delete: bool, key_is_lost: bool) -> Result<Cleared> {
         let sealed: Vec<_> = self.with(stored_secrets)?.into_iter().filter(|(_, v)| is_sealed(v)).collect();
         let key = SecretKey::load(path);
-        let (bad, key_works) = match &key {
-            Ok(Some(key)) => match unreadable(key, &sealed) {
-                Ok(bad) => (bad, true),
-                Err(WrongKey) => (sealed.iter().collect(), false),
-            },
-            _ => (sealed.iter().collect(), sealed.is_empty()),
+        let (fit, bad) = match &key {
+            Ok(Some(key)) => check(key, &sealed),
+            _ => (KeyFit::OpensNothing, sealed.iter().collect()),
         };
-        let mut result = Cleared { values: bad.iter().map(|(p, _)| p.to_string()).collect(), key_works, removed: false, moved_key: None };
-        if !delete || bad.is_empty() || !(key_works || key_is_lost) {
+        let mut result = Cleared { values: bad.iter().map(|(p, _)| p.to_string()).collect(), key: fit, removed: false, moved_key: None };
+        if !delete || bad.is_empty() || !(fit == KeyFit::Belongs || key_is_lost) {
             return Ok(result);
         }
         self.with(|c| {
@@ -511,16 +536,22 @@ impl Db {
     }
 
     /// Put the key written down as `recovery_key` at `path`, for a restored database or a lost key
-    /// file. It must be the key of whatever this database holds encrypted. A different key file
-    /// already there is kept next to it under another name, whose path is returned.
+    /// file. It must open something of whatever this database holds encrypted, and it never takes the
+    /// place of a key that fits better. A different key file already there is kept next to it under
+    /// another name, whose path is returned.
     pub fn import_key(&self, path: &Path, recovery_key: &str) -> Result<Option<PathBuf>> {
         let key = SecretKey::from_recovery_key(recovery_key)?;
         let sealed: Vec<_> = self.with(stored_secrets)?.into_iter().filter(|(_, v)| is_sealed(v)).collect();
-        if unreadable(&key, &sealed).is_err() {
+        let fit = check(&key, &sealed).0;
+        if fit == KeyFit::OpensNothing {
             bail!("that recovery key does not belong to {}: it cannot read the secrets there. Nothing was changed. When restoring a backup, put the database back first", self.describe());
         }
-        if matches!(SecretKey::load(path), Ok(Some(current)) if current.seed == key.seed) {
+        let current = SecretKey::load(path).ok().flatten();
+        if current.as_ref().is_some_and(|c| c.seed == key.seed) {
             return Ok(None);
+        }
+        if fit == KeyFit::Unsure && current.is_some_and(|c| check(&c, &sealed).0 == KeyFit::Belongs) {
+            bail!("that recovery key reads only some of the secrets in {}, and the key that belongs there is already in place at {}. Nothing was changed. To use it all the same, move that file away first", self.describe(), path.display());
         }
         if std::fs::symlink_metadata(path).is_err() {
             key.write_new(path)?;
@@ -866,7 +897,7 @@ mod tests {
         damage(&db, "settings", "value", "key = 'alert_webhook_secret'");
         let damaged = all_raw(&db);
         let listed = db.clear_unreadable(&key, false, true).unwrap();
-        assert_eq!((listed.values.len(), listed.key_works, listed.removed), (7, true, false), "{:?}", listed.values);
+        assert_eq!((listed.values.len(), listed.key, listed.removed), (7, KeyFit::Belongs, false), "{:?}", listed.values);
         assert!(listed.values.contains(&format!("the two-factor key of user {u}")), "{:?}", listed.values);
         assert_eq!(all_raw(&db), damaged);
 
@@ -899,7 +930,7 @@ mod tests {
                 std::fs::write(&key, text).unwrap();
             }
             let found = db.clear_unreadable(&key, true, false).unwrap();
-            assert_eq!((found.values.len(), found.key_works, found.removed), (before.len(), false, false), "{content:?}");
+            assert_eq!((found.values.len(), found.key, found.removed), (before.len(), KeyFit::OpensNothing, false), "{content:?}");
             assert_eq!(all_raw(&db), before, "{content:?}");
             assert_eq!(std::fs::read_to_string(&key).ok().as_deref(), content);
         }
@@ -916,6 +947,110 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("created the secret key")), "{notes:?}");
         assert_eq!(db.get_project(a).unwrap().unwrap().env, "");
         db.update_project_settings(a, "main", "A=again").unwrap();
+    }
+
+    /// A backup of server B was restored while server A was running, and A then saved something.
+    #[test]
+    fn a_key_that_reads_only_what_was_saved_since_a_restore_is_not_taken_for_the_right_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("secret.key");
+        let (db, p, ..) = with_secrets(&key);
+        let of_b = SecretKey::load(&key).unwrap().unwrap().to_recovery_key();
+        let a = SecretKey::generate();
+        std::fs::remove_file(&key).unwrap();
+        a.write_new(&key).unwrap();
+        let since = db.create_project("since", "/r", "main").unwrap();
+        db.clone().with_key(Arc::new(SecretKey::load(&key).unwrap().unwrap())).update_project_settings(since, "main", "A=since").unwrap();
+        let before = all_raw(&db);
+
+        // It does not start, loses nothing, and asks for the other key.
+        let err = db.clone().unlock(&key).err().unwrap().to_string();
+        assert!(err.contains("damaged, or encrypted with another key") && err.contains("rhinoserve key import"), "{err}");
+        assert!(!err.contains("delete") && !err.contains("remove") && !err.contains(&format!("the variables of project {since}")), "{err}");
+        let found = db.clear_unreadable(&key, true, false).unwrap();
+        assert_eq!((found.values.len(), found.key, found.removed), (before.len() - 1, KeyFit::Unsure, false), "{:?}", found.values);
+        assert_eq!(all_raw(&db), before);
+        assert_eq!(SecretKey::load(&key).unwrap().unwrap().seed, a.seed);
+
+        // The same if the settings were not restored: it must not put its own mark there.
+        let mark = before.iter().find(|(name, _)| name.contains("the mark")).unwrap().1.clone();
+        db.delete_setting(KEY_CHECK).unwrap();
+        assert!(db.clone().unlock(&key).err().unwrap().to_string().contains("rhinoserve key import"));
+        assert!(!db.clear_unreadable(&key, true, false).unwrap().removed);
+        assert_eq!(all_raw(&db).len(), before.len() - 1);
+        db.with(|c| Ok(c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", params![KEY_CHECK, mark])?)).unwrap();
+
+        // With that key everything of B is back. What A saved stays too, and so does A's key.
+        let aside = db.import_key(&key, &of_b).unwrap().unwrap();
+        assert_eq!(SecretKey::load(&aside).unwrap().unwrap().seed, a.seed);
+        let (open, notes) = db.clone().unlock(&key).unwrap();
+        assert!(notes[0].contains(&format!("the variables of project {since}. They are damaged, or encrypted with another key")), "{notes:?}");
+        assert_eq!(open.get_project(p).unwrap().unwrap().env, "A=1");
+        assert_eq!(all_raw(&db), before);
+
+        // Without it, only what A cannot read goes, and only when its key is said to be lost.
+        std::fs::rename(&aside, &key).unwrap();
+        assert!(db.clear_unreadable(&key, true, true).unwrap().removed);
+        let (open, notes) = db.unlock(&key).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(open.get_project(since).unwrap().unwrap().env, "A=since");
+        assert_eq!(open.get_project(p).unwrap().unwrap().env, "");
+    }
+
+    /// Only the projects came from another server.
+    #[test]
+    fn secrets_brought_from_another_server_are_not_called_damaged_and_do_not_cost_the_key_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("secret.key");
+        let (db, p, ..) = with_secrets(&key);
+        let own = std::fs::read_to_string(&key).unwrap();
+        let other = SecretKey::generate();
+        db.with(|c| {
+            for (place, _) in stored_secrets(c)?.iter().filter(|(place, _)| place.table == "projects") {
+                let id: i64 = place.row.parse()?;
+                c.execute(&format!("UPDATE projects SET {} = ?2 WHERE id = ?1", place.column), params![id, other.seal(place, "OTHER=1")])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = all_raw(&db);
+
+        let (open, notes) = db.clone().unlock(&key).unwrap();
+        assert!(notes[0].starts_with("10 stored") && notes[0].contains("They are damaged, or encrypted with another key"), "{notes:?}");
+        assert_eq!(open.get_setting("alert_webhook_url").unwrap().as_deref(), Some("https://hooks.example"));
+        assert!(is_unreadable(open.get_project(p)));
+        let found = db.clear_unreadable(&key, false, false).unwrap();
+        assert_eq!((found.values.len(), found.key), (10, KeyFit::Belongs));
+
+        // The other key reads something here, but must not replace the one that belongs.
+        let err = db.import_key(&key, &other.to_recovery_key()).unwrap_err().to_string();
+        assert!(err.contains("reads only some") && err.contains("already in place"), "{err}");
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), own);
+
+        // If that is gone, it may, so that somebody who has only this one is not turned away.
+        std::fs::remove_file(&key).unwrap();
+        db.import_key(&key, &other.to_recovery_key()).unwrap();
+        assert!(db.clone().unlock(&key).err().unwrap().to_string().contains("key import"));
+        db.import_key(&key, &own).unwrap();
+        assert!(db.clone().unlock(&key).is_ok());
+        assert_eq!(all_raw(&db), before);
+    }
+
+    #[test]
+    fn a_damaged_mark_alone_does_not_stop_the_start_but_is_not_cleared_lightly() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("secret.key");
+        let (db, p, ..) = with_secrets(&key);
+        damage(&db, "settings", "value", &format!("key = '{KEY_CHECK}'"));
+        let before = all_raw(&db);
+        let (open, notes) = db.clone().unlock(&key).unwrap();
+        assert!(notes[0].contains("the mark that shows which key belongs here"), "{notes:?}");
+        assert_eq!(open.get_project(p).unwrap().unwrap().env, "A=1");
+        assert!(!db.clear_unreadable(&key, true, false).unwrap().removed);
+        assert_eq!(all_raw(&db), before);
+        assert!(db.clear_unreadable(&key, true, true).unwrap().removed);
+        assert!(db.clone().unlock(&key).unwrap().1.is_empty());
+        assert_eq!(all_raw(&db).len(), before.len(), "there is a new one");
     }
 
     #[test]
