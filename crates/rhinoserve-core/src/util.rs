@@ -190,6 +190,9 @@ mod tests {
         let err = read_regular(&link).unwrap_err().to_string();
         assert!(err.contains("regular file"), "{err}");
         assert!(read_regular(dir.path()).is_err());
+        // A file with a hole: large to read, and nothing on the disk.
+        std::fs::File::create(&real).unwrap().set_len(MAX_READ + 1).unwrap();
+        assert!(read_regular(&real).unwrap_err().to_string().contains("larger than 2 MB"));
         assert_eq!(read_regular(&dir.path().join("missing")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 

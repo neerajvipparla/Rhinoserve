@@ -751,7 +751,7 @@ pub(crate) fn render_project_in(
         previews: &preview_rows,
         hook_url: &hook_url,
         base_url: &base_url,
-        source_problem: state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).cloned(),
+        source_problem: state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).filter(|_| p.auto_deploy).cloned(),
         poll_secs: state.opts.poll_interval.map(|d| d.as_secs()),
         uptime: &uptime,
         resources: &resources,

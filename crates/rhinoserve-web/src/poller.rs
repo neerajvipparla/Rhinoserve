@@ -26,7 +26,12 @@ pub async fn poll_once(state: &AppState) -> Result<()> {
         let found = sources::look(state, &project).await.map(|look| look.commit);
         // Said once, and on the project page for as long as it lasts: nobody reads a log to find out why
         // a push was not deployed.
-        let problem = found.as_ref().err().map(|e| format!("{e:#}"));
+        let problem = match &found {
+            Err(e) => Some(format!("{e:#}")),
+            // For a preview it is no problem; see below.
+            Ok(None) if project.parent_id.is_none() => Some(format!("the repository has no branch `{}`", project.branch)),
+            Ok(_) => None,
+        };
         let before = {
             let mut problems = state.source_problems.lock().unwrap_or_else(|e| e.into_inner());
             match &problem {
@@ -53,8 +58,7 @@ pub async fn poll_once(state: &AppState) -> Result<()> {
                 state.audit("poller", "", "preview.delete", &project.name, &format!("branch {} no longer exists", project.branch));
                 crate::previews::spawn_delete(state, vec![project.id]);
             }
-            Ok(None) => tracing::warn!("{}: branch {} not found on the remote", project.name, project.branch),
-            Err(_) => {}
+            Ok(None) | Err(_) => {}
         }
     }
     Ok(())

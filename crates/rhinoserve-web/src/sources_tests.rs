@@ -6,7 +6,7 @@ use crate::{deploy, poller, sources, uploads};
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
-use rhinoserve_core::config::ProjectConfig;
+use rhinoserve_core::config::{CommandOverrides, ProjectConfig};
 use rhinoserve_core::models::{Deploy, RunKind, status};
 use rhinoserve_core::{auth, ssh};
 use std::net::SocketAddr;
@@ -89,6 +89,9 @@ const HOST_LINE: &str = "git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOM
 async fn an_upload_goes_live_like_a_deploy_and_can_be_rolled_back_to() {
     let (state, cookie) = signed_in();
     let p = state.db.create_project("site", "", "main").unwrap();
+    // Meant for builds on this server, which an upload does not have.
+    let overrides = CommandOverrides { build: Some("exit 1".into()), install: Some("exit 1".into()), ..Default::default() };
+    state.db.set_commands(p, &overrides).unwrap();
     let path = format!("/api/v1/projects/{p}/upload");
     let first = packed("echo one >index.html && mkdir -p sub && echo x >sub/a");
     let hash = {
@@ -100,6 +103,7 @@ async fn an_upload_goes_live_like_a_deploy_and_can_be_rolled_back_to() {
     let one = finished(&state, deploy_of(&answer)).await;
     assert_eq!((one.status.as_str(), one.source.as_str(), one.error.as_deref()), (status::LIVE, "upload", None));
     assert_eq!((one.commit_sha.as_deref(), one.commit_message.as_deref()), (Some("abc1234"), Some("Größer: <b>")));
+    assert!(!log_of(&state, &one).contains("own install"));
     let release = state.paths.release_dir(p, one.id);
     assert_eq!(std::fs::read_to_string(release.join("index.html")).unwrap(), "one\n");
     assert!(release.join("sub/a").exists());
@@ -339,7 +343,12 @@ async fn a_poll_that_fails_is_shown_on_the_page_until_it_works_again() {
     poller::poll_once(&state).await.unwrap();
     let (_, page) = send(&state, &cookie, "GET", &format!("/projects/{p}"), &[], "").await;
     assert!(page.contains("New commits are not noticed: there is no Git repository"), "{page}");
+    state.db.update_project_settings(p, "gone", "").unwrap();
     state.db.set_repo_url(p, &repo.path().to_string_lossy()).unwrap();
+    poller::poll_once(&state).await.unwrap();
+    let (_, page) = send(&state, &cookie, "GET", &format!("/projects/{p}"), &[], "").await;
+    assert!(page.contains("New commits are not noticed: the repository has no branch `gone`"), "{page}");
+    state.db.update_project_settings(p, "main", "").unwrap();
     poller::poll_once(&state).await.unwrap();
     let (_, page) = send(&state, &cookie, "GET", &format!("/projects/{p}"), &[], "").await;
     assert!(!page.contains("New commits are not noticed"));

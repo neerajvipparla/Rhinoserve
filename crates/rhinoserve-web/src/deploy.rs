@@ -397,7 +397,10 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
     // ---- plan + build ----
     db.set_deploy_status(deploy_id, status::BUILDING)?;
     let mut cfg = read_config(&release, log)?;
-    let overrides = command_overrides(state, &project)?;
+    let mut overrides = command_overrides(state, &project)?;
+    if uploaded {
+        (overrides.install, overrides.build) = (None, None);
+    }
     if !overrides.is_empty() {
         cfg.apply_overrides(&overrides);
         append_log(log, &format!("using the project's own {} command(s) from its settings", overrides.set_fields().join(", ")));

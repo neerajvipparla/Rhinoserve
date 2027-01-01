@@ -108,9 +108,19 @@ pub enum Failure {
 }
 
 /// The report of work that has ended. Anything could be in it, if what it read took it over.
+/// Whoever wrote it may have been taken over by what it fetched, so nothing in it is believed.
 pub fn read_report(dir: &Path) -> Result<Report> {
     let text = read_regular(&dir.join(REPORT)).context("reading what the fetch reported")?;
-    serde_json::from_str(&text).context("reading what the fetch reported")
+    let mut report: Report = serde_json::from_str(&text).context("reading what the fetch reported")?;
+    if report.commit.as_ref().is_some_and(|c| !matches!(c.len(), 40 | 64) || !c.bytes().all(|b| b.is_ascii_hexdigit())) {
+        bail!("what the fetch reported as the commit is not a commit id");
+    }
+    report.message = report.message.as_deref().map(one_line);
+    report.failure = report.failure.map(|f| match f {
+        Failure::Git(said) => Failure::Git(tail(&said)),
+        Failure::Plain(why) => Failure::Plain(tail(&why)),
+    });
+    Ok(report)
 }
 
 /// `rhinoserve fetch-worker <dir>`: systemd hands over the key, if there is one, as a credential.
@@ -895,6 +905,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(place.at("tree/deep/er/up")).unwrap(), "binary");
         assert_eq!(std::fs::metadata(place.at("tree/again")).unwrap().mode() & 0o777, 0o755);
         assert_eq!(std::fs::metadata(place.at("tree/deep/er/file")).unwrap().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn a_report_is_not_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |report: &str| {
+            std::fs::write(dir.path().join(REPORT), report).unwrap();
+            read_report(dir.path())
+        };
+        let report = |commit: &str| format!(r#"{{"commit":"{commit}","message":"a\nb","new_hosts":[],"failure":null}}"#);
+        assert_eq!(read(&report(&"a1".repeat(20))).unwrap().message.as_deref(), Some("a"));
+        for commit in ["", "abc", "é".repeat(20).as_str(), "../".repeat(20).as_str()] {
+            assert!(read(&report(commit)).is_err(), "{commit}");
+        }
     }
 
     #[test]
