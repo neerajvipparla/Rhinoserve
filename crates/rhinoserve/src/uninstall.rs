@@ -34,7 +34,9 @@ const DATA: [&str; 18] = [
     "rhinoserve.db-journal", "rhinoserve.db-wal", "rhinoserve.db-shm", "rhinoserve.db.partial", "rhinoserve.db",
 ];
 /// What it keeps in the folder for programs.
-const PROGRAMS: [&str; 4] = ["caddy", "caddy.new", "download", "check"];
+const PROGRAMS: [&str; 5] = ["caddy", "caddy.new", "download", "check", "tools"];
+/// Whoever installs the shared tools. It has no home and no files but those.
+const TOOLS_USER: &str = "rhinoserve-tools";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -95,7 +97,8 @@ pub fn run(sys: &Sys, args: &Args) -> Result<()> {
         result => step("removed the swap file", result.map(drop)),
     }
     step("removed the unit files", remove_units(sys));
-    for user in &project_users(sys)? {
+    let tools_user = std::fs::read_to_string(sys.path("/etc/passwd"))?.lines().any(|l| l.split(':').next() == Some(TOOLS_USER)).then(|| TOOLS_USER.to_string());
+    for user in project_users(sys)?.iter().chain(&tools_user) {
         step(&format!("removed the user {user}"), sys.run("userdel", &[user]).map(drop));
     }
     // The link the move from serveit made. One the owner made leads somewhere else.

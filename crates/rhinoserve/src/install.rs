@@ -740,6 +740,21 @@ mod tests {
         }
     }
 
+    /// Node, Python and Go are installed there by a user of their own, for all projects.
+    #[test]
+    fn the_shared_tools_and_their_user_go_and_what_a_link_in_there_leads_to_stays() {
+        let s = in_use();
+        s.write("/opt/rhinoserve/tools/node-22/bin/node", "node");
+        s.write("/home/owner/file", "not ours");
+        for (link, to) in [("/opt/rhinoserve/tools/node-22/folder", "/home/owner"), ("/opt/rhinoserve/tools/file", "/home/owner/file")] {
+            std::os::unix::fs::symlink(s.path(to), s.path(link)).unwrap();
+        }
+        s.write("/etc/passwd", "root:x:0:0::/root:/bin/sh\nrhinoserve-tools:x:992:992::/nonexistent:/x\n");
+        uninstall::run(&s.sys, &KEEP).unwrap();
+        assert!(!s.exists(OPT_DIR) && s.read("/home/owner/file") == "not ours");
+        assert_eq!(s.calls("userdel"), ["rhinoserve-tools"]);
+    }
+
     #[test]
     fn what_starts_while_the_question_is_open_is_stopped_as_well() {
         let s = in_use();
