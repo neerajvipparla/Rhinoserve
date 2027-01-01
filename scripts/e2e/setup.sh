@@ -13,7 +13,15 @@ if [ -n "${RHINOSERVE_BIN:-}" ]; then BIN="$RHINOSERVE_BIN"; else cargo build -q
 if [ "$MODE" = system ]; then
   WORK="$(mktemp -d /root/rhinoserve-setup.XXXXXX)"; DATA=/srv/rhinoserve-e2e-setup
   [ ! -e /etc/systemd/system/rhinoserve.service ] && [ ! -e /etc/rhinoserve/rhinoserve.env ] || { echo "Rhino Serve is installed here already. Uninstall it first"; exit 2; }
-else WORK="$(mktemp -d)"; DATA="$WORK/data"; fi
+else
+  WORK="$(mktemp -d)"; DATA="$WORK/data"
+  # Nothing of the developer's: no keychain (Apple's Git asks it for every http(s) address, and stores
+  # there what worked), no Git settings, no SSH agent. The server passes this on to the Git it starts.
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 HOME="$WORK/home"
+  unset SSH_AUTH_SOCK
+  mkdir -p "$HOME"
+  [ -z "$(git config --get-all credential.helper)" ] || { echo "refusing to run: Git would use a credential helper"; exit 1; }
+fi
 [ ! -e "$DATA" ] || { echo "$DATA exists: left by an earlier run? Remove it first"; exit 2; }
 PORT="${PORT:-18280}"
 PPORT="${PPORT:-$((PORT + 1000))}"
@@ -167,8 +175,11 @@ pass "the recovery key needs the password, and the owner's word that it is saved
 mkdir "$WORK/hello" && git -C "$WORK/hello" init -q -b main && echo '<h1>Hello from the setup</h1>' >"$WORK/hello/index.html"
 git -C "$WORK/hello" add -A && git -C "$WORK/hello" -c user.name=t -c user.email=t@t commit -q -m "first"
 [ "$(post /setup/project -d 'repo_url=nonsense&name=hello&branch=main')" = 400 ] && text | has "The repository address must start with" || fail "a bad repository address is not explained"
-[ "$(post /setup/project --data-urlencode "repo_url=$WORK/hello" -d 'name=hello&branch=main')" = 303 ] || fail "the project was not created"
+[ "$(post /setup/project --data-urlencode "repo_url=$WORK/helo" -d 'name=hello&branch=main')" = 303 ] || fail "the project was not created"
 PROJECT="$(sql "SELECT id FROM projects")"
+[ "$(post /setup/address --data-urlencode "project=$(about project)" --data-urlencode "repo_url=$WORK/hello")" = 303 ] || fail "the address was not saved"
+[ "$(sql "SELECT id, repo_url FROM projects")" = "$PROJECT|$WORK/hello" ] || fail "the address was not corrected"
+pass "a mistyped address is corrected without a new project"
 
 stop_server; start_server
 [ "$(step)" = Database ] || fail "after a restart the setup is at $(step)"

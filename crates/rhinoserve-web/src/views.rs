@@ -208,18 +208,19 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
 pub fn new_project(user: &str, error: Option<&str>, name: &str, repo: &str, branch: &str, local_repos: &[String]) -> Markup {
     page("New project", Some(user), Nav::Projects, false, html! {
         a.crumb href="/" { (icon("back")) "Projects" }
-        (page_head("New project", Some("One app, built from a Git repository."), html! {}))
+        (page_head("New project", Some("One app, built from a Git repository or uploaded as a finished build."), html! {}))
         @if let Some(e) = error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
         form method="post" action="/projects" style="max-width:640px" {
             (card(None, None, html! {
                 div.field { label for="n" { "Name" } input.input #n type="text" name="name" value=(name) placeholder="my-api" required; p.help { "Lowercase letters, digits and dashes." } }
                 div.field {
                     label for="r" { "Repository" }
-                    input.input #r type="text" name="repo_url" value=(repo) placeholder="https://github.com/you/app.git or /path/to/repo" required list=[(!local_repos.is_empty()).then_some("local-repos")] autocomplete="off";
+                    input.input #r type="text" name="repo_url" value=(repo) placeholder="git@github.com:you/app.git" list=[(!local_repos.is_empty()).then_some("local-repos")] autocomplete="off";
                     @if !local_repos.is_empty() {
                         datalist #local-repos { @for r in local_repos { option value=(r) {} } }
                         p.help { "Pick a folder from the list, or type a URL or path." }
                     }
+                    p.help { "For a private repository use its SSH address (git@…). You get a key for it on the next page. Leave this empty if you will only upload builds." }
                 }
                 div.field { label for="b" { "Branch" } input.input #b type="text" name="branch" value=(branch) required; }
                 div.field { button.btn type="submit" { "Create project" } }
@@ -278,6 +279,10 @@ pub struct ProjectPage<'a> {
     pub previews: &'a [PreviewRow],
     /// Where the Git host should send push events, e.g. `https://deploy.example.com/hooks/github/3`.
     pub hook_url: &'a str,
+    /// The dashboard's own address, e.g. `https://deploy.example.com`.
+    pub base_url: &'a str,
+    /// Why the last look for new commits failed.
+    pub source_problem: Option<String>,
     /// It only works on this machine.
     pub hook_is_local: bool,
     pub poll_secs: Option<u64>,
@@ -323,7 +328,8 @@ pub fn project(v: &ProjectPage) -> Markup {
                     @else if v.uptime.down_alert { span.badge.destructive data-health="down" { span.dot.down {} "down" } }
                     @else if v.uptime.last.as_ref().is_some_and(|c| c.ok) { span.badge.success data-health="up" { span.dot.up {} "up" } }
                 }
-                p.muted { span.mono { (redact_url(&p.repo_url)) } " · branch " code { (p.branch) } }
+                @if p.has_repo() { p.muted { span.mono { (redact_url(&p.repo_url)) } " · branch " code { (p.branch) } } }
+                @else { p.muted { "Takes uploads only" } }
             }
             div.actions {
                 a.btn.outline href=(format!("/projects/{}/logs", p.id)) { (icon("terminal")) "Logs" }
@@ -333,9 +339,11 @@ pub fn project(v: &ProjectPage) -> Markup {
                         button.btn.outline type="submit" { (icon("stop")) "Stop" }
                     }
                 }
-                form method="post" action=(format!("/projects/{}/deploy", p.id)) {
-                    button.btn type="submit" { (icon("play")) "Deploy " (p.branch) }
-                }
+                @if p.has_repo() {
+                    form method="post" action=(format!("/projects/{}/deploy", p.id)) {
+                        button.btn type="submit" { (icon("play")) "Deploy " (p.branch) }
+                    }
+                } @else { a.btn href="#upload" { "Upload a build" } }
             }
         }
         @if let Some(parent) = v.parent {
@@ -369,7 +377,7 @@ pub fn project(v: &ProjectPage) -> Markup {
             (uptime_card(v))
 
             (card_flush("Deploys", html! {}, html! {
-                @if v.deploys.is_empty() { (empty("No deploys yet. Press Deploy to build this branch.")) }
+                @if v.deploys.is_empty() { (empty(if p.has_repo() { "No deploys yet. Press Deploy to build this branch." } else { "No deploys yet. Upload a build to start." })) }
                 @else {
                     div.table-wrap { table {
                         thead { tr { th { "#" } th { "Status" } th { "Commit" } th { "Branch" } th { "Source" } th { "Started" } th {} } }
@@ -378,7 +386,8 @@ pub fn project(v: &ProjectPage) -> Markup {
                                 tr {
                                     td { a href=(format!("/projects/{}/deploys/{}", p.id, d.id)) { (d.id) } }
                                     td { (status_badge(&d.status)) }
-                                    td.mono { (short(&d.commit_sha)) }
+                                    td { span.mono { (short(&d.commit_sha)) }
+                                        @if let Some(message) = &d.commit_message { div.muted.small.nowrap style="max-width:280px;overflow:hidden;text-overflow:ellipsis" title=(message) { (message) } } }
                                     td.mono { (d.branch) }
                                     td.muted { (d.source) }
                                     td.muted.nowrap { (fmt_ts(d.created_at)) }
@@ -417,8 +426,12 @@ pub fn project(v: &ProjectPage) -> Markup {
             }))
 
             @if v.parent.is_none() {
-                (auto_deploy_section(v))
-                (previews_section(v))
+                (crate::source_ui::source_card(v))
+                (crate::source_ui::upload_card(v))
+                @if p.has_repo() {
+                    (auto_deploy_section(v))
+                    (previews_section(v))
+                }
                 (card(Some("Settings"), Some("The branch to deploy and the environment your app runs with."), html! {
                     form method="post" action=(format!("/projects/{}/settings", p.id)) {
                         div.field { label for="b" { "Branch to deploy" } input.input #b type="text" name="branch" value=(p.branch) required; }
@@ -788,6 +801,7 @@ pub fn deploy_page(user: &str, p: &Project, d: &Deploy) -> Markup {
             div.titles {
                 div.row { h1 { "Deploy #" (d.id) } span #status { (status_badge(&d.status)) } }
                 p.muted { code { (short(&d.commit_sha)) } " · " span.mono { (d.branch) } " · " (d.source) }
+                @if let Some(message) = &d.commit_message { p.muted { (message) } }
             }
             div.actions {
                 @if status::is_active(&d.status) {

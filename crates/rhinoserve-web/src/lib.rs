@@ -21,10 +21,15 @@ pub mod routes;
 pub mod setup;
 #[cfg(test)]
 mod setup_tests;
+pub mod source_ui;
+pub mod sources;
+#[cfg(test)]
+mod sources_tests;
 pub mod state;
 pub mod tokens;
 pub mod tools;
 pub mod ui;
+pub mod uploads;
 pub mod views;
 
 use anyhow::{Context, Result};

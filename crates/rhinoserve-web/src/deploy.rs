@@ -6,22 +6,21 @@
 //! waits for another project's build does not keep its own project from being stopped or rolled back.
 
 use crate::state::AppState;
+use crate::{sources, uploads};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::FutureExt;
 use rhinoserve_core::config::{self, ProjectConfig};
 use rhinoserve_core::models::{Plan, Project, status};
-use rhinoserve_run::exec::{append_log, hand_over, private_dir, remove_dir, run_capture, run_git};
+use rhinoserve_run::exec::{append_log, hand_over, remove_dir};
 use rhinoserve_proxy::{DASHBOARD, Upstream};
 use rhinoserve_run::{BuildStep, StartSpec, StepEnd, alloc_port, health, stats};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// For all of a deploy's build steps together. Overridable for tests, and for a project that really
 /// takes longer (up to a day).
 fn build_timeout() -> Duration {
@@ -49,6 +48,9 @@ pub async fn trigger(state: &AppState, project_id: i64, source: &str) -> Result<
         .db
         .get_project(project_id)?
         .ok_or_else(|| anyhow!("project not found"))?;
+    if !project.has_repo() {
+        bail!(sources::NO_REPO);
+    }
     let deploy_id = state.db.create_deploy(project_id, &project.branch, source)?;
     spawn_deploy(state, project_id, deploy_id);
     Ok(deploy_id)
@@ -117,7 +119,7 @@ async fn abandon(state: &AppState, project_id: i64, deploy_id: i64, task: JoinHa
     let note = stopped.as_ref().map_or_else(|e| format!("{e:#}"), |()| "deploy cancelled".into());
     append_log(&state.paths.build_log(project_id, deploy_id), &note);
     state.db.cancel_deploy(deploy_id)?;
-    remove_dirs(vec![state.paths.release_dir(project_id, deploy_id)]).await;
+    remove_dirs(sources::files_of(state, project_id, deploy_id)).await;
     stopped
 }
 
@@ -137,8 +139,8 @@ pub async fn stop_builds(state: &AppState) {
     }
 }
 
-/// Delete release directories, off the async threads: they can hold a huge `node_modules`.
-async fn remove_dirs(dirs: Vec<PathBuf>) {
+/// Delete directories or files, off the async threads: a release can hold a huge `node_modules`.
+pub(crate) async fn remove_dirs(dirs: Vec<PathBuf>) {
     let _ = tokio::task::spawn_blocking(move || {
         for dir in dirs {
             if let Err(e) = remove_dir(&dir) {
@@ -256,9 +258,17 @@ async fn run(
             lock.lock().await
         }
     };
-    // Gone if the project was deleted meanwhile; then there is nothing to report and nowhere to log.
+    // SQLite gives the number of a deleted deploy to the next one. If that is being looked after by a
+    // task of its own, everything under this number is its business.
+    if state.deploy_tasks.lock().unwrap_or_else(|e| e.into_inner()).get(&deploy_id).is_none_or(|t| t.id() != tokio::task::id()) {
+        return;
+    }
+    // Gone if the project was deleted meanwhile; then there is nothing to report and nowhere to log,
+    // but an upload may still be there.
     // Not being able to tell is different: the deploy has to end one way or the other.
-    if !matches!(state.db.get_deploy(deploy_id), Ok(None)) {
+    if matches!(state.db.get_deploy(deploy_id), Ok(None)) {
+        remove_dirs(sources::files_of(&state, project_id, deploy_id)).await;
+    } else {
         match execute(&state, project_id, deploy_id, &log, turn).await {
             Ok(()) => crate::alerts::notify_deploy(&state, project_id, deploy_id, None),
             Err(e) => fail(&state, project_id, deploy_id, &format!("{e:#}")).await,
@@ -273,7 +283,7 @@ async fn run(
 /// Record that a deploy failed, tell people, and clean up after it.
 async fn fail(state: &AppState, project_id: i64, deploy_id: i64, why: &str) {
     end_failed(state, project_id, deploy_id, why).await;
-    remove_dirs(vec![state.paths.release_dir(project_id, deploy_id)]).await;
+    remove_dirs(sources::files_of(state, project_id, deploy_id)).await;
 }
 
 /// [`fail`], without deleting the release's files.
@@ -304,18 +314,6 @@ fn building_now(state: &AppState) -> String {
     at_work
         .and_then(|d| Some(format!("{} (deploy {})", state.db.get_project(d.project_id).ok()??.name, d.id)))
         .unwrap_or_else(|| "another project".into())
-}
-
-pub(crate) fn git(args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        // ssh does not read stdin, so a host-key or passphrase prompt would hang forever.
-        // `accept-new` trusts a host on first contact and still refuses a changed key.
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new")
-        // No `ext::` or other exotic transports, whatever the repo URL says.
-        .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh");
-    cmd
 }
 
 /// Why a deploy cannot start on a disk with this many bytes free, if it cannot.
@@ -385,63 +383,45 @@ async fn execute(state: &AppState, project_id: i64, deploy_id: i64, log: &Path, 
 
     // ---- clone / fetch ----
     db.set_deploy_status(deploy_id, status::CLONING)?;
-    append_log(log, &format!("deploy {deploy_id}: {} @ {}", rhinoserve_core::util::redact_url(&project.repo_url), project.branch));
-    let repo = paths.repo_dir(project_id);
-    let repo_s = repo.to_string_lossy().into_owned();
     std::fs::create_dir_all(paths.project_dir(project_id))?;
     // Under systemd: the project's own unprivileged user. Builds must not run repo scripts as root.
     let sandbox = state.runner.prepare_project(project_id).await?;
-    if repo.join("HEAD").exists() {
-        run_ok(git(&["--git-dir", &repo_s, "remote", "update", "--prune"]), log, GIT_TIMEOUT, "git fetch").await?;
+    let uploaded = db.get_deploy(deploy_id)?.is_some_and(|d| d.is_upload());
+    if uploaded {
+        append_log(log, &format!("deploy {deploy_id}: an upload"));
+        sources::unpack(state, &project, deploy_id, log).await?;
     } else {
-        run_ok(
-            git(&["clone", "--mirror", "--", &project.repo_url, &repo_s]),
-            log,
-            GIT_TIMEOUT,
-            "git clone",
-        )
-        .await?;
+        append_log(log, &format!("deploy {deploy_id}: {} @ {}", rhinoserve_core::util::redact_url(&project.repo_url), project.branch));
+        let (sha, message) = sources::fetch(state, &project, deploy_id, log).await?;
+        db.set_deploy_commit(deploy_id, &sha)?;
+        append_log(log, &format!("commit {sha}"));
+        if let Some(message) = message {
+            db.set_deploy_message(deploy_id, &message)?;
+        }
     }
-    let reference = format!("refs/heads/{}^{{commit}}", project.branch);
-    let sha = run_capture(
-        git(&["--git-dir", &repo_s, "rev-parse", "--verify", "--quiet", &reference]),
-        log,
-        GIT_TIMEOUT,
-    )
-    .await
-    .map_err(|_| anyhow!("branch `{}` not found in the repository", project.branch))?;
-    if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("unexpected commit id `{sha}`");
-    }
-    db.set_deploy_commit(deploy_id, &sha)?;
-    append_log(log, &format!("commit {sha}"));
-
     let release = paths.release_dir(project_id, deploy_id);
-    private_dir(&release)?;
-    let mut archive = Command::new("sh");
-    archive
-        .args(["-c", r#"git --git-dir "$1" archive "$2" | tar -x -C "$3""#, "sh"])
-        .arg(&repo)
-        .arg(&sha)
-        .arg(&release);
-    run_ok(archive, log, GIT_TIMEOUT, "checkout").await?;
+    remove_dirs(vec![paths.repo_dir(project_id)]).await;
 
     // ---- plan + build ----
     db.set_deploy_status(deploy_id, status::BUILDING)?;
     let overrides = command_overrides(state, &project)?;
-    if !overrides.is_empty() {
-        append_log(log, &format!("using the project's own {} command(s) from its settings", overrides.set_fields().join(", ")));
-    }
+    let mut own = overrides.set_fields();
     // How long this takes is up to the repository, and the proxy runs on the async threads.
     let (dir, to) = (release.clone(), log.to_path_buf());
     let (mut plan, tools, own_install) = tokio::task::spawn_blocking(move || {
         let mut cfg = read_config(&dir, &to)?;
         cfg.apply_overrides(&overrides);
-        let plan = rhinoserve_build::detect(&dir, &cfg)?;
-        let tools = rhinoserve_build::wanted_tools(&dir, &plan)?;
+        let plan = if uploaded { uploads::plan(&dir, &cfg)? } else { rhinoserve_build::detect(&dir, &cfg)? };
+        let mut tools = rhinoserve_build::wanted_tools(&dir, &plan)?;
+        // A Go program that was built elsewhere needs nothing to run.
+        tools.retain(|t| !uploaded || t.tool != "go" || rhinoserve_build::runs(&plan, &["go"]));
         anyhow::Ok((plan, tools, cfg.build.install.is_some()))
     })
     .await??;
+    own.retain(|field| !uploaded || plan.stack == "python" || !["install", "build"].contains(field));
+    if !own.is_empty() {
+        append_log(log, &format!("using the project's own {} command(s) from its settings", own.join(", ")));
+    }
     db.set_deploy_plan(deploy_id, &serde_json::to_string(&plan)?)?;
     append_log(log, &format!("detected {} ({})", plan.stack, describe(&plan)));
     if !plan.path.is_empty() && (own_install || plan.stack != "python") {
@@ -655,16 +635,6 @@ pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Resu
     result
 }
 
-async fn run_ok(cmd: Command, log: &Path, timeout: Duration, what: &str) -> Result<()> {
-    let status = run_git(cmd, log, timeout)
-        .await
-        .map_err(|e| anyhow!("{what}: {e}"))?;
-    if !status.success() {
-        bail!("{what} exited with {status}");
-    }
-    Ok(())
-}
-
 /// The build/start overrides set on the project page.
 pub fn command_overrides(state: &AppState, project: &Project) -> Result<config::CommandOverrides> {
     let source = settings_of(state, project)?;
@@ -799,6 +769,7 @@ pub async fn delete_project(state: &AppState, project_id: i64) -> Result<()> {
     state.db.delete_project(project_id)?;
     crate::ports::sync(state).await;
     let _ = state.db.delete_metrics(&format!("p:{project_id}"));
+    state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).remove(&project_id);
     crate::tools::prune(state).await;
     // The project is gone either way; someone has to know that not everything of it is.
     if let Err(e) = removed {
@@ -829,10 +800,9 @@ pub async fn reconcile(state: &AppState) {
     if let Err(e) = state.runner.stop_all_builds().await {
         tracing::error!("stopping builds from before the restart: {e:#}");
     }
-    let unfinished = state.db.unfinished_deploys().unwrap_or_else(|e| {
-        tracing::error!("listing unfinished deploys: {e:#}");
-        Vec::new()
-    });
+    let unfinished = state.db.unfinished_deploys().inspect_err(|e| tracing::error!("listing unfinished deploys: {e:#}"));
+    let all_known = unfinished.is_ok();
+    let unfinished = unfinished.unwrap_or_default();
     let (queued, interrupted): (Vec<_>, Vec<_>) = unfinished.into_iter().partition(|d| d.status == status::QUEUED);
     for d in &interrupted {
         tracing::warn!("deploy {} was {} when rhinoserve stopped; marking it as failed", d.id, d.status);
@@ -847,7 +817,11 @@ pub async fn reconcile(state: &AppState) {
         }
     };
     // Listed before anything is deployed again, so it cannot include a release being made.
-    let stale = stale_releases(state, &projects);
+    let mut stale = stale_releases(state, &projects);
+    // Otherwise an upload that still waits would count as left over.
+    if all_known {
+        stale.extend(sources::left_over(state, &queued));
+    }
     let (cleaning, ids) = (state.clone(), projects.iter().map(|p| p.id).collect::<Vec<_>>());
     tokio::spawn(async move {
         remove_dirs(stale).await;

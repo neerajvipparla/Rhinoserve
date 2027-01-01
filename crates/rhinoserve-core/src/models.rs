@@ -60,7 +60,8 @@ pub struct Project {
     pub id: i64,
     pub name: String,
     /// May hold a password if it was saved before those were refused: show it with
-    /// [`crate::util::redact_url`], as the JSON API does.
+    /// [`crate::util::redact_url`], as the JSON API does. Empty for a project that only receives
+    /// uploads: ask [`has_repo`](Self::has_repo).
     #[serde(serialize_with = "redacted")]
     pub repo_url: String,
     pub branch: String,
@@ -105,6 +106,14 @@ pub struct Project {
     /// The most memory the app may use. `None`: what `rhinoserve.toml` says, or no limit. A preview
     /// has none of its own and uses its parent's.
     pub memory_limit_mb: Option<u32>,
+    /// The private half of the project's own SSH key. `None`: the server's own SSH setup is used.
+    /// Like the next two, a preview has none of its own and uses its parent's.
+    #[serde(skip)]
+    pub deploy_key: Option<String>,
+    pub deploy_key_public: Option<String>,
+    /// `known_hosts` lines of Git hosts that were trusted the first time.
+    #[serde(skip)]
+    pub repo_host_keys: Option<String>,
     /// Why one of the secrets above could not be decrypted, if so. They are then left out, which is
     /// not the same as being empty: see [`secrets_ok`](Self::secrets_ok).
     #[serde(skip)]
@@ -112,6 +121,12 @@ pub struct Project {
 }
 
 impl Project {
+    /// `false` for a project that only receives builds made elsewhere. There is then nothing to
+    /// fetch: no "Deploy" button, no automatic deploys and no previews.
+    pub fn has_repo(&self) -> bool {
+        !self.repo_url.is_empty()
+    }
+
     /// An error if one of this project's secrets could not be decrypted. The lists of projects
     /// include such a project, so that one damaged value does not take the others down with it:
     /// call this before using the secrets of a project from a list. `get_project` has done so.
@@ -217,9 +232,18 @@ pub struct Deploy {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    /// The first line of it.
+    pub commit_message: Option<String>,
 }
 
 impl Deploy {
+    /// The `source` of a deploy whose files were uploaded rather than fetched.
+    pub const UPLOAD: &str = "upload";
+
+    pub fn is_upload(&self) -> bool {
+        self.source == Self::UPLOAD
+    }
+
     /// Taken down by the user rather than by a failure. A relaunch that failed after a restart
     /// is also `stopped`, but records why, so only this one stays down across restarts.
     pub fn stopped_on_purpose(&self) -> bool {

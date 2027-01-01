@@ -35,9 +35,24 @@ impl Paths {
         self.root.join("projects").join(project.to_string())
     }
 
-    /// Bare mirror of the project's remote.
+    /// Where older versions kept a copy of the project's repository. Each deploy now fetches only the
+    /// commit it needs, so this is only here to be deleted.
     pub fn repo_dir(&self, project: i64) -> PathBuf {
         self.project_dir(project).join("repo.git")
+    }
+
+    /// Work on hostile input, each piece in a folder of its own (see `sources.rs` in the web crate).
+    pub fn fetch_dir(&self) -> PathBuf {
+        self.root.join("fetch")
+    }
+
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.root.join("uploads")
+    }
+
+    /// The archive of a deploy that waits for its turn.
+    pub fn upload(&self, deploy: i64) -> PathBuf {
+        self.uploads_dir().join(format!("{deploy}.tar.gz"))
     }
 
     pub fn releases_dir(&self, project: i64) -> PathBuf {

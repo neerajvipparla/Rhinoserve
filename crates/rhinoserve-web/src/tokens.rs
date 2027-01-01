@@ -74,6 +74,18 @@ fn refuse(status: StatusCode, message: &str) -> Response {
     res
 }
 
+impl ApiAuth {
+    /// Whether the same request would still be let in. To be asked again when its body took long: a
+    /// token may have been revoked meanwhile, and a session ended.
+    pub fn still_valid(&self, state: &AppState, headers: &HeaderMap) -> anyhow::Result<bool> {
+        Ok(match (&self.token, bearer(headers)) {
+            (Some(token), Some(sent)) => state.db.user_for_api_token(&auth::sha256_hex(sent))?.is_some_and(|(_, now)| now.id == token.id),
+            (None, None) => session_of(state, headers)?.is_some_and(|(user, _)| user.id == self.user.id),
+            _ => false,
+        })
+    }
+}
+
 impl FromRequestParts<AppState> for ApiAuth {
     type Rejection = Response;
 

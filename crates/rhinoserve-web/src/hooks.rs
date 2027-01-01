@@ -177,6 +177,9 @@ fn branch_deleted(state: &AppState, project: &Project, branch: &str, ip: &str) -
 }
 
 fn branch_pushed(state: &AppState, project: &Project, branch: &str, sha: &str, ip: &str) -> anyhow::Result<Response> {
+    if !project.has_repo() {
+        return Ok(ignored("this project has no repository address, so there is nothing to fetch"));
+    }
     // Which project does this branch belong to: production, an existing preview, or a new one?
     let (target, evict) = if branch == project.branch {
         if !project.auto_deploy {

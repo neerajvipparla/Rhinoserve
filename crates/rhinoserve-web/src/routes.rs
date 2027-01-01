@@ -58,6 +58,7 @@ pub fn router(state: AppState) -> Router {
         .route("/setup/key", get(setup::back).post(setup::show_key))
         .route("/setup/key/saved", get(setup::back).post(setup::key_saved))
         .route("/setup/project", get(setup::back).post(setup::project))
+        .route("/setup/address", get(setup::back).post(setup::address))
         .route("/setup/database", get(setup::back).post(setup::database))
         .route("/setup/deploy", get(setup::back).post(setup::deploy))
         .route("/login", get(login_page).post(login).layer(DefaultBodyLimit::max(SIGN_IN_BODY)))
@@ -68,6 +69,7 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{id}", get(project_page))
         .route("/projects/{id}/deploy", post(trigger_deploy))
         .route("/projects/{id}/settings", post(save_settings))
+        .route("/projects/{id}/source", post(crate::source_ui::save))
         .route("/projects/{id}/doppler", post(save_doppler))
         .route("/projects/{id}/commands", post(save_commands))
         .route("/projects/{id}/public-port", post(save_public_port))
@@ -91,6 +93,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/projects", get(api_projects))
         .route("/api/v1/projects/{id}", get(api_project))
         .route("/api/v1/projects/{id}/deploy", post(api_trigger))
+        // It counts for itself, and never holds more than a piece in memory.
+        .route("/api/v1/projects/{id}/upload", post(crate::uploads::upload).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/deploys/{id}", get(api_deploy))
         .route("/projects/{id}/logs", get(app_log_page))
         .route("/projects/{id}/logs/stream", get(app_log_stream))
@@ -658,11 +662,11 @@ pub(crate) fn safe_to_repeat(repo: &str) -> &str {
     if util::redact_url(repo) == repo { repo } else { "" }
 }
 
-/// Create a project, or say what is wrong with what was typed.
+/// Create a project, or say what is wrong with what was typed. Without a repository it takes uploads.
 pub(crate) fn add_project(state: &AppState, user: &User, ip: &str, name: &str, repo: &str, branch: &str) -> Result<i64, String> {
-    util::validate_name(name).and_then(|_| util::validate_repo_url(repo)).and_then(|_| util::validate_branch(branch))?;
+    util::validate_name(name).and_then(|_| if repo.is_empty() { Ok(()) } else { util::validate_repo_url(repo) }).and_then(|_| util::validate_branch(branch))?;
     let id = state.db.create_project(name, repo, branch).map_err(|e| e.to_string())?;
-    state.audit(&user.username, ip, "project.create", name, &format!("{} @ {branch}", util::redact_url(repo)));
+    state.audit(&user.username, ip, "project.create", name, &if repo.is_empty() { "uploads only".to_string() } else { format!("{} @ {branch}", util::redact_url(repo)) });
     Ok(id)
 }
 
@@ -678,7 +682,7 @@ fn render_project(
 }
 
 /// Like [`render_project`], with the window (in hours) the routes table covers.
-fn render_project_in(
+pub(crate) fn render_project_in(
     state: &AppState,
     user: &User,
     p: &Project,
@@ -762,7 +766,8 @@ fn render_project_in(
         .and_then(|d| d.plan)
         .and_then(|plan| serde_json::from_str::<rhinoserve_core::models::Plan>(&plan).ok())
         .and_then(|plan| plan.rate_limit);
-    let hook_url = format!("{}/hooks/github/{}", dashboard_url(state, headers), p.id);
+    let base_url = dashboard_url(state, headers);
+    let hook_url = format!("{base_url}/hooks/github/{}", p.id);
     Ok(views::project(&ProjectPage {
         user: &user.username,
         project: p,
@@ -775,6 +780,8 @@ fn render_project_in(
         parent: parent.as_ref(),
         previews: &preview_rows,
         hook_url: &hook_url,
+        base_url: &base_url,
+        source_problem: state.source_problems.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).filter(|_| p.auto_deploy).cloned(),
         hook_is_local: is_local(&host_of(headers)) && hook_url.contains(headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost")),
         poll_secs: state.opts.poll_interval.map(|d| d.as_secs()),
         uptime: &uptime,
@@ -1020,8 +1027,11 @@ async fn save_doppler(
     }
 }
 
-async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
-    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+async fn trigger_deploy(State(state): State<AppState>, AuthUser(user): AuthUser, ClientIp(ip): ClientIp, Path(id): Path<i64>, headers: HeaderMap) -> Res {
+    let p = state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+    if !p.has_repo() {
+        return Ok(html_status(StatusCode::BAD_REQUEST, render_project(&state, &user, &p, &headers, Some(crate::sources::NO_REPO))?));
+    }
     let did = deploy::trigger(&state, id, "manual").await?;
     state.audit(&user.username, &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, manual"));
     Ok(Redirect::to(&format!("/projects/{id}/deploys/{did}")).into_response())
@@ -1505,7 +1515,7 @@ async fn api_audit(State(state): State<AppState>, _auth: ApiAuth, Query(q): Quer
 }
 
 /// Auto-deploy and previews belong to production projects, not to previews.
-fn parent_project(state: &AppState, id: i64) -> Res<Project> {
+pub(crate) fn parent_project(state: &AppState, id: i64) -> Res<Project> {
     state
         .db
         .get_project(id)?
@@ -1732,11 +1742,13 @@ async fn api_project(State(state): State<AppState>, _auth: ApiAuth, Path(id): Pa
     Ok(Json(serde_json::json!({ "project": project, "deploys": deploys })))
 }
 
-async fn api_trigger(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res<Json<serde_json::Value>> {
-    state.db.get_project(id)?.ok_or(AppError::NotFound)?;
+async fn api_trigger(State(state): State<AppState>, auth: ApiAuth, ClientIp(ip): ClientIp, Path(id): Path<i64>) -> Res {
+    if !state.db.get_project(id)?.ok_or(AppError::NotFound)?.has_repo() {
+        return Ok((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": crate::sources::NO_REPO }))).into_response());
+    }
     let did = deploy::trigger(&state, id, "api").await?;
     state.audit(&auth.actor(), &ip, "deploy.trigger", &project_name(&state, id), &format!("deploy {did}, api"));
-    Ok(Json(serde_json::json!({ "deploy_id": did })))
+    Ok(Json(serde_json::json!({ "deploy_id": did })).into_response())
 }
 
 async fn api_deploy(State(state): State<AppState>, _auth: ApiAuth, Path(id): Path<i64>) -> Res<Json<rhinoserve_core::models::Deploy>> {

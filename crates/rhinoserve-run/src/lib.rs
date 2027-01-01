@@ -6,6 +6,7 @@
 
 pub mod dev;
 pub mod exec;
+pub mod fetch;
 pub mod health;
 pub mod stats;
 pub mod staticsite;
@@ -54,6 +55,27 @@ pub struct BuildStep {
     /// Output is appended here.
     pub log: PathBuf,
     pub timeout: Duration,
+}
+
+/// A job for [`fetch`], prepared in `dir`.
+pub struct FetchStep {
+    /// Names the unit, so only one of these can run at a time: see [`fetch_name`].
+    pub name: String,
+    /// Holds the job and takes the result. Its parent must be closed to everybody else.
+    pub dir: PathBuf,
+    pub rights: fetch::Rights,
+    /// A private SSH key. Only the fetch itself can read it.
+    pub key: Option<String>,
+    /// Output is appended here.
+    pub log: PathBuf,
+    pub timeout: Duration,
+    /// For one that needs less memory than a build may use.
+    pub memory_mb: Option<u32>,
+}
+
+/// The fetch that belongs to a deploy. [`Runner::stop_build`] stops it with the rest of the deploy.
+pub fn fetch_name(deploy: i64) -> String {
+    format!("d{deploy}")
 }
 
 /// One run of the program that installs tools (Node.js, Python, Go) for a deploy.
@@ -147,6 +169,14 @@ pub trait Runner: Send + Sync {
     /// Dropping the future does not stop the command there: call [`stop_build`](Self::stop_build).
     async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd>;
 
+    /// Fetch or unpack something (see [`fetch`]) and wait for it. This does it on a thread, with our
+    /// own rights, for dev mode, where there is nobody to keep anything from. Under systemd it is a
+    /// unit like a build step, and has to be stopped like one.
+    async fn run_fetch(&self, step: FetchStep) -> Result<StepEnd> {
+        fetch::on_a_thread(step).await?;
+        Ok(StepEnd::Success)
+    }
+
     /// Where tools are installed for every project to share. `None`: this runner uses what the
     /// machine has.
     fn tools_dir(&self) -> Option<PathBuf> {
@@ -159,14 +189,14 @@ pub trait Runner: Send + Sync {
         anyhow::bail!("this runner does not install tools")
     }
 
-    /// Stop a deploy's build step, if one is running, with everything it started. An error means
-    /// that it may still be running.
+    /// Stop a deploy's fetch or build step, if one is running, with everything it started. An error
+    /// means that it may still be running.
     async fn stop_build(&self, _deploy: i64) -> Result<()> {
         Ok(())
     }
 
-    /// Stop every build, whichever deploy it belongs to: for shutting down, and for what a crash
-    /// left running.
+    /// Stop every build and fetch, whichever deploy it belongs to: for shutting down, and for what a
+    /// crash left running.
     async fn stop_all_builds(&self) -> Result<()> {
         Ok(())
     }

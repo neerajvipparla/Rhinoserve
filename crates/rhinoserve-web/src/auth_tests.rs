@@ -775,9 +775,9 @@ async fn what_git_says_about_an_old_address_does_not_show_its_token() {
     assert!(log.contains("could not read Password for") && log.contains("***@127.0.0.1"), "{log}");
     assert!(!log.contains("ghp_canary"), "{log}");
 
-    let error = crate::poller::ls_remote(&state.db.get_project(p).unwrap().unwrap()).await.unwrap_err();
+    let Err(error) = crate::sources::look(&state, &state.db.get_project(p).unwrap().unwrap()).await else { panic!("it was let in") };
     let error = format!("{error:#}");
-    assert!(error.contains("could not read Password for") && !error.contains("ghp_canary"), "{error}");
+    assert!(error.contains("asks for a password") && error.contains("***@127.0.0.1") && !error.contains("ghp_canary"), "{error}");
 }
 
 // ---------- damaged secrets ----------

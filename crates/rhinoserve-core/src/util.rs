@@ -157,6 +157,9 @@ pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("the repository address must not contain spaces");
     }
+    if (url.starts_with("ssh://") || url.starts_with("git@")) && crate::ssh::address(url).is_none() {
+        return Err("write an SSH address as git@host:owner/repo.git, or with a port as ssh://git@host:2222/owner/repo.git");
+    }
     // A password here would end up in git's configuration, in process lists and in logs. A bare
     // user name in front of an https host is usually a token, so that is refused too; and so is a
     // port that is not a number, which is what a password with a slash in it looks like.
@@ -165,7 +168,7 @@ pub fn validate_repo_url(url: &str) -> Result<(), &'static str> {
         let odd_port = authority.split_once(':').is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()));
         if user.is_some_and(|u| scheme != "ssh" || u.contains(':')) || (scheme != "file" && odd_port) {
             return Err("the repository address must not contain a password or token. For a private repository use its SSH address, \
-                        git@host:owner/repo.git, and give this server's SSH key read access to it");
+                        git@host:owner/repo.git, and create a key for it on the project page");
         }
     }
     let ok = ["https://", "http://", "ssh://", "git://", "file://", "/"]
