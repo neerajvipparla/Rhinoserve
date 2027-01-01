@@ -146,12 +146,17 @@ const attack = () => {
 };
 http.createServer((q, r) => r.end(q.url === '/attack' ? attack() : 'node ' + process.version)).listen(process.env.PORT, '127.0.0.1');
 JS
-node_app() { # name, `engines` or ""
-  new "$1"; cp "$WORK/server.js" "$WORK/$1/"
-  echo "{\"name\":\"a\",\"version\":\"1.0.0\",\"private\":true,\"scripts\":{\"start\":\"node server.js\"}${2:+,\"engines\":{\"node\":\"$2\"}}}" >"$WORK/$1/package.json"
+package() { # name, more fields, each starting with a comma
+  printf '{"name":"a","version":"1.0.0","private":true,"scripts":{"start":"node server.js"}%s}\n' "$2" >"$WORK/$1/package.json"
 }
-with_is_number() { # name, packageManager or "": a dependency, and an app that fails without it
-  echo "{\"name\":\"a\",\"version\":\"1.0.0\",\"private\":true,\"scripts\":{\"start\":\"node server.js\"},\"dependencies\":{\"is-number\":\"7.0.0\"}${2:+,\"packageManager\":\"$2\"}}" >"$WORK/$1/package.json"
+node_app() { # name, `engines` or nothing
+  new "$1"; cp "$WORK/server.js" "$WORK/$1/"
+  local engines=""; [ -z "${2:-}" ] || engines=",\"engines\":{\"node\":\"$2\"}"
+  package "$1" "$engines"
+}
+with_is_number() { # name, packageManager or nothing: a dependency, and an app that fails without it
+  local manager=""; [ -z "${2:-}" ] || manager=",\"packageManager\":\"$2\""
+  package "$1" ",\"dependencies\":{\"is-number\":\"7.0.0\"}$manager"
   echo "require('is-number');" | cat - "$WORK/server.js" >"$WORK/$1/server.js"
 }
 INTEGRITY=sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==
@@ -187,8 +192,8 @@ check "and the log says so" logged "$PLAIN" "nothing in the repository asks for 
 
 echo "== nobody but root and the installer can change the tools"
 ATTACK=$(via node22 /attack); echo "    $ATTACK"
-check "an app cannot change, add or replace anything" eval '[ "$(wc -w <<<"$ATTACK")" = 6 ] && ! has DONE <<<"$ATTACK"'
-NODE_BIN=$(ls "$TOOLS"/node-22*/tool/bin/node)
+check "an app cannot change, add or replace anything" eval '[ "$(grep -oE ":(EROFS|EACCES|EPERM)" <<<"$ATTACK" | wc -l)" = 6 ]'
+NODE_BIN=$(ls "$TOOLS"/node-22*/tool/bin/node || true)
 as_app() { setpriv --reuid "sv-$NODE22" --regid "sv-$NODE22" --clear-groups sh -c "$1" 2>/dev/null; }
 check "nor can its user outside the sandbox" eval '! as_app "echo x >>$NODE_BIN" && ! as_app "touch $TOOLS/x" && ! as_app "rm -rf ${NODE_BIN%/*}/npm" && [ -e "${NODE_BIN%/*}/npm" ]'
 check "that user can read and run them" as_app "$NODE_BIN --version >/dev/null"
