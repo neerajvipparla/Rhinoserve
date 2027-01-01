@@ -207,6 +207,22 @@ pub async fn probe(domain: &str, scheme: &str, token: &str) -> Probe {
     }
 }
 
+/// Ask the server on this machine for `https://domain/...`, whatever DNS says. This is the request
+/// that makes Caddy get the certificate, so it is given longer. `verify` checks the certificate the
+/// way a browser would (one from Caddy's private CA would fail that).
+pub async fn probe_here(domain: &str, port: u16, token: &str, verify: bool) -> Probe {
+    let url = format!("https://{domain}:{port}{}{token}", rhinoserve_proxy::CHECK_PATH);
+    let here = format!("{domain}:{port}:127.0.0.1");
+    let mut args = vec!["--silent", "--include", "--max-time", "35", "--noproxy", "*", "--proto", "=https", "--resolve", &here, &url];
+    if !verify {
+        args.push("--insecure");
+    }
+    match curl(&args).await {
+        Ok((exit, out)) => parse_probe(exit, &out, token),
+        Err(_) => Probe { outcome: Outcome::Timeout, server: None, preview_error: false },
+    }
+}
+
 // ---- what it means ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,12 +267,12 @@ pub fn diagnose(domain: &str, dns: &Dns, https: &Probe, http: &Probe, https_on: 
         return out;
     }
     if !https_on && !matches!(https.outcome, Outcome::Reached) {
-        out.push(f(Level::Info, "HTTPS is not turned on in rhinoserve yet, so no certificate is expected."));
+        out.push(f(Level::Info, "HTTPS is not turned on in Rhino Serve yet, so no certificate is expected."));
     }
     match &https.outcome {
         Outcome::Reached => out.push(f(
             Level::Ok,
-            "A real HTTPS request for this domain reached rhinoserve and the certificate was accepted.",
+            "A real HTTPS request for this domain reached Rhino Serve and the certificate was accepted.",
         )),
         Outcome::Other { status } if https.preview_error => out.push(f(
             Level::Error,
@@ -268,18 +284,18 @@ pub fn diagnose(domain: &str, dns: &Dns, https: &Probe, http: &Probe, https_on: 
         )),
         Outcome::Other { status } if https.server.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("cloudflare")) => {
             let why = match status {
-                521 => "Cloudflare could not connect to this server: check that ports 80 and 443 are open to the internet and that rhinoserve's HTTPS is on.",
-                522..=524 => "Cloudflare could not get an answer from this server in time: check the firewall and that rhinoserve is running.",
+                521 => "Cloudflare could not connect to this server: check that ports 80 and 443 are open to the internet and that Rhino Serve's HTTPS is on.",
+                522..=524 => "Cloudflare could not get an answer from this server in time: check the firewall and that Rhino Serve is running.",
                 525 | 526 => "Cloudflare could not complete a secure connection to this server: the certificate may not be ready yet (the first visit requests it, try again in a minute). If it persists, set Cloudflare's SSL/TLS mode to Full.",
                 520 => "This server closed the connection unexpectedly.",
-                _ => "Cloudflare answered, but the request did not reach rhinoserve.",
+                _ => "Cloudflare answered, but the request did not reach Rhino Serve.",
             };
             out.push(f(Level::Error, format!("Cloudflare returned {status}. {why}")));
         }
         Outcome::Other { status } => out.push(f(
             Level::Error,
             format!(
-                "Something answered ({status}{}) but it is not this rhinoserve. Another web server may be using port 443, or the DNS record points at a different machine.",
+                "Something answered ({status}{}) but it is not this Rhino Serve. Another web server may be using port 443, or the DNS record points at a different machine.",
                 https.server.as_ref().map_or(String::new(), |s| format!(", {s}")),
             ),
         )),
@@ -351,13 +367,13 @@ mod tests {
     #[test]
     fn dns_is_classified_as_cloudflare_this_server_elsewhere_or_missing() {
         let cf = cidrs(&["104.16.0.0/13".to_string(), "2606:4700::/32".to_string()]);
-        let me = Some(ip("140.245.195.140"));
+        let me = Some(ip("192.0.2.140"));
         assert_eq!(classify(&[], &cf, me), Dns::NotFound);
         assert_eq!(classify(&[ip("104.21.42.229"), ip("2606:4700:3031::ac43:a7aa")], &cf, me), Dns::Cloudflare);
-        assert_eq!(classify(&[ip("140.245.195.140")], &cf, me), Dns::ThisServer);
+        assert_eq!(classify(&[ip("192.0.2.140")], &cf, me), Dns::ThisServer);
         assert_eq!(classify(&[ip("1.2.3.4")], &cf, me), Dns::Elsewhere(vec![ip("1.2.3.4")]));
         assert_eq!(classify(&[ip("104.21.42.229"), ip("1.2.3.4")], &cf, me), Dns::Elsewhere(vec![ip("104.21.42.229"), ip("1.2.3.4")]), "a mix is not clean");
-        assert_eq!(classify(&[ip("140.245.195.140")], &cf, None), Dns::Elsewhere(vec![ip("140.245.195.140")]), "without our own address it cannot be called ours");
+        assert_eq!(classify(&[ip("192.0.2.140")], &cf, None), Dns::Elsewhere(vec![ip("192.0.2.140")]), "without our own address it cannot be called ours");
     }
 
     #[test]
@@ -418,7 +434,7 @@ mod tests {
 
         let stranger = Probe { outcome: Outcome::Other { status: 200 }, server: Some("nginx/1.24".into()), preview_error: false };
         let other = texts(&diagnose("a.example.com", &Dns::ThisServer, &stranger, &probe_of(Outcome::Other { status: 200 }), true, None));
-        assert!(other.contains("not this rhinoserve") && other.contains("nginx/1.24"), "{other}");
+        assert!(other.contains("not this Rhino Serve") && other.contains("nginx/1.24"), "{other}");
 
         for (status, needle) in [(521, "ports 80 and 443"), (525, "Full"), (522, "firewall")] {
             let cf = Probe { outcome: Outcome::Other { status }, server: Some("cloudflare".into()), preview_error: false };

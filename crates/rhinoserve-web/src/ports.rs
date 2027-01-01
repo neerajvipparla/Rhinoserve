@@ -10,7 +10,6 @@ use crate::state::AppState;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 struct Listener {
@@ -61,19 +60,6 @@ async fn stop(l: Listener) {
     let _ = l.task.await;
 }
 
-/// Listen on `addr`. A port closed a moment ago, such as one that is opened again because its
-/// replacement was refused, can still be held by a child process that is just being started and has
-/// a copy of the old socket. So a port in use gets a moment to become free.
-pub async fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    for _ in 0..10 {
-        match TcpListener::bind(addr).await {
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-            done => return done,
-        }
-    }
-    TcpListener::bind(addr).await
-}
-
 /// Make the open listeners match the database: start the ones that are missing, stop the ones
 /// that are no longer wanted or whose project changed. Returns a message for every project whose
 /// listener could not be started. Does nothing (and says so) if the proxy is off.
@@ -119,7 +105,8 @@ pub async fn sync(state: &AppState) -> Vec<(i64, String)> {
             continue;
         }
         let addr = SocketAddr::new(proxy_bind.ip(), port);
-        match bind(addr).await {
+        // Briefly, as the project's old port is closed meanwhile, and is opened again if this fails.
+        match crate::https::listen_within(addr, std::time::Duration::from_millis(200)).await {
             Ok(listener) => {
                 tracing::info!("project {project} is also served on http://{addr}");
                 let proxy = state.proxy.clone();

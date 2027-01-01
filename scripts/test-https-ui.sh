@@ -59,7 +59,7 @@ require('http').createServer((req, res) => {
 EOF
 git -C "$WORK/app" add -A && git -C "$WORK/app" -c user.name=t -c user.email=t@t commit -q -m v1
 printf 'password123' | "$BIN" --dev --data-dir "$WORK/data" init --username admin --password-stdin >/dev/null
-for p in $P0 $H $S $INTERNAL; do port_open "$p" && { echo "port $p is already in use; set B to a free range"; exit 2; }; done
+for p in $B $P0 $H $S $INTERNAL; do port_open "$p" && { echo "port $p is already in use; set B to a free range"; exit 2; }; done
 
 start_server
 login
@@ -96,6 +96,14 @@ if curl -sk --max-time 10 -o /dev/null --resolve "evil.localhost:$S:127.0.0.1" "
 tls dash.localhost /login -o /dev/null -w '%{http_code}' | has 200 && pass "the dashboard itself is served over HTTPS on its own host name" || fail "dashboard not over https"
 api "/projects/$ID" | has "https://app.localhost:$S" && pass "project pages now link to the https address" || fail "project page still shows http links"
 audit=$(api "/api/v1/audit?limit=100"); echo "$audit" | json "any(e['action']=='https.enable' and e['detail']=='mode internal' for e in d)" | has True && pass "the audit log recorded it" || fail "no audit entry"
+
+echo "an address for the dashboard"
+name() { curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -d "name=$1" "$BASE/https/dashboard"; }
+[ "$(name panel.localhost)" = 303 ] && res=$(wait_job) && case "$res" in *"https://panel.localhost"*) pass "can be added while HTTPS is on: $res";; *) fail "adding it failed: $res";; esac
+tls panel.localhost /login -o /dev/null -w '%{http_code}' | has 200 && api /https | has 'Remove panel.localhost' && pass "it works and the page shows it" || fail "the new address does not work"
+[ "$(name app.localhost)" = 400 ] && pass "a project's domain is refused" || fail "the dashboard took a project's domain"
+[ "$(name '')" = 303 ] && res=$(wait_job) && case "$res" in *"address was removed"*) pass "it can be removed";; *) fail "removing it failed: $res";; esac
+[ "$(tls panel.localhost /login -o /dev/null -w '%{http_code}')" = 200 ] && fail "the removed address still shows the dashboard" || pass "and then no longer shows the dashboard"
 
 echo "domain check"
 out=$(curl -s -b "$JAR" -d 'domain=app.localhost' "$BASE/https/check")

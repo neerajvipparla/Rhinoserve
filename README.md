@@ -170,8 +170,8 @@ before the setting is saved, so a busy port is refused and the old one stays ope
 
 **HTTPS, from the dashboard.** The *HTTPS* page installs and runs Caddy for you, so nobody has to
 SSH in: pick how visitors reach the server (straight to it, behind Cloudflare, or a private CA for
-testing), click *Turn on HTTPS*, and Rhino Serve downloads Caddy (checked against its published
-SHA-512), moves its own proxy to `127.0.0.1:8081`, starts Caddy on ports 80 and 443 as its own
+testing), click *Turn on HTTPS*, and Rhino Serve downloads Caddy (checked against the
+SHA-512 built into Rhino Serve), moves its own proxy to `127.0.0.1:480`, starts Caddy on ports 80 and 443 as its own
 systemd service, and gets a certificate the first time each domain is visited, but only for names
 Rhino Serve serves. If anything fails it puts everything back and says why; the choice survives
 restarts. It needs a Linux server with systemd and Rhino Serve running as root, and ports 80 and 443
