@@ -297,6 +297,8 @@ impl Worker<'_> {
         // Git passes this to a shell, so it holds no path itself.
         git.env("GIT_SSH_COMMAND", r#"exec ssh -F "$RHINOSERVE_SSH_CONFIG""#)
             .env("RHINOSERVE_SSH_CONFIG", self.ssh_config(repo)?)
+            // Or Git tries it out first, and if that fails it does not say why.
+            .env("GIT_SSH_VARIANT", "ssh")
             .env("GIT_ALLOW_PROTOCOL", schemes)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")

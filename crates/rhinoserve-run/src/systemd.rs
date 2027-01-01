@@ -445,6 +445,9 @@ pub fn fetch_args(step: &FetchStep, root: &Path, env_file: &Path, key_file: Opti
     let (user, home) = match step.rights {
         Rights::Nobody => {
             props.push("DynamicUser=yes".to_string());
+            // `ssh` refuses to start for a user it cannot look up, and only systemd knows this one.
+            // [`HARDENING`] hides all of systemd's sockets; this one answers nothing but such questions.
+            props.push("BindReadOnlyPaths=-/run/systemd/userdb/io.systemd.DynamicUser".to_string());
             (name.as_str(), &*step.dir)
         }
         // The keys in root's home belong to root, so only root can use them. This one can do nothing
@@ -999,6 +1002,7 @@ mod tests {
             "DynamicUser=yes", "User=rhinoserve-fetch-d7", "TemporaryFileSystem=/srv/rhinoserve:ro", "BindPaths=/srv/rhinoserve/fetch/d7",
             "LoadCredential=key:/srv/rhinoserve/env/fetch-d7.key", "CapabilityBoundingSet=", "NoNewPrivileges=yes", "ProtectHome=yes",
             "TimeoutStartSec=330", "MemoryMax=512M", "LimitCORE=0", "ReadWritePaths=/srv/rhinoserve/fetch/d7",
+            "BindReadOnlyPaths=-/run/systemd/userdb/io.systemd.DynamicUser",
         ] {
             assert!(nobody.iter().any(|a| a == p), "{p} in {nobody:?}");
         }

@@ -15,8 +15,8 @@ if [ "$MODE" = system ]; then
   [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 1; }
   [ ! -e /etc/systemd/system/rhinoserve.service ] || { echo "refusing to run: Rhino Serve is installed on this machine"; exit 1; }
   DATA=/srv/rhinoserve-e2e-sources # not under /tmp: units get a private one and would not see it
-  # So that the repositories below can be read by whoever fetches them.
-  chmod 755 "$WORK"
+  export HOME=/root # where the units look, whatever `sudo` kept
+  ls /usr/lib/*/libnss_systemd.so.2 >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libnss-systemd >/dev/null
 else
   DATA="$WORK/data"; DEV=--dev
 fi
@@ -94,7 +94,7 @@ wait_status() { # deploy status...
   fail "deploy $d is $s, expected $*: $(error_of "$d")"
 }
 went_live() { wait_status "$1" live failed; [ "$(status_of "$1")" = live ] || { echo "    deploy $1: $(error_of "$1")"; return 1; }; }
-goes_live() { went_live "$1" || fail "deploy $1 did not go live"; }
+goes_live() { went_live "$1" || { say_failed "deploy $1 did not go live"; log_of "$1" | tail -5 | sed 's/^/    /'; }; }
 says() { # description deploy text: the deploy failed, and its error contains the text
   wait_status "$2" live failed
   local error; error=$(error_of "$2")
@@ -129,9 +129,11 @@ make_token() { # project
   curl -s -b "$JAR" -d "name=t$1&project=$1&days=30&password=password123" "$BASE/account/tokens" | grep -o 'rhs_[A-Za-z0-9_-]*' | head -1
 }
 commit() { git -C "$1" add -A && git -C "$1" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m "$2"; }
+PAM=""; [ "$MODE" != system ] || PAM="-o UsePAM=yes" # without it, sshd turns away a root that has no password
 start_sshd() { # host key
+  # shellcheck disable=SC2086
   "$SSHD" -D -e -f /dev/null -p "$SSHPORT" -h "$1" -o ListenAddress=127.0.0.1 -o PidFile=none -o "AuthorizedKeysFile=$WORK/authorized_keys" \
-    -o StrictModes=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=prohibit-password 2>>"$WORK/sshd.log" &
+    -o StrictModes=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=prohibit-password $PAM 2>>"$WORK/sshd.log" &
   SSHD_PID=$!
   soon nc -z 127.0.0.1 "$SSHPORT" 2>/dev/null || fail "sshd did not start"
 }
@@ -152,7 +154,7 @@ mkdir "$WORK/private" && git -C "$WORK/private" init -q -b main
 # An app that also answers what it can find. Its build looks for any private key, for as long as another
 # project's fetch is running. The decoy proves that the search works.
 LOOK_IN="$WORK/private" # a developer's own files are no part of this
-[ "$MODE" != system ] || LOOK_IN="$DATA:/run/credentials:/tmp:/var/tmp:/root:/home:/etc/rhinoserve"
+[ "$MODE" != system ] || LOOK_IN="$DATA:/run/credentials:/tmp:/var/tmp:/root:/home:/etc/rhinoserve:$DATA/env:$DATA/fetch"
 cat >"$WORK/private/look.py" <<'PY'
 import os, sys, time
 MARK = b"OPENSSH PRIVATE " + b"KEY"
@@ -233,16 +235,19 @@ check "with its commit message in the list" has "First page" <<<"$(api "/api/v1/
 
 echo "a build and an app that look for a key"
 # The second project's fetch takes its time, and its key is in use all the while.
+SLOW=8; [ "$MODE" != system ] || SLOW=22 # a check may take 30 seconds
 S=$(create slow "$URL"); source_form "$S" create-key >/dev/null
-allow "$(public_key "$S")" "sleep 12; git-upload-pack '$WORK/private'"
-echo 8 >"$WORK/private/seconds"; commit "$WORK/private" "Look for eight seconds"
+allow "$(public_key "$S")" "sleep $SLOW; git-upload-pack '$WORK/private'"
+echo 4 >"$WORK/private/seconds"; commit "$WORK/private" "Look for four seconds"
 source_form "$S" check >"$WORK/slow.code" & LOOK_PID=$!
 key_in_use() { if [ "$MODE" = system ]; then ls /run/credentials/rhinoserve-fetch-*/key; else ls "$DATA"/fetch/*/key* "$DATA"/env/fetch-*.key; fi >/dev/null 2>&1; }
 if [ "$MODE" = system ]; then
   check "(precondition) another project's key is in use" soon key_in_use
   UNIT=$(systemctl list-units --plain --no-legend 'rhinoserve-fetch-*' | awk '{print $1; exit}')
   shows() { systemctl show "$UNIT" -p "$1" --value; }
-  PID=$(shows MainPID); FETCH_UID=$(awk '/^Uid:/{print $2}' "/proc/$PID/status")
+  started() { PID=$(shows MainPID); [ "$(cat "/proc/$PID/comm" 2>/dev/null)" = rhinoserve ]; }
+  soon started || say_failed "(precondition) the fetch is running: $UNIT"
+  FETCH_UID=$(awk '/^Uid:/{print $2}' "/proc/$PID/status")
   check "a fetch does not run as root" [ "${FETCH_UID:-0}" != 0 ]
   check "nor as a user that exists at other times" [ "$(shows DynamicUser)" = yes ]
   check "nor with any special right" [ "$(awk '/^Cap(Eff|Bnd|Prm)/{print $2}' "/proc/$PID/status" | sort -u)" = 0000000000000000 ]
@@ -297,8 +302,7 @@ if [ "$MODE" = system ] && [ ! -e "$HOME/.ssh/config" ]; then
   ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/rhinoserve-e2e"
   printf 'Host e2e-alias\n  HostName 127.0.0.1\n  Port %s\n  IdentityFile ~/.ssh/rhinoserve-e2e\n' "$SSHPORT" >"$HOME/.ssh/config"
   allow "$(cat "$HOME/.ssh/rhinoserve-e2e.pub")" "git-upload-pack '$WORK/private'"
-  O=$(create own "$ME@e2e-alias:$WORK/private" 2>/dev/null || true)
-  [ -n "$O" ] || O=$(create own "git@e2e-alias:$WORK/private")
+  O=$(create own "ssh://$ME@e2e-alias$WORK/private")
   D=$(deploy "$O"); goes_live "$D"
   check "a repository that uses root's keys and names keeps working" [ "$(via own /)" = "second page" ]
 fi
@@ -421,8 +425,9 @@ port, project, token, path, share = sys.argv[1:]
 body = open(path, "rb").read()
 s = socket.create_connection(("127.0.0.1", int(port)))
 s.sendall(f"POST /api/v1/projects/{project}/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: {len(body)}\r\n\r\n".encode())
-s.sendall(body[:int(len(body) * float(share))])
-time.sleep(float(1))
+try: s.sendall(body[:int(len(body) * float(share))])
+except ConnectionError: pass # the server was killed meanwhile
+time.sleep(1)
 PY
 part_there() { ls "$DATA"/uploads/*.part >/dev/null 2>&1; }
 python3 "$WORK/cut.py" "$PORT" "$U" "$TOKEN" "$WORK/large.tar.gz" 0.5 & CUT=$!
