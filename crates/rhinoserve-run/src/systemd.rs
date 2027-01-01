@@ -399,8 +399,16 @@ fn writable<'a>(release: &'a Path, sb: &'a Sandbox, kept: &'a [PathBuf]) -> Vec<
     [release, &sb.home].into_iter().chain(kept.iter().map(PathBuf::as_path)).collect()
 }
 
-/// The `systemd-run` argument list for a worker or one run of a job. If memory runs short, jobs go
-/// before workers and those before the app.
+/// For what may be lost when memory runs short: builds, jobs, and the command before a deploy. The kernel
+/// ends the process with the highest sum of its memory and this many thousandths of the limit. With all
+/// of them, that is always more than the app can have, which has none.
+const EXPENDABLE: &str = "OOMScoreAdjust=1000";
+/// For workers: a little less, so that a build of the same size goes first if the whole server is full.
+/// Much less would no longer protect an app that uses nearly all of the limit.
+const WORKER_EXPENDABLE: &str = "OOMScoreAdjust=999";
+
+/// The `systemd-run` argument list for a worker or one run of a job. If memory runs short, those go
+/// before the app, whatever their size.
 pub fn process_args(spec: &ProcessSpec, sb: &Sandbox, env_file: &Path) -> Vec<String> {
     let (flags, mut props): (&[&str], _) = match spec.timeout {
         None => (
@@ -411,7 +419,7 @@ pub fn process_args(spec: &ProcessSpec, sb: &Sandbox, env_file: &Path) -> Vec<St
                 "RestartSec=5".to_string(),
                 // Time to finish the piece of work it has taken.
                 "TimeoutStopSec=30".to_string(),
-                "OOMScoreAdjust=200".to_string(),
+                WORKER_EXPENDABLE.to_string(),
                 explain_out_of_memory("this worker", spec.memory_mb),
             ],
         ),
@@ -424,7 +432,7 @@ pub fn process_args(spec: &ProcessSpec, sb: &Sandbox, env_file: &Path) -> Vec<St
                 "RemainAfterExit=yes".to_string(),
                 format!("TimeoutStartSec={}", timeout.as_secs().max(1)),
                 "TimeoutStopSec=10".to_string(),
-                "OOMScoreAdjust=300".to_string(),
+                EXPENDABLE.to_string(),
             ],
         ),
     };
@@ -454,7 +462,7 @@ pub fn before_args(step: &BuildStep, kept: &[PathBuf], sb: &Sandbox, env_file: &
         format!("TimeoutStartSec={}", step.timeout.as_secs().max(1)),
         // Unlike a build it may be changing a database, so it is asked to stop first.
         "TimeoutStopSec=30".to_string(),
-        "OOMScoreAdjust=300".to_string(),
+        EXPENDABLE.to_string(),
         "Environment=TERM=dumb".to_string(),
         format!("Slice={}", slice_name(step.project)),
     ];
@@ -487,7 +495,7 @@ pub fn build_args(step: &BuildStep, sb: &Sandbox, env_file: &Path, memory_mb: Op
         "TimeoutStopSec=10".to_string(),
         // If memory runs out anywhere, a build is what the kernel should end, and all of it.
         "OOMPolicy=kill".to_string(),
-        "OOMScoreAdjust=500".to_string(),
+        EXPENDABLE.to_string(),
         format!("Environment=TMPDIR={}", tmp.display()),
         "Environment=TERM=dumb".to_string(),
     ];
@@ -1039,6 +1047,21 @@ mod tests {
     }
 
     #[test]
+    fn the_app_is_the_last_to_go_when_memory_runs_short() {
+        let env = Path::new("/srv/rhinoserve/env/x.env");
+        let score = |args: &[String]| props(args).iter().find_map(|p| p.strip_prefix("OOMScoreAdjust=")?.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0;
+        let app = score(&app_args(&spec(RunKind::Command { cmd: "x".into() }), 1, &sandbox(), env, Path::new("/b")));
+        let before = score(&before_args(&step("x"), &[], &sandbox(), env, Some(512)));
+        for other in [score(&process_args(&process(None), &sandbox(), env)), score(&process_args(&process(Some(90)), &sandbox(), env)), before] {
+            // The kernel ends whoever has the most: its share of the limit plus its score. The limit is
+            // reached, so the app has what the other one has not.
+            for share in [0.01, 0.2, 0.5, 0.9] {
+                assert!(other + share > app + (1.0 - share), "at {share} of the limit the app would be ended instead");
+            }
+        }
+    }
+
+    #[test]
     fn what_systemd_says_about_workers_and_jobs_is_understood() {
         let unit = |name: &str, rest: &str| format!("Id=rhinoserve-{name}.service\n{rest}\n");
         let show = [
@@ -1186,7 +1209,7 @@ mod tests {
             "ReadWritePaths=/srv/rhinoserve/projects/7/releases/42 /srv/rhinoserve/projects/7/home",
             "MemoryMax=1024M",
             "MemorySwapMax=1024M",
-            "OOMScoreAdjust=500",
+            "OOMScoreAdjust=1000",
             "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
             "SystemCallErrorNumber=EPERM",
         ] {
