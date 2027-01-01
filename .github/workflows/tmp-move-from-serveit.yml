@@ -4,7 +4,7 @@ name: Move from serveit (temporary)
 on:
   push:
     branches: [feat/install]
-    paths: [.github/workflows/tmp-move-from-serveit.yml]
+    paths: [.github/workflows/tmp-move-from-serveit.yml, scripts/e2e/install.sh, "crates/**"]
 permissions:
   contents: read
 env:
