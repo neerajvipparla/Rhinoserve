@@ -81,8 +81,13 @@ pub fn read_regular(path: &std::path::Path) -> std::io::Result<String> {
 /// `scheme`, `user:password` (if any), and the rest of a `scheme://` URL.
 fn split_userinfo(url: &str) -> Option<(&str, Option<&str>, &str)> {
     let (scheme, rest) = url.split_once("://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    Some(match rest[..end].rfind('@') {
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let at = authority.rfind('@').or_else(|| {
+        // A password with a slash in it, `bob:s3/cret@host`: what looks like a port is not a number.
+        let (_, port) = authority.split_once(':')?;
+        if port.bytes().all(|b| b.is_ascii_digit()) { None } else { rest.rfind('@') }
+    });
+    Some(match at {
         Some(at) => (scheme, Some(&rest[..at]), &rest[at + 1..]),
         None => (scheme, None, rest),
     })
@@ -92,9 +97,15 @@ fn split_userinfo(url: &str) -> Option<(&str, Option<&str>, &str)> {
 /// name of an SSH address (`ssh://git@host`) is not a secret and stays.
 pub fn redact_url(url: &str) -> String {
     match split_userinfo(url) {
-        Some((scheme, Some(user), rest)) if scheme != "ssh" || user.contains(':') => format!("{scheme}://***@{rest}"),
+        // `ends_with`: in running text a quote can stand before the address.
+        Some((scheme, Some(user), rest)) if !scheme.ends_with("ssh") || user.contains(':') => format!("{scheme}://***@{rest}"),
         _ => url.to_string(),
     }
+}
+
+/// [`redact_url`] for every address in a text, such as a message from git.
+pub fn redact_urls(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace).map(redact_url).collect()
 }
 
 /// Lowercase a hostname and validate it as DNS labels (no wildcards, ports or trailing dot).
@@ -182,6 +193,23 @@ mod tests {
         assert_eq!(redact_url("ssh://git@h/x"), "ssh://git@h/x", "an SSH user name is not a secret");
         assert_eq!(redact_url("https://u:p@ss@h/x@y"), "https://***@h/x@y");
         assert_eq!(redact_url("https://u:p@h?x=1"), "https://***@h?x=1");
+        assert_eq!(redact_url("https://bob:s3/cret@h/a"), "https://***@h/a", "a slash in the password");
+        assert_eq!(redact_url("https://h:8443/a@b"), "https://h:8443/a@b");
+    }
+
+    #[test]
+    fn addresses_are_redacted_inside_a_message() {
+        for (text, want) in [
+            ("fatal: could not read Password for 'http://ghp_x@h:80': terminal prompts disabled\n", "fatal: could not read Password for 'http://***@h:80': terminal prompts disabled\n"),
+            ("fatal: unable to access 'https://bob:s3/cret@h/a/': URL rejected", "fatal: unable to access 'https://***@h/a/': URL rejected"),
+            ("a https://u:p'q@h/x b\thttps://t@h\n\n", "a https://***@h/x b\thttps://***@h\n\n"),
+            ("From ssh://git@h/x\n * branch main -> main", "From ssh://git@h/x\n * branch main -> main"),
+            ("cloning 'ssh://git@h/x'", "cloning 'ssh://git@h/x'"),
+            ("mail me@h about http://h/a", "mail me@h about http://h/a"),
+            ("", ""),
+        ] {
+            assert_eq!(redact_urls(text), want);
+        }
     }
 
     #[test]

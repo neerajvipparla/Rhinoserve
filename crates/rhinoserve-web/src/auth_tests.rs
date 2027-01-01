@@ -726,11 +726,17 @@ async fn a_token_for_one_project_reaches_only_that_project() {
 async fn repository_addresses_with_a_password_are_refused_and_old_ones_hidden() {
     let state = with_admin();
     let owner = Client::new(&state, "203.0.113.5").signed_in().await;
-    let res = owner.post("/projects", "name=api&repo_url=https%3A%2F%2Fbob%3As3cret%40github.com%2Fa%2Fb&branch=main").await;
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    let page = text(res).await;
-    assert!(page.contains("git@host:owner/repo.git") && !page.contains("s3cret"), "{page}");
+    for (name, password) in [("api", "s3cret"), ("api", "s3%2Fcret"), ("api", "p%40s3%2Fcret"), ("not+a+name", "s3%2Fcret")] {
+        let res = owner.post("/projects", &format!("name={name}&repo_url=https%3A%2F%2Fbob%3A{password}%40github.com%2Fa%2Fb&branch=main")).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let page = text(res).await;
+        assert!(page.contains("git@host:owner/repo.git") || name != "api", "{page}");
+        assert!(!page.contains("cret") && !page.contains("bob"), "{page}");
+    }
     assert!(state.db.list_projects().unwrap().is_empty());
+    // Any other address is still there to be corrected.
+    let page = text(owner.post("/projects", "name=not+a+name&repo_url=https%3A%2F%2Fgithub.com%2Fa%2Fb&branch=main").await).await;
+    assert!(page.contains("https://github.com/a/b"), "{page}");
 
     // Saved by an older version.
     let p = state.db.create_project("old", "https://bob:s3cret@github.com/a/b", "main").unwrap();
@@ -738,6 +744,39 @@ async fn repository_addresses_with_a_password_are_refused_and_old_ones_hidden() 
         let page = text(owner.get(&path).await).await;
         assert!(page.contains("old") && !page.contains("s3cret"), "{path}");
     }
+}
+
+/// A git server that wants a password. Returns an address on it with a token as the user name, as an
+/// older version could have saved it.
+fn private_repository() -> String {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut connection in server.incoming().flatten() {
+            let _ = connection.read(&mut [0; 4096]);
+            let _ = connection.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    format!("http://ghp_canary@127.0.0.1:{port}/a/b")
+}
+
+#[tokio::test]
+async fn what_git_says_about_an_old_address_does_not_show_its_token() {
+    let state = with_admin();
+    let p = state.db.create_project("old", &private_repository(), "main").unwrap();
+    let deploy = crate::deploy::trigger(&state, p, "manual").await.unwrap();
+    while !state.deploy_tasks.lock().unwrap().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let owner = Client::new(&state, "203.0.113.5").signed_in().await;
+    let log = text(owner.get(&format!("/projects/{p}/deploys/{deploy}/log")).await).await;
+    assert!(log.contains("could not read Password for") && log.contains("***@127.0.0.1"), "{log}");
+    assert!(!log.contains("ghp_canary"), "{log}");
+
+    let error = crate::poller::ls_remote(&state.db.get_project(p).unwrap().unwrap()).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("could not read Password for") && !error.contains("ghp_canary"), "{error}");
 }
 
 /// The core encrypts settings by name, and the names are chosen here: renaming one on this side

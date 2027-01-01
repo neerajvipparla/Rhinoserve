@@ -5,7 +5,7 @@ use crate::state::AppState;
 use anyhow::{Context, Result, anyhow, bail};
 use rhinoserve_core::config::{self, ProjectConfig};
 use rhinoserve_core::models::{Plan, Project, status};
-use rhinoserve_run::exec::{append_log, chown_tree, run_capture, run_logged, run_shell_as};
+use rhinoserve_run::exec::{append_log, chown_tree, run_capture, run_git, run_shell_as};
 use rhinoserve_proxy::{DASHBOARD, Upstream};
 use rhinoserve_run::{StartSpec, alloc_port, health};
 use std::collections::HashMap;
@@ -340,7 +340,7 @@ pub async fn rollback(state: &AppState, project_id: i64, deploy_id: i64) -> Resu
 }
 
 async fn run_ok(cmd: Command, log: &Path, timeout: Duration, what: &str) -> Result<()> {
-    let status = run_logged(cmd, log, timeout)
+    let status = run_git(cmd, log, timeout)
         .await
         .map_err(|e| anyhow!("{what}: {e}"))?;
     if !status.success() {

@@ -608,11 +608,14 @@ async fn create_project(State(state): State<AppState>, AuthUser(user): AuthUser,
         .map(str::to_string)
         .or_else(|| state.db.create_project(name, repo, branch).err().map(|e| e.to_string()));
     match invalid {
-        Some(msg) => Ok(html_status(
-            StatusCode::BAD_REQUEST,
-            // Without the password it may have been refused for.
-            views::new_project(&user.username, Some(&msg), name, &util::redact_url(repo).replace("***@", ""), branch, &local_repos(&state).await),
-        )),
+        Some(msg) => {
+            // Never send a password back, whatever it was refused for.
+            let repo = if util::redact_url(repo) == repo { repo } else { "" };
+            Ok(html_status(
+                StatusCode::BAD_REQUEST,
+                views::new_project(&user.username, Some(&msg), name, repo, branch, &local_repos(&state).await),
+            ))
+        }
         None => {
             let id = state
                 .db
