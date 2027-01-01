@@ -3,12 +3,13 @@
 # Caddy that Rhino Serve downloads itself. Certificates come from Caddy's private CA, so no domain is
 # needed; the internet is, for the download.
 #
-#   sudo RHINOSERVE_BIN=/usr/local/bin/rhinoserve scripts/e2e/https.sh [workdir]
+#   sudo RHINOSERVE_MODE=system RHINOSERVE_BIN=/usr/local/bin/rhinoserve scripts/e2e/https.sh [workdir]
 #
 # Only for a throwaway machine: it refuses to start if Rhino Serve's Caddy is already set up, and
 # removes everything it made at the end. Needs: systemd, git, curl, node, npm, python3, ss.
 set -euo pipefail
 
+[ "${RHINOSERVE_MODE:-dev}" = system ] || { echo "skipped: needs RHINOSERVE_MODE=system, root and systemd"; exit 0; }
 BIN="${RHINOSERVE_BIN:?set RHINOSERVE_BIN to the rhinoserve binary}"
 WORK="${1:-/root/rhinoserve-https-e2e}"
 DATA=/srv/rhinoserve-https-e2e
@@ -82,7 +83,7 @@ disable() { curl -s -b "$JAR" -o /dev/null -X POST "$BASE/https/disable"; wait_j
 echo "before"
 rm -rf "$WORK"; mkdir -p "$WORK/app"
 # As an admin might have left it: a secret that only the closed folder around it protects.
-( umask 077; mkdir -p /etc/rhinoserve ); echo "hunter2" >"$SECRET"; chmod 644 "$SECRET"
+mkdir -p /etc/rhinoserve; chmod 700 /etc/rhinoserve; echo "hunter2" >"$SECRET"; chmod 644 "$SECRET"
 git -C "$WORK/app" init -q -b main
 printf '{"name":"echo","version":"1.0.0","scripts":{"start":"node server.js"}}' >"$WORK/app/package.json"
 cat >"$WORK/app/server.js" <<'JS'
@@ -200,6 +201,7 @@ tls app.localhost / | has '"scheme":"https"' && pass "the app answers over HTTPS
 https_back() { # after start_server: HTTPS comes back by itself
   res=$(wait_job)
   case "$res" in "HTTPS is on"*) pass "$res";; *) fail "HTTPS did not come back: $res";; esac
+  for _ in $(seq 1 40); do tls app.localhost / | has '"scheme":"https"' && break; sleep 0.5; done   # the app starts again too
   tls app.localhost / | has '"scheme":"https"' && tls dash.localhost /login | has 'assword' && pass "the app and the dashboard answer over HTTPS" || fail "HTTPS does not answer after the restart"
 }
 echo "repair the folders an older version left closed"

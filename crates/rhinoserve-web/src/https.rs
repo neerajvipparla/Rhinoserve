@@ -706,7 +706,9 @@ async fn install_archive(archive: &Path, sha512: &str, work: &Path, dest: &Path)
     if sha512_hex(&std::fs::read(archive)?) != sha512 {
         bail!("the downloaded Caddy is not the file Rhino Serve expects (its checksum differs), so it was not installed. Try again; if it happens again, something between this server and github.com is changing downloads");
     }
-    let (ok, out) = run(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(work).arg("caddy")).await?;
+    // Root's tar would keep the owner named in the archive (uid 1001), who may be a real user here
+    // and could then rewrite a program root runs.
+    let (ok, out) = run(Command::new("tar").args(["--no-same-owner", "-xzf"]).arg(archive).arg("-C").arg(work).arg("caddy")).await?;
     if !ok {
         bail!("could not unpack the download: {}", out.trim());
     }
