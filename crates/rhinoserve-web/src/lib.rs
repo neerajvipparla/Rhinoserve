@@ -39,6 +39,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Serve the dashboard (and the proxy, if `opts.proxy_bind` is set) until Ctrl-C or SIGTERM,
 /// then stop every app this process started.
 pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
+    rhinoserve_proxy::raise_open_files_limit();
     deploy::reconcile(&state).await;
 
     let dashboard = TcpListener::bind(bind)
@@ -81,12 +82,7 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
     }
 
     let dashboard_server = with_deadline(
-        axum::serve(
-            dashboard,
-            routes::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-            .with_graceful_shutdown(stopped(stop_rx.clone()))
-            .into_future(),
+        state.proxy.clone().serve_router(dashboard, routes::router(state.clone()), stopped(stop_rx.clone())),
         stop_rx.clone(),
     );
     let proxy_server = async {
