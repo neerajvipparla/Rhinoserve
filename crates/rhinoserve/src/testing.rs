@@ -37,6 +37,9 @@ systemctl)
     now=; units=
     for a; do case "$a" in --now) now=1;; --*) ;; *) units="$units $a";; esac; done
     for u in $units; do
+      if [ "$verb" = stop ] && [ -L "$R/etc/systemd/system/multi-user.target.wants/$u" ] && [ ! -e "$R/active/$u" ]; then
+        echo "Failed to stop $u: Unit $u not loaded." >&2; exit 5
+      fi
       case "$verb" in enable) : >"$R/enabled/$u";; disable) rm -f "$R/enabled/$u";; esac
       case "$verb$now" in
       start|restart|enable1)
@@ -60,7 +63,12 @@ systemctl)
     elif [ -e "$R/active/$1" ]; then state=active
     else state=inactive; fi
     echo NRestarts=$n; echo ActiveState=$state; echo MainPID=42;;
-  list-units) cd "$R/active" && for u in $last*; do case "$u" in *"*"*) ;; *) echo "$u loaded active running x";; esac; done;;
+  list-units)
+    cd "$R/active" && for u in $last*; do case "$u" in *"*"*) ;; *) echo "$u loaded active running x";; esac; done
+    # A link that enables a unit whose file is gone: real systemd lists its name, and cannot stop it.
+    case " $* " in *" --all "*) cd "$R/etc/systemd/system/multi-user.target.wants" 2>/dev/null && for u in $last*; do
+      if [ -L "$u" ] && [ ! -e "$u" ] && [ ! -e "$R/active/$u" ]; then echo "$u not-found inactive dead $u"; fi
+    done; true;; esac;;
   esac;;
 curl)
   out=; prev=

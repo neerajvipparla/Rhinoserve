@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::path::Path;
 
 const CADDY_UNIT: &str = "/etc/systemd/system/rhinoserve-caddy.service";
+/// Links to the units that start with the server.
+const WANTED: &str = "/etc/systemd/system/multi-user.target.wants";
 /// Certificates: systemd keeps them in the first and links to it from the second.
 const CADDY_STATE: [&str; 2] = ["/var/lib/private/rhinoserve-caddy", "/var/lib/rhinoserve-caddy"];
 /// The owner's own changes, made with `systemctl edit`.
@@ -246,6 +248,10 @@ fn remove_units(sys: &Sys) -> Result<()> {
         remove_if_there(&sys.path(CADDY_UNIT))?;
     }
     remove_if_there(&sys.path(UNIT))?;
+    // `disable` removes these, but not if the unit file had been deleted by hand before.
+    for unit in [UNIT, CADDY_UNIT] {
+        remove_if_there(&sys.path(WANTED).join(unit.rsplit('/').next().unwrap_or_default()))?;
+    }
     sys.ok("systemctl", &["reset-failed", "rhinoserve*"]);
     sys.run("systemctl", &["daemon-reload"]).map(drop)
 }

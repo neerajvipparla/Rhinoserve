@@ -44,7 +44,7 @@ scrub() { # as if no version had ever been here
     systemctl disable --now "$name.service" 2>/dev/null || true
     systemctl stop "$name-*" 2>/dev/null || true
     rm -rf "/etc/systemd/system/$name.service" "/etc/systemd/system/$name.service.d" "/etc/systemd/system/$name-caddy.service" \
-      "/usr/local/bin/$name" "/etc/$name" "/opt/$name" "/var/lib/private/$name-caddy" "/var/lib/$name-caddy" "/srv/$name"
+      "/etc/systemd/system/multi-user.target.wants/$name"* "/usr/local/bin/$name" "/etc/$name" "/opt/$name" "/var/lib/private/$name-caddy" "/var/lib/$name-caddy" "/srv/$name"
   done
   systemctl daemon-reload
   for user in $(cut -d: -f1 /etc/passwd | grep -E '^sv-[0-9]+$' || true); do userdel "$user" || true; done
@@ -258,6 +258,10 @@ has '^/rhinoserve.swap ' </proc/swaps && [ "$(mode /rhinoserve.swap)" = 600 ] &&
 swapoff /rhinoserve.swap && swapon -a && has '^/rhinoserve.swap ' </proc/swaps && pass "the line in the boot table turns it on" || fail "fstab: $(cat /etc/fstab)"
 
 echo "uninstall, keep the data"
+# Somebody deleted a unit file by hand. systemd goes on listing the name, but cannot stop it.
+ln -s /etc/systemd/system/rhinoserve-caddy.service /etc/systemd/system/multi-user.target.wants/rhinoserve-caddy.service
+systemctl daemon-reload
+systemctl list-units --all --plain --no-legend 'rhinoserve-*' | has 'not-found' || fail "systemd does not list the unit that is gone, so this proves nothing"
 "$BIN" uninstall >"$WORK/out" 2>&1 </dev/null || fail "uninstall failed"
 cat "$WORK/out"
 left=$(ls -d $BIN /opt/rhinoserve /etc/systemd/system/rhinoserve* /etc/systemd/system/multi-user.target.wants/rhinoserve* /rhinoserve.swap 2>/dev/null || true)

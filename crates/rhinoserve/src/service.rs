@@ -474,10 +474,18 @@ pub fn start(sys: &Sys, url: &str) -> Result<()> {
     result
 }
 
-/// Everything named `rhinoserve-*`: apps, builds, Caddy. That prefix is ours.
+/// Everything named `rhinoserve-*`: apps, builds, Caddy. That prefix is ours. systemd also lists the
+/// name of a unit whose file is gone while something still refers to it. Unless that is running, there
+/// is nothing to stop, and systemd would call it an error to try.
 pub fn our_units(sys: &Sys) -> Result<Vec<String>> {
     let text = sys.run("systemctl", &["list-units", "--all", "--plain", "--no-legend", "--no-pager", "rhinoserve-*"])?;
-    Ok(text.lines().filter_map(|l| l.split_whitespace().next()).filter(|u| u.starts_with("rhinoserve-")).map(str::to_string).collect())
+    let unit = |line: &str| {
+        let mut words = line.split_whitespace();
+        let (name, load, active) = (words.next()?, words.next()?, words.next()?);
+        let only_a_name = ["not-found", "error", "bad-setting"].contains(&load) && active == "inactive";
+        (name.starts_with("rhinoserve-") && !only_a_name).then(|| name.to_string())
+    };
+    Ok(text.lines().filter_map(unit).collect())
 }
 
 pub fn stop_units(sys: &Sys, units: &[String]) -> Result<()> {

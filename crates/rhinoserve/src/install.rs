@@ -708,6 +708,19 @@ mod tests {
     }
 
     #[test]
+    fn what_is_left_of_a_unit_whose_file_is_gone_is_removed_and_does_not_stop_the_uninstall() {
+        let s = in_use();
+        const LINK: &str = "/etc/systemd/system/multi-user.target.wants/rhinoserve-caddy.service";
+        std::fs::remove_file(s.path("/active/rhinoserve-caddy.service")).unwrap();
+        std::fs::remove_file(s.path("/etc/systemd/system/rhinoserve-caddy.service")).unwrap();
+        std::fs::create_dir_all(s.path(LINK).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(s.path("/etc/systemd/system/rhinoserve-caddy.service"), s.path(LINK)).unwrap();
+        uninstall::run(&s.sys, &DELETE).unwrap();
+        assert!(!s.active("rhinoserve-7.service") && !s.exists(DB) && !s.exists(BIN));
+        assert!(s.path(LINK).symlink_metadata().is_err(), "or systemd goes on listing it");
+    }
+
+    #[test]
     fn nothing_is_deleted_under_something_that_may_still_be_running() {
         let s = in_use();
         s.write("/fail/userdel", "");
