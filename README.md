@@ -6,7 +6,7 @@
 
 [Why](#why-this-exists) · [Setup](#setup) · [Deploy your first app](#deploy-your-first-app) · [Guide](docs/GUIDE.md) · [API and command line](docs/API.md) · [Security](SECURITY.md)
 
-![The Rhino Serve dashboard with four running projects](docs/images/dashboard.png)
+![The Rhino Serve dashboard with four running projects, with demo data](docs/images/dashboard.png)
 
 Give Rhino Serve a repository. It builds your app on the server, checks that it answers, and only then
 sends visitors to it. It is one program written in Rust, for people who run a few APIs, workers and web
@@ -17,15 +17,18 @@ apps on a server with 1 or 2 GB of memory.
 
 ## Why this exists
 
-On a small server, memory often runs out before your apps get a fair share. The deploy tool takes a part
-of it all the time, and building an app on the same machine can take much more.
-[Coolify](https://coolify.io/docs/get-started/installation) and
-[Dokploy](https://docs.dokploy.com/docs/core/installation) are good tools that use Docker, and both list
-2 GB of RAM as their minimum for a server that also builds your apps. Coolify's own documentation
-explains that [a large build can stop the server from responding](https://coolify.io/docs/troubleshoot/server/crash-during-build).
+A cheap server with 1 or 2 GB of memory can run several small backends. What it often cannot do is run
+them next to a heavy deploy tool, and build them as well. The tool takes its share of the memory all day.
+Then a build needs a lot at once, the server runs out, and the apps your visitors are using go down.
 
-Rhino Serve is made to leave that memory to your apps. Apps are ordinary Linux processes, managed by
-systemd. There are no images and no containers.
+[Coolify](https://coolify.io/docs/get-started/installation) and
+[Dokploy](https://docs.dokploy.com/docs/core/installation) are good tools, built on Docker, and a better
+choice on a bigger server. Both ask for at least 2 GB of memory to start with, and both warn about
+[builds that stop a small server from responding](https://coolify.io/docs/troubleshoot/server/crash-during-build).
+
+Rhino Serve is for the other case: you pay for a small server and want your apps to get most of it. So
+it is one small program, your apps are ordinary Linux processes managed by systemd, and a build has a
+memory limit, so that it cannot use everything. There are no images and no containers.
 
 ## What it solves
 
@@ -134,7 +137,7 @@ health = "/healthz"
 before = "npm run migrate"
 ```
 
-![A project page with uptime, memory and request charts, and latency per route](docs/images/project.png)
+![A project page with uptime, memory and request charts, and latency per route, with demo data](docs/images/project.png)
 
 ## How a deploy works
 
