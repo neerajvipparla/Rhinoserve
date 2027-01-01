@@ -373,6 +373,8 @@ async fn the_examples_hold_the_right_address_and_working_scripts() {
     let p = state.db.create_project("api", "", "release/1").unwrap();
     let (_, page) = send(&state, &cookie, "GET", &format!("/projects/{p}"), &[], "").await;
     assert!(page.contains("SERVER: http://box.example") && page.contains("is not encrypted"));
+    let (_, page) = send(&state, &cookie, "GET", &format!("/projects/{p}"), &[("x-forwarded-proto", "https")], "").await;
+    assert!(page.contains("SERVER: https://box.example") && !page.contains("is not encrypted"));
     for arm in [false, true] {
         for text in [crate::source_ui::rust_example("https://deploy.example.com", p, "release/1", arm), crate::source_ui::node_example("https://deploy.example.com", p, "release/1", arm)] {
             assert!(text.contains("SERVER: https://deploy.example.com\n") && text.contains(&format!("PROJECT: \"{p}\"")) && text.contains("branches: [\"release/1\"]"), "{text}");

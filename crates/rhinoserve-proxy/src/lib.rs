@@ -28,7 +28,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use pin_project_lite::pin_project;
-pub use server::raise_open_files_limit;
+pub use server::{LongBody, raise_open_files_limit};
 pub use shares::{Share, Shares};
 pub use stats::{ProjectStats, Snapshot};
 use rhinoserve_core::models::RateLimit;

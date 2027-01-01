@@ -765,8 +765,9 @@ fn dashboard_url(state: &AppState, headers: &HeaderMap) -> String {
         && let Some(host) = crate::https::dashboard_hosts(state).first() {
             return format!("https://{host}");
         }
-    let scheme = if state.opts.secure_cookies { "https" } else { "http" };
-    format!("{scheme}://{}", headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost"))
+    // Only shown to the one who sent the header, so it needs no proof.
+    let https = state.opts.secure_cookies || headers.get("x-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+    format!("{}://{}", if https { "https" } else { "http" }, headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost"))
 }
 
 /// How many routes the project page lists (the API can return more).

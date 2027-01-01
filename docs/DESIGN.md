@@ -321,8 +321,9 @@ Where the code differs from, or narrows, the design above:
   (`rhinoserve-proxy/src/server.rs`). A client has 30s to send a whole request head, which is also
   how long an idle keep-alive connection lasts, and 60s to make some progress on a request body or
   on taking a response; how long an *app* takes is not counted. The dashboard wants a whole request
-  body within 30s: its forms are small, and a byte now and then must not hold a place for ever. A
-  future upload to the dashboard would need an exception. Request heads are read into at most 64 KB.
+  body within 30s: its forms are small, and a byte now and then must not hold a place for ever. The
+  upload of a build is the exception: once the sender is known, it only has to keep sending (30s), for
+  at most an hour and two at a time (`LongBody`). Request heads are read into at most 64 KB.
   Behind Caddy on the same machine the 30s for a request head become 150s, because Caddy reuses idle
   connections for two minutes.
   - At most 2,000 connections are open in all, WebSockets included. At the limit a new visitor takes

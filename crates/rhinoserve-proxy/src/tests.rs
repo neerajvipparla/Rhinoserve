@@ -1407,6 +1407,42 @@ async fn slow_sign_ins_cannot_keep_others_out_of_the_dashboard() {
     assert_eq!(fetch(addr, "x", "GET", "/", &from("192.0.2.1"), b"").await.2, "dashboard");
 }
 
+#[tokio::test]
+async fn a_reader_that_knows_the_sender_can_give_a_long_body_its_time_but_not_a_silent_one() {
+    let (proxy, _, _) = limited_proxy(limits(100, 1_000, 60_000)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route("/login", post(|body: String| async move { body })).route(
+        "/upload",
+        post(|axum::Extension(long): axum::Extension<LongBody>, body: Body| async move {
+            long.allow();
+            axum::body::to_bytes(body, 100).await.map_or(0, |b| b.len()).to_string()
+        }),
+    );
+    tokio::spawn(proxy.serve_router(listener, router, std::future::pending()));
+
+    // A byte every 200 ms for 2.4 s, and then silence: how each ends, and after how long.
+    let send = |path: &'static str, bytes: usize| async move {
+        let (mut read, mut write) = tokio::io::split(TcpStream::connect(addr).await.unwrap());
+        let started = Instant::now();
+        write.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 12\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::spawn(async move {
+            for _ in 0..bytes {
+                let _ = write.write_all(b"x").await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        });
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), read.read_to_end(&mut answer)).await.expect("it ends");
+        (String::from_utf8_lossy(&answer).into_owned(), started.elapsed())
+    };
+    let ((long, _), (silent, after), (form, soon)) = tokio::join!(send("/upload", 12), send("/upload", 3), send("/login", 12));
+    assert!(long.starts_with("HTTP/1.1 200") && long.ends_with("12"), "{long}");
+    assert!(silent.is_empty() && after >= Duration::from_millis(1_200), "{after:?} {silent}");
+    assert!(form.is_empty() && soon < Duration::from_millis(2_000), "{soon:?} {form}");
+}
+
 // ---- the dashboard's session cookie ----
 
 #[test]

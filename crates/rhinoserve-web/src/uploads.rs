@@ -9,7 +9,7 @@ use crate::routes::{AppError, ClientIp};
 use crate::state::AppState;
 use crate::tokens::ApiAuth;
 use anyhow::{Context, Result, anyhow};
-use axum::Json;
+use axum::{Extension, Json};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use rhinoserve_core::config::ProjectConfig;
 use rhinoserve_core::models::Plan;
+use rhinoserve_proxy::LongBody;
 use rhinoserve_run::fetch::one_line;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -58,6 +59,7 @@ pub async fn upload(
     auth: ApiAuth,
     ClientIp(ip): ClientIp,
     Path(id): Path<i64>,
+    long: Option<Extension<LongBody>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, AppError> {
@@ -98,6 +100,10 @@ pub async fn upload(
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let arriving = Arriving(dir.join(format!("{}.part", rhinoserve_core::auth::new_token())));
     let mut file = tokio::fs::File::create_new(&arriving.0).await.context("creating the file for an upload")?;
+    // Forms have to arrive within seconds. This may take as long as [`TIME_LIMIT`].
+    if let Some(Extension(long)) = long {
+        long.allow();
+    }
     let (mut hash, mut size, mut start) = (Sha256::new(), 0u64, Vec::<u8>::new());
     let mut body = body.into_data_stream();
     let deadline = tokio::time::Instant::now() + TIME_LIMIT;

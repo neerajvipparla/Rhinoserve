@@ -106,7 +106,7 @@ nothing_left() { [ -z "$(ls -A "$DATA/uploads" "$DATA/fetch" 2>/dev/null | grep 
 
 start_server() { # data-dir
   # shellcheck disable=SC2086
-  (RHINOSERVE_BUILD_MEMORY_MB=256 exec "$BIN" --data-dir "$1" serve $DEV --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --poll-interval 0 --no-repos-dir \
+  (RHINOSERVE_BUILD_MEMORY_MB=256 exec "$BIN" --data-dir "$1" serve $DEV --bind "127.0.0.1:$PORT" --proxy-bind "127.0.0.1:$PPORT" --dashboard-host dash.localhost --poll-interval 0 --no-repos-dir \
     >>"$WORK/server.log" 2>&1) &
   SERVER_PID=$!
   soon curl -sf -o /dev/null "$BASE/healthz" || fail "the server did not start"
@@ -395,11 +395,20 @@ fi
 curl -s -b "$JAR" -o /dev/null -X POST "$BASE/projects/$U/rollback/$LIVE"
 check "an earlier upload can be rolled back to" soon eval '[ "$(via uploads /which)" = "one program" ]'
 
-echo "uploads that are refused"
+echo "slow uploads, and uploads that are refused"
 send() { # token file curl-options... -> the HTTP status; the answer is in $WORK/answer
   curl -s -o "$WORK/answer" -w '%{http_code}' -H "Authorization: Bearer $1" -X POST -T "$2" "${@:3}" "$BASE/api/v1/projects/$U/upload"
 }
-BEFORE=$(count_deploys "$U"); GOOD="$WORK/action/app.tar.gz"
+head -c 3000000 /dev/urandom >"$WORK/rust-app/noise"; tar -czf "$WORK/large.tar.gz" -C "$WORK/rust-app" .; rm "$WORK/rust-app/noise"
+# Forms have to arrive within 30 seconds; an upload only has to go on.
+CODE=$(send "$TOKEN" "$WORK/large.tar.gz" --limit-rate 80k -w '%{http_code} %{time_total}')
+check "one that takes longer than 30 seconds arrives: $CODE" eval '[ "${CODE% *}" = 202 ] && [ "$(cut -d. -f1 <<<"${CODE#* }")" -gt 31 ]'
+went_live "$(json "d['deploy_id']" <"$WORK/answer")" || say_failed "and goes live"
+GOOD="$WORK/action/app.tar.gz"
+CODE=$(curl -s -o "$WORK/answer" -w '%{http_code}' -H 'Host: dash.localhost' -H "Authorization: Bearer $TOKEN" -X POST -T "$GOOD" "http://127.0.0.1:$PPORT/api/v1/projects/$U/upload")
+check "one through the proxy, at the dashboard's own name" [ "$CODE" = 202 ]
+went_live "$(json "d['deploy_id']" <"$WORK/answer")" || say_failed "and goes live"
+BEFORE=$(count_deploys "$U")
 check "with a token for another project" [ "$(send "$OTHER" "$GOOD")" = 403 ]
 check "with no valid token" [ "$(send rhs_nonsense "$GOOD")" = 401 ]
 check "with another SHA-256" [ "$(send "$TOKEN" "$GOOD" -H "X-SHA256: $(printf '%064d' 0)")" = 400 ]
@@ -415,7 +424,6 @@ s.sendall(f"POST /api/v1/projects/{project}/upload HTTP/1.1\r\nHost: x\r\nAuthor
 s.sendall(body[:int(len(body) * float(share))])
 time.sleep(float(1))
 PY
-head -c 3000000 /dev/urandom >"$WORK/rust-app/noise"; tar -czf "$WORK/large.tar.gz" -C "$WORK/rust-app" .; rm "$WORK/rust-app/noise"
 part_there() { ls "$DATA"/uploads/*.part >/dev/null 2>&1; }
 python3 "$WORK/cut.py" "$PORT" "$U" "$TOKEN" "$WORK/large.tar.gz" 0.5 & CUT=$!
 check "(precondition) half of an upload is on the disk" soon part_there
