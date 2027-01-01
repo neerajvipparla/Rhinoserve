@@ -10,9 +10,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    # TEMPORARY, to prove the build without a tag: delete these two lines before merging.
-    branches: [feat/install]
-    paths: [.github/workflows/release.yml]
 permissions: {}
 concurrency:
   group: release-${{ github.ref }}
