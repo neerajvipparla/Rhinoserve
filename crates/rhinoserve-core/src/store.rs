@@ -144,8 +144,8 @@ impl std::error::Error for CredentialsChanged {}
 /// user's, and keep it so until the transaction ends. Checks wait in a queue, and someone who
 /// changes their password must also shut out whoever is waiting there with the old one.
 ///
-/// An update and not a select: on PostgreSQL only that waits for a change which another process
-/// (`rhinoserve user reset-password`) is in the middle of.
+/// An update and not a select, so that it waits for a change which another process (`rhinoserve user
+/// reset-password`) is in the middle of.
 fn still_current(tx: &Conn, user_id: i64, checked: &str) -> Result<()> {
     match tx.execute("UPDATE users SET password_hash = ?2 WHERE id = ?1 AND password_hash = ?2", params![user_id, checked])? {
         0 => Err(CredentialsChanged.into()),
@@ -1884,29 +1884,42 @@ mod tests {
         db.sign_in("password only", u, 3600, "h", false).unwrap();
     }
 
-    /// `rhinoserve user reset-password` is another process. On PostgreSQL its change can be under way,
-    /// and not visible yet, while someone signs in here.
+    /// `rhinoserve user reset-password` is another process, so its change can be under way, and not
+    /// visible yet, while someone signs in here.
     #[test]
-    fn a_sign_in_waits_for_a_password_change_that_is_under_way() {
-        let db = Db::open_test().unwrap();
-        let u = db.create_user("admin", "old").unwrap();
+    fn a_sign_in_waits_for_a_password_change_that_is_under_way_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.db");
+        let test = Db::open_test().unwrap();
+        // Two connections to one database.
+        let (here, elsewhere) = match test.is_postgres() {
+            true => {
+                let schema: String = test.with(|c| Ok(c.query_row("SELECT current_schema()::text", (), |r| r.get(0))?)).unwrap();
+                let url = std::env::var("RHINOSERVE_TEST_DATABASE_URL").unwrap();
+                let second = Db::connect(&format!("{url}{}options=-csearch_path%3D{schema}", if url.contains('?') { '&' } else { '?' })).unwrap();
+                (test, second)
+            }
+            false => (Db::open(&file).unwrap(), Db::open(&file).unwrap()),
+        };
+        let u = here.create_user("admin", "old").unwrap();
         let (changing, changed) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
             s.spawn(|| {
-                db.with(|c| {
-                    c.transaction(|tx| {
-                        tx.execute("UPDATE users SET password_hash = 'new' WHERE id = ?1", [u])?;
-                        changing.send(()).unwrap();
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                        Ok(tx.execute("DELETE FROM sessions WHERE user_id = ?1", [u])?)
+                elsewhere
+                    .with(|c| {
+                        c.transaction(|tx| {
+                            tx.execute("UPDATE users SET password_hash = 'new' WHERE id = ?1", [u])?;
+                            changing.send(()).unwrap();
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            Ok(tx.execute("DELETE FROM sessions WHERE user_id = ?1", [u])?)
+                        })
                     })
-                })
-                .unwrap();
+                    .unwrap();
             });
             changed.recv().unwrap();
-            assert!(stale(db.sign_in("late", u, 3600, "old", false)));
+            assert!(stale(here.sign_in("late", u, 3600, "old", false)));
         });
-        assert!(db.user_for_session("late").unwrap().is_none());
+        assert!(here.user_for_session("late").unwrap().is_none());
     }
 
     #[test]
