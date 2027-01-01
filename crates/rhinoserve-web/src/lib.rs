@@ -61,10 +61,13 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let shutting_down = state.clone();
-    tokio::spawn(async move {
+    let stopping = tokio::spawn(async move {
         shutdown_signal().await;
         let _ = stop_tx.send(true);
         shutting_down.proxy_ctl.shutdown();
+        // At once, not when the servers have ended: an open log page keeps those going for a while,
+        // and a build that ends meanwhile would let the next deploy begin.
+        deploy::stop_builds(&shutting_down).await;
     });
     if let Some(interval) = state.opts.poll_interval {
         tokio::spawn(poller::run(state.clone(), interval, stop_rx.clone()));
@@ -88,7 +91,13 @@ pub async fn serve(state: AppState, bind: SocketAddr) -> Result<()> {
         )
         .await
     };
-    tokio::try_join!(dashboard_server, proxy_server)?;
+    let served = tokio::try_join!(dashboard_server, proxy_server);
+    match &served {
+        Ok(_) => stopping.await?,
+        // A server broke down; nobody asked rhinoserve to stop.
+        Err(_) => deploy::stop_builds(&state).await,
+    }
+    served?;
 
     if state.runner.survives_restart() {
         tracing::info!("shutting down: apps keep running and will be adopted on the next start");

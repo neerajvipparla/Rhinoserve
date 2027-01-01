@@ -47,14 +47,15 @@ the live release running; the last 3 releases are kept for instant rollback.
 3. `git remote update` on a bare mirror at `<data-dir>/projects/<id>/repo.git`, then
    `git archive <sha> | tar -x` into `<data-dir>/projects/<id>/releases/<deploy-id>`.
 4. Detect the stack (see below) and run install and build as the project user, in a transient
-   sandboxed systemd scope, streaming output to the build log.
+   sandboxed systemd unit per step, writing its output to the build log.
 5. Allocate a free port and write `rhinoserve-<project>-<id>.service` (see Runtime).
 6. Start the unit and poll the health path until healthy or timeout.
 7. On healthy: atomically switch the proxy route to the new port, then stop the old unit after a
    drain period. On failure: stop the new unit, mark `failed`, keep the old release live.
 8. Prune releases beyond the last 3. Rollback = start an old release's unit and switch the route.
 
-Per-project deploy lock: one deploy at a time, newer pushes supersede queued ones.
+Per-project deploy lock: one deploy at a time, newer pushes supersede queued ones. Builds also take
+turns across all projects.
 
 ## Environments and branches
 
@@ -252,10 +253,18 @@ Where the code differs from, or narrows, the design above:
   `superseded` / `stopped`. Health gate: 3 consecutive passes within 60s; default accepts any
   answer to `GET /` except 502-504, a custom `app.health` path must answer 2xx/3xx. After the gate:
   promote in the database, swap the proxy route, drain the old release (up to 30s), stop it.
-  The live release is always kept on disk, plus the 2 newest other live/superseded ones.
-- **Restart:** apps die with Rhino Serve in dev mode, so on startup Rhino Serve fails interrupted deploys
-  and relaunches each project's live release from its stored plan on a fresh port.
-- **`rhinoserve.toml`:** only `app.start`, `app.health`, `build.install`, `build.commands`,
+  The live release is always kept on disk, plus the 2 newest other live/superseded ones. Files of
+  failed and cancelled deploys are deleted; their logs stay.
+- **Build queue:** one build at a time on the machine (a first-come-first-served semaphore). A deploy
+  takes its build turn *before* its project's lock, so a waiting one does not block a stop or rollback,
+  and gives the turn back before the app is started. All build steps share one 30-minute deadline
+  (`RHINOSERVE_BUILD_TIMEOUT_SECS`). A deploy is refused with under 256 MB of free disk. A build log over
+  10 MB keeps its first 5 and last 2 MB. Build and app logs are kept for a project's newest 10 deploys,
+  its releases on disk and deploys still going; the rest are deleted after each deploy and at startup.
+- **Restart:** apps die with Rhino Serve in dev mode, so on startup Rhino Serve relaunches each project's
+  live release from its stored plan on a fresh port. Deploys that were cloning, building or starting
+  are failed with a message (whatever still runs for them is stopped first); queued ones run again.
+- **`rhinoserve.toml`:** only `app.start`, `app.health`, `app.memory`, `build.install`, `build.commands`,
   `static.dir`, `static.spa`. Designed-but-unbuilt keys log a warning in the build log; unknown
   keys warn too. Toolchains must already be on `PATH` (no `mise` yet).
 - **Auth:** argon2id passwords; session token is 32 random bytes in an `HttpOnly; SameSite=Lax`
@@ -265,11 +274,11 @@ Where the code differs from, or narrows, the design above:
   TOTP and API tokens are not built; the JSON API uses the session cookie.
 - **Not built yet:** TLS, `rhinoserve install` (unit file, firewall, directories), private-repo
   credentials (deploy keys, tokens), pull-request previews, email alerts (needs TLS, so it
-  arrives with ACME), per-app memory and CPU limits, TOTP, API tokens, webhooks and auto-deploy,
+  arrives with ACME), per-app CPU limits, TOTP, API tokens, webhooks and auto-deploy,
   encrypted variables (project variables are plaintext `KEY=VALUE` text until milestone 6),
   stop/start buttons, `max_body` / `max_connections` limits.
-- **Known limits:** each release builds from scratch (no build cache), `git submodules` are not
-  checked out, and project deletion waits for any in-flight deploy to finish.
+- **Known limits:** each release builds from scratch (no build cache), and `git submodules` are not
+  checked out.
 - **Proxy (`rhinoserve-proxy`):** enabled with `serve --proxy-bind ADDR`; `--dashboard-host H` also
   serves the dashboard on `H`. Built on axum + the hyper-util client. Routes `Host` (lowercased,
   port and trailing dot dropped) to a project; request and response bodies are streamed with no
@@ -331,36 +340,65 @@ Where the code differs from, or narrows, the design above:
   `rhinoserve.toml`; a per-client-IP token bucket per project, in memory, so it resets on restart.
   The key is always the IP; header-keyed limits are not built.
 - **Shutdown:** SIGTERM/Ctrl-C stops accepting, gives open connections 5s (SSE streams and
-  WebSockets would otherwise block forever), then stops the apps.
+  WebSockets would otherwise block forever), then stops the apps (dev mode). The queue closes and builds end when the signal arrives,
+  not after those 5s, or the end of one build would begin the next. If systemd says the machine is
+  shutting down, a build that ends is left to the next start to report.
 - **Systemd runner (`rhinoserve-run/src/systemd.rs`):**
   - One transient unit per release, `rhinoserve-<deploy-id>.service`, created with `systemd-run
     --collect`. Apps outlive rhinoserve: shutdown leaves them running and startup *adopts* a unit that
     is active and answering (same pid, same port), restarts one that is active but not answering,
     and stops units no project points at (orphans from a crash). `Restart=on-failure` makes systemd
     revive a crashed app on the same port.
+  - One transient `oneshot` unit per build step, `rhinoserve-build-<deploy-id>.service`, run with
+    `systemd-run --wait`. A process can leave its parent's session and process group but not its unit,
+    so nothing a build starts outlives it. Not `--collect`: a failed unit stays until its `Result` has
+    been read (`oom-kill`, `timeout`, exit code, signal). The unit belongs to systemd, so dropping the
+    task that waits for it does not stop it: cancel, shutdown and startup do that by name. Apps and
+    builds are both made by `Unit` in `systemd.rs`, which sets the user, variables, log, memory limit
+    and sandbox.
+  - Nothing outside the unit may run things for a project, or the unit would not hold it. Two ways did
+    (seen on Ubuntu 24.04): asking logind over D-Bus to let the user "linger", and logging in over SSH
+    with a key written to `~/.ssh`. Both start `user@<uid>.service`, which has no limits and runs
+    whatever is in `~/.config/systemd/user`. So units see neither `/run/dbus` nor the snapd sockets, and
+    of `/run/systemd` only `resolve` (DNS) and `journal`; and the account is expired, which PAM refuses.
+    `scripts/e2e/engine.sh` tries every socket a build can find.
   - One system user per project, `sv-<project id>`, created on first deploy and removed when the
     project is deleted. Builds and the app both run as it. Builds start from a cleared
-    environment (`PATH`, `HOME`, `TMPDIR`, project variables); supplementary groups are dropped
-    when the uid changes. Toolchains must be on the system `PATH` (per-user installs such as nvm are
+    environment (`PATH`, `HOME`, `TMPDIR`, project variables). Toolchains must be on the system `PATH` (per-user installs such as nvm are
     not visible to the project user).
   - Unit hardening: `NoNewPrivileges`, `ProtectSystem=strict` (writable only: the release and the
     project home), `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible`, kernel and
     cgroup protections, no capabilities, `RestrictNamespaces`, `RestrictAddressFamilies`,
     `UMask=0077`, `TasksMax=4096`, a syscall filter that drops mounts, swap, reboot, modules, raw
     I/O, debugging and `io_uring`, and `IPAddressDeny=169.254.169.254`. Not set:
-    `MemoryDenyWriteExecute` (breaks JIT runtimes). No memory limit yet (`app.memory` is not built).
+    `MemoryDenyWriteExecute` (breaks JIT runtimes). Builds have the same list, except that they may
+    use netlink and read `/proc/meminfo` and `/proc/cpuinfo` (no `ProcSubset=pid`).
+  - Memory: `MemoryMax` and an equal `MemorySwapMax`, so a leak ends instead of filling the swap.
+    Builds get half of the machine's memory (`--build-memory-mb`), `OOMPolicy=kill` and
+    `OOMScoreAdjust=500`; Node.js in a build gets a heap of 75% of that through `NODE_OPTIONS`, unless the
+    project sets its own. Apps get the project's setting, or else `app.memory`; it is read at every
+    start. When systemd reports `oom-kill`, the deploy says which limit was hit, and for a live app an
+    `ExecStopPost` line in the app's own log does.
   - Secrets: variables go in `<data-dir>/env/<deploy-id>.env` (root, mode 0600, read by systemd
-    itself), never on a command line or in `systemctl show`.
+    itself), never on a command line or in `systemctl show`. A build's are in `build-<deploy-id>.env`
+    and are deleted when the step ends. In the file, values are double-quoted with only `"`, `\`, `` ` ``
+    and `$` escaped; line breaks are written as they are, because systemd does not turn `\n` into one.
   - Static sites run `rhinoserve static-server` (hidden subcommand) as a unit under the project user,
     so a symlink in a repo cannot make root serve `/etc/shadow`.
   - Untrusted repo content: `package.json`, `Cargo.toml` and `rhinoserve.toml` are read through
     `read_regular`, which refuses symlinks (a TOML error would otherwise echo the target file);
-    release trees are handed to the project user with a symlink-safe `lchown` walk.
+    a release is extracted and read while only root can enter its directory, and then handed to the
+    project user from the inside out, top directory last, without following symlinks. Root does not
+    walk or read it again: the user may have processes that swap a directory for a link meanwhile.
+  - Deleting a project ends every process of its user, deletes its files, removes the user and, last,
+    the database row, so a deletion that was cut short can be repeated. SQLite reuses the number of the
+    project deleted last, so a project's first deploy clears away anything already there under its number.
   - Filesystem: `umask 077` in non-dev mode; data root `0711`, `projects/<id>` `0711`, everything
     else private to root, database files forced to `0600`.
   - Known gaps: apps may bind `0.0.0.0` (the firewall that hides direct ports is part of
     `rhinoserve install`, milestone 6); the data directory must not contain whitespace and must not be
-    under `/tmp`, `/home` or `/run`; no per-app memory or CPU limits yet.
+    under `/tmp`, `/home` or `/run`; no per-app CPU limits yet. A local mail server that runs commands
+    from `~/.forward` (Postfix does by default) would run a project's outside its unit.
 - **Auto-deploy (webhooks and polling):**
   - `POST /hooks/github/{project id}` accepts GitHub (and GitHub-compatible, e.g. Gitea) `push`
     events. The `X-Hub-Signature-256` HMAC-SHA256 is verified over the exact request bytes, in

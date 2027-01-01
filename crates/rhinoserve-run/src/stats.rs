@@ -70,6 +70,12 @@ pub fn parse_meminfo(text: &str) -> Option<f64> {
     (total > 0.0).then(|| ((total - available) / total * 100.0).clamp(0.0, 100.0))
 }
 
+/// The machine's memory in MB, from `/proc/meminfo`.
+pub fn parse_total_memory_mb(text: &str) -> Option<u32> {
+    let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().trim_end_matches("kB").trim().parse().ok())?;
+    u32::try_from(kb / 1024).ok()
+}
+
 /// The machine as a whole.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HostSample {
@@ -99,14 +105,24 @@ pub fn host_sample(data_dir: &std::path::Path) -> Option<HostSample> {
     })
 }
 
-fn disk_used_pct(path: &std::path::Path) -> Option<f64> {
+fn statvfs(path: &std::path::Path) -> Option<libc::statvfs> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `c` is a valid path and `st` is a properly sized out-parameter.
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then_some(st)
+}
+
+/// Bytes an unprivileged process could still write on the disk holding `path`: what is reserved
+/// for root does not count, because builds do not run as root.
+pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
+    let st = statvfs(path)?;
+    #[allow(clippy::unnecessary_cast)] // the field widths differ between Linux and macOS
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+fn disk_used_pct(path: &std::path::Path) -> Option<f64> {
+    let st = statvfs(path)?;
     let blocks = st.f_blocks as f64;
     let available = st.f_bavail as f64;
     (blocks > 0.0).then(|| ((blocks - available) / blocks * 100.0).clamp(0.0, 100.0))
@@ -197,6 +213,8 @@ mod tests {
         assert_eq!(parse_meminfo(mem), Some(75.0));
         assert_eq!(parse_meminfo("MemTotal: 1 kB\n"), None, "no MemAvailable: unknown, not zero");
         assert_eq!(parse_meminfo(""), None);
+        assert_eq!(parse_total_memory_mb("MemFree: 5 kB\nMemTotal:        2014204 kB\n"), Some(1966));
+        assert_eq!(parse_total_memory_mb(""), None);
     }
 
     #[test]
@@ -217,6 +235,8 @@ mod tests {
     fn the_host_can_be_sampled() {
         let s = host_sample(std::path::Path::new("/")).expect("load average and statvfs work here");
         assert!(s.load_pct >= 0.0);
+        assert!(disk_free_bytes(std::path::Path::new("/")).is_some());
+        assert!(disk_free_bytes(std::path::Path::new("/nonexistent")).is_none());
         assert!((0.0..=100.0).contains(&s.disk_used_pct) && s.disk_used_pct > 0.0, "{s:?}");
         if let Some(m) = s.mem_used_pct {
             assert!((0.0..=100.0).contains(&m));

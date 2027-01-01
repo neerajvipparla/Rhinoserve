@@ -128,7 +128,7 @@ pub fn spawn_evict(state: &AppState, ids: Vec<i64>, limit: u32) {
     spawn_delete(state, ids);
 }
 
-/// Delete previews in the background; each waits for any in-flight deploy of its own.
+/// Delete previews in the background, cancelling whatever they are still deploying.
 pub fn spawn_delete(state: &AppState, ids: Vec<i64>) {
     for id in ids {
         let state = state.clone();

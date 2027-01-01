@@ -34,6 +34,38 @@ pub struct StartSpec {
     pub kind: RunKind,
     /// Where the app's stdout/stderr go.
     pub log: PathBuf,
+    /// Stop the app if it uses more memory than this. Not enforced in dev mode.
+    pub memory_mb: Option<u32>,
+}
+
+/// One command of a build, run to its end as the project's user.
+#[derive(Clone, Debug)]
+pub struct BuildStep {
+    /// The deploy being built. Its steps run one after the other, never at the same time.
+    pub deploy: i64,
+    pub project: i64,
+    /// The release directory.
+    pub cwd: PathBuf,
+    /// A shell command line.
+    pub script: String,
+    /// The build's first step: what earlier builds left in their temporary directory goes before it.
+    pub first: bool,
+    pub env: Vec<(String, String)>,
+    /// Output is appended here.
+    pub log: PathBuf,
+    pub timeout: Duration,
+}
+
+/// How a command that was run to its end finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepEnd {
+    Success,
+    /// Its exit code, when not 0.
+    Exited(i32),
+    /// The signal that ended it.
+    Killed(i32),
+    TimedOut,
+    OutOfMemory,
 }
 
 #[derive(Clone, Debug)]
@@ -88,8 +120,41 @@ pub trait Runner: Send + Sync {
         None
     }
 
-    /// The project was deleted: release whatever `prepare_project` created for it.
-    async fn release_project(&self, _project: i64) {}
+    /// End every process the project's user still has, wherever it runs. For a project that is being
+    /// deleted, after its app was stopped.
+    async fn end_processes(&self, _project: i64) {}
+
+    /// The project was deleted, files and all: release whatever `prepare_project` created for it.
+    async fn release_project(&self, _project: i64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Run one build command and wait for it. Under systemd nothing it started is left running.
+    /// Dropping the future does not stop the command there: call [`stop_build`](Self::stop_build).
+    async fn run_build_step(&self, step: BuildStep) -> Result<StepEnd>;
+
+    /// Stop a deploy's build step, if one is running, with everything it started. An error means
+    /// that it may still be running.
+    async fn stop_build(&self, _deploy: i64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Stop every build, whichever deploy it belongs to: for shutting down, and for what a crash
+    /// left running.
+    async fn stop_all_builds(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The most memory a build may use. `None` means no limit is enforced.
+    fn build_memory_mb(&self) -> Option<u32> {
+        None
+    }
+
+    /// Was running out of memory what last stopped this instance? Ask before stopping it, which
+    /// makes systemd forget.
+    async fn ran_out_of_memory(&self, _instance: i64) -> bool {
+        false
+    }
 }
 
 /// A loopback port that stays bound by us until the runner takes it. Holding the socket (rather

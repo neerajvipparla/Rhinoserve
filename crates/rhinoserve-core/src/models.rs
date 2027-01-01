@@ -73,6 +73,9 @@ pub struct Project {
     pub health_path: Option<String>,
     /// A fixed port the proxy listens on for this project, whatever the host. `None`: host routing only.
     pub public_port: Option<u16>,
+    /// The most memory the app may use. `None`: what `rhinoserve.toml` says, or no limit. A preview
+    /// has none of its own and uses its parent's.
+    pub memory_limit_mb: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -206,6 +209,9 @@ pub struct Plan {
     /// `#[serde(default)]`: plans stored before milestone 3 have no such field.
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
+    /// `app.memory`, in MB. The project's own setting wins.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
 }
 
 /// What one route of a project did in one sampling interval.
