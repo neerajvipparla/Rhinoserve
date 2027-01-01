@@ -8,7 +8,9 @@ MODE="${RHINOSERVE_MODE:-dev}"
 cd "$(dirname "$0")/../.."
 if [ -n "${RHINOSERVE_BIN:-}" ]; then BIN="$RHINOSERVE_BIN"; else cargo build -q -p rhinoserve; BIN="$PWD/target/debug/rhinoserve"; fi
 WORK="$(mktemp -d)"
-DATA="$WORK/data"
+# Not under /tmp in system mode: units get a private one and would not see it.
+if [ "$MODE" = system ]; then DATA=/srv/rhinoserve-e2e-setup; else DATA="$WORK/data"; fi
+[ ! -e "$DATA" ] || { echo "$DATA exists: left by an earlier run? Remove it first"; exit 2; }
 PORT="${PORT:-18280}"
 PPORT="${PPORT:-$((PORT + 1000))}"
 BASE="http://127.0.0.1:$PORT"
@@ -29,7 +31,7 @@ stop_server() { [ -z "$SERVER_PID" ] || { kill "$SERVER_PID" 2>/dev/null || true
 cleanup() {
   # An app outlives the server in system mode, so it is deleted first.
   [ -z "$PROJECT" ] || curl -s -b "$JAR" -o /dev/null --max-time 30 -X POST "$BASE/projects/$PROJECT/delete" || true
-  stop_server; rm -rf "$WORK"
+  stop_server; rm -rf "$WORK" "$DATA"
 }
 trap cleanup EXIT
 
