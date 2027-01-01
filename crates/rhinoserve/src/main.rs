@@ -355,9 +355,7 @@ fn restrict_db_permissions(paths: &Paths) -> Result<()> {
 
 fn init(db: &Db, username: &str, password_stdin: bool) -> Result<()> {
     let username = username.trim();
-    if username.is_empty() || username.len() > 64 || username.chars().any(char::is_whitespace) {
-        bail!("username must be 1-64 characters with no whitespace");
-    }
+    auth::check_username(username).map_err(anyhow::Error::msg)?;
     let password = owner::read_password(password_stdin)?;
     db.create_user(username, &auth::hash_password(&password)?)?;
     println!("created user `{username}`");

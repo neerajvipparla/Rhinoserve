@@ -60,7 +60,7 @@ pub async fn page_get(State(state): State<AppState>, AuthUser(user): AuthUser) -
 
 // ---------- password ----------
 
-fn password_field(id: &str, label: &str, name: &str, autocomplete: &str) -> Markup {
+pub(crate) fn password_field(id: &str, label: &str, name: &str, autocomplete: &str) -> Markup {
     markup! {
         div.field { label for=(id) { (label) } input.input id=(id) type="password" name=(name) autocomplete=(autocomplete) required; }
     }

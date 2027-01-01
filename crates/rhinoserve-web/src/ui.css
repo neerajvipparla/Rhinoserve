@@ -85,7 +85,7 @@ main{padding:28px 0 64px}
 button:disabled{opacity:.5;cursor:not-allowed}
 
 /* form */
-label{display:block;font-weight:500;margin:0 0 6px}
+label,legend{display:block;font-weight:500;margin:0 0 6px;padding:0} fieldset{border:0;padding:0;min-width:0}
 .field{margin-top:16px} .field:first-child{margin-top:0} .help{color:var(--muted-foreground);font-size:12.5px;margin-top:6px}
 .input,select,textarea{width:100%;height:36px;padding:0 12px;border-radius:calc(var(--radius) - 2px);border:1px solid var(--input);background:transparent;color:var(--foreground);font:inherit;box-shadow:var(--shadow)}
 textarea{height:auto;min-height:96px;padding:8px 12px;font-family:ui-monospace,Menlo,monospace;font-size:13px;resize:vertical}
@@ -130,7 +130,17 @@ svg.chart{width:100%;height:auto;display:block;overflow:visible} svg.chart text{
 pre.log{background:oklch(.145 0 0);color:oklch(.9 0 0);border:1px solid var(--border);border-radius:var(--radius);padding:16px;overflow:auto;max-height:70vh;font:12.5px/1.55 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word}
 .chips{display:flex;gap:6px;flex-wrap:wrap}.chip{border:1px solid var(--border);border-radius:99px;padding:2px 10px;font-size:12.5px;text-decoration:none!important;color:var(--muted-foreground)}.chip:hover{background:var(--accent)} .chip[aria-current=true]{background:var(--primary);color:var(--primary-foreground);border-color:transparent}
 
+/* setup */
+.setup{max-width:720px;margin:0 auto}
+.steps{list-style:none;padding:0;margin:0 0 24px;display:flex;gap:8px}
+.steps li{flex:1;min-width:0;border-top:2px solid var(--border);color:var(--muted-foreground);font-size:13px;font-weight:500} .steps li.done{border-color:var(--primary)}
+.steps a,.steps li:first-child{display:flex;align-items:center;gap:6px;padding-top:10px;text-decoration:none}
+.steps a[aria-current]{color:var(--foreground);font-weight:600} .steps .num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;flex:none;border-radius:50%;border:1px solid var(--border);font-size:11.5px}
+.steps a[aria-current] .num,.steps .done .num{background:var(--primary);color:var(--primary-foreground);border-color:transparent} .steps svg{width:12px;height:12px}
+.card-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:16px} form+.card-actions{padding-top:16px;border-top:1px solid var(--border)}
+.howto{padding-left:20px;margin-bottom:20px;display:grid;gap:6px} pre.log.secret{user-select:all;font-size:14px}
+
 /* login */
 .auth{min-height:calc(100vh - 56px);display:grid;place-items:center;padding:24px} .auth .card{width:100%;max-width:380px}
 
-@media (max-width:720px){.container{padding:0 16px}.nav a span{display:none}.page-head h1{font-size:20px}th,td{padding:10px 12px}.kv{grid-template-columns:1fr}.user .small{display:none}}
+@media (max-width:720px){.container{padding:0 16px}.nav a span{display:none}.page-head h1{font-size:20px}th,td{padding:10px 12px}.kv{grid-template-columns:1fr}.user .small{display:none}.steps span:not(.num):not(.sr){display:none}.steps [aria-current] span:not(.num){display:inline!important}.steps li:has([aria-current]){flex:3}}

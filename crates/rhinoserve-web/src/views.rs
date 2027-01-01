@@ -24,12 +24,12 @@ pub struct PublicAddr {
     pub https: bool,
 }
 
-fn public_url(domain: &str, a: PublicAddr) -> String {
+pub(crate) fn public_url(domain: &str, a: PublicAddr) -> String {
     let (scheme, default) = if a.https { ("https", 443) } else { ("http", 80) };
     if a.port == default { format!("{scheme}://{domain}") } else { format!("{scheme}://{domain}:{}", a.port) }
 }
 
-fn ext_link(href: &str) -> Markup {
+pub(crate) fn ext_link(href: &str) -> Markup {
     html! { a href=(href) target="_blank" rel="noopener" { (href) " " span style="display:inline-block;width:12px;height:12px;vertical-align:-1px" { (icon("external")) } } }
 }
 
@@ -46,7 +46,7 @@ pub fn login(error: Option<&str>, no_users: bool) -> Markup {
                 div.card-content {
                     @if let Some(e) = error { div style="margin-bottom:16px" { (alert("destructive", e)) } }
                     @if no_users {
-                        div style="margin-bottom:16px" { (alert("", "No users yet. On the server run `rhinoserve init --username <name>`.")) }
+                        div style="margin-bottom:16px" { (alert("", "Nobody has an account here yet. If this is your server, run `sudo rhinoserve setup-link` on it and open the link it prints.")) }
                     }
                     form method="post" action="/login" {
                         div.field { label for="u" { "Username" } input.input #u type="text" name="username" autocomplete="username" autofocus required; }
@@ -85,6 +85,8 @@ pub struct Summary {
 }
 
 pub struct DashboardPage<'a> {
+    /// The owner started the web setup and has not finished it.
+    pub setup_open: bool,
     pub user: &'a str,
     pub rows: &'a [ProjectRow],
     pub host: &'a str,
@@ -107,6 +109,14 @@ pub fn dashboard(v: &DashboardPage) -> Markup {
             a.btn href="/projects/new" { (icon("plus")) "New project" }
         }))
         div.stack {
+            @if v.setup_open {
+                (card(Some("Finish setting up"), Some("There are steps left, such as a domain with HTTPS, or saving your recovery key."), html! {
+                    div.row {
+                        a.btn href="/setup" { "Go on with the setup" }
+                        form method="post" action="/setup/finish" { button.btn.ghost type="submit" { "Do not show this again" } }
+                    }
+                }))
+            }
             div.stats {
                 (stat("Requests · 24h", &fmt_count(s.req), Some(&format!("avg {}", fmt_rate(avg_rate))), ""))
                 (stat("Server errors", &fmt_pct_of(s.s5xx, s.req), Some(&format!("{} 5xx responses", fmt_count(s.s5xx))),
@@ -716,7 +726,7 @@ fn previews_section(v: &ProjectPage) -> Markup {
 
 // ---------- deploy and logs ----------
 
-const LOG_JS: &str = r#"
+pub(crate) const LOG_JS: &str = r#"
 (function(){
   var pre=document.getElementById('log'), st=document.getElementById('status');
   var es=new EventSource(pre.dataset.src);
@@ -732,7 +742,7 @@ const LOG_JS: &str = r#"
     else if(['queued','cloning','building','starting'].indexOf(s)>=0)c='badge warning';
     st.innerHTML='<span class="'+c+'"></span>'; st.firstChild.textContent=s;
   });
-  es.addEventListener('done',function(){ es.close(); var c=document.getElementById('cancel'); if(c) c.remove(); });
+  es.addEventListener('done',function(){ es.close(); var c=document.getElementById('cancel'); if(c) c.remove(); if(pre.dataset.reload) location.reload(); });
 })();
 "#;
 

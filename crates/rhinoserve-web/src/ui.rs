@@ -4,6 +4,7 @@
 
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use rhinoserve_core::auth::sha256_hex;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 pub const CSS: &str = include_str!("ui.css");
@@ -13,6 +14,49 @@ pub const CSS: &str = include_str!("ui.css");
 pub fn css_version() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
     V.get_or_init(|| sha256_hex(CSS)[..10].to_string())
+}
+
+/// How the browser that gets this page is connected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Https,
+    /// To its own machine: through an SSH tunnel, or because it runs here.
+    Local,
+    /// Over plain HTTP from elsewhere. Anyone on the way can read and change what is sent. With where
+    /// the dashboard listens, to say how to reach it through SSH.
+    Open(SocketAddr),
+}
+
+tokio::task_local! {
+    /// Set for every request, so that no page that asks for a secret can forget the warning.
+    pub static LINK: Link;
+}
+
+/// The command that carries the dashboard over SSH to the same port on the owner's computer.
+pub fn ssh_tunnel(bind: SocketAddr, server: &str) -> String {
+    let ip = if bind.ip().is_unspecified() { IpAddr::from([127, 0, 0, 1]) } else { bind.ip() };
+    format!("ssh -L {0}:{1} root@{server}", bind.port(), SocketAddr::new(ip, bind.port()))
+}
+
+pub fn link() -> Link {
+    LINK.try_with(|l| *l).unwrap_or(Link::Local)
+}
+
+/// On a page where something secret is typed, if it would travel in the open.
+fn open_link_warning(body: &str) -> Markup {
+    let asks = body.contains("type=\"password\"") || body.contains("data-secret");
+    html! {
+        @if let (true, Link::Open(bind)) = (asks, link()) {
+            div.container style="margin-bottom:16px" { div.alert.destructive role="alert" {
+                (icon("alert"))
+                div.alert-body {
+                    strong { "This connection is not encrypted." }
+                    " Anyone between you and the server can read what you type here, passwords included. Safer: open the dashboard through SSH. On your own computer run "
+                    code { (ssh_tunnel(bind, "<this server>")) } " and open " code { "http://localhost:" (bind.port()) } "."
+                }
+            } }
+        }
+    }
 }
 
 /// Which top-bar link is highlighted.
@@ -99,7 +143,7 @@ pub fn page(title: &str, user: Option<&str>, active: Nav, refresh: bool, body: M
                         }
                     }
                 }
-                main { div.container { (body) } }
+                main { (open_link_warning(&body.0)) div.container { (body) } }
             }
         }
     }

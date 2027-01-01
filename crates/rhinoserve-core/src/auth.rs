@@ -155,6 +155,14 @@ impl PasswordGate {
     }
 }
 
+/// What to tell someone about a user name that will not do.
+pub fn check_username(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("the user name must be 1 to 64 characters long, without spaces");
+    }
+    Ok(())
+}
+
 /// What to tell someone about a new password that will not do.
 pub fn check_new_password(password: &str) -> Result<(), &'static str> {
     match password.chars().count() {
