@@ -229,7 +229,7 @@ fn workers(v: &View) -> Markup {
         }
         @if !strays(v).is_empty() {
             div.card-content { (alert("destructive", &format!(
-                "These workers should have ended and still run: {}. The next deploy tries again to end them, and so does a restart of Rhino Serve",
+                "These workers of an earlier release still run: {}. After a deploy or a stop they get some time to end. If they are here for longer than a minute, the next deploy tries again, and so does a restart of Rhino Serve",
                 strays(v).join(", ")
             ))) }
         }
@@ -347,7 +347,8 @@ fn settings(v: &View) -> Markup {
         (card(Some("Folders to keep"), Some("Folders inside the project that survive every deploy and rollback, such as uploads or a SQLite database."), form("keep", html! {
             div style="overflow-wrap:anywhere" { // long paths
                 @for what in &v.left_behind { (alert("", what)) }
-                @if let (Some(release), true) = (&v.release, v.left_behind.is_empty()) {
+                // Once a folder is kept, what the app stores is in it: `left_behind` has the exceptions.
+                @if let (Some(release), true) = (&v.release, v.left_behind.is_empty() && set.keep.is_empty() && file.keep.is_empty()) {
                     (alert("", &format!("Does the app store files in such a folder already? They are not copied into the kept one. They stay with the current release, in {release}, and are deleted with it once {KEEP_RELEASES} newer ones have gone live. Copy what you need before that")))
                 }
             }
