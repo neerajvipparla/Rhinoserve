@@ -97,6 +97,14 @@ tls dash.localhost /login -o /dev/null -w '%{http_code}' | has 200 && pass "the 
 api "/projects/$ID" | has "https://app.localhost:$S" && pass "project pages now link to the https address" || fail "project page still shows http links"
 audit=$(api "/api/v1/audit?limit=100"); echo "$audit" | json "any(e['action']=='https.enable' and e['detail']=='mode internal' for e in d)" | has True && pass "the audit log recorded it" || fail "no audit entry"
 
+echo "an address for the dashboard"
+name() { curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -d "name=$1" "$BASE/https/dashboard"; }
+[ "$(name panel.localhost)" = 303 ] && res=$(wait_job) && case "$res" in *"https://panel.localhost"*) pass "can be added while HTTPS is on: $res";; *) fail "adding it failed: $res";; esac
+tls panel.localhost /login -o /dev/null -w '%{http_code}' | has 200 && api /https | has 'Remove panel.localhost' && pass "it works and the page shows it" || fail "the new address does not work"
+[ "$(name app.localhost)" = 400 ] && pass "a project's domain is refused" || fail "the dashboard took a project's domain"
+[ "$(name '')" = 303 ] && res=$(wait_job) && case "$res" in *"address was removed"*) pass "it can be removed";; *) fail "removing it failed: $res";; esac
+[ "$(tls panel.localhost /login -o /dev/null -w '%{http_code}')" = 200 ] && fail "the removed address still shows the dashboard" || pass "and then no longer shows the dashboard"
+
 echo "domain check"
 out=$(curl -s -b "$JAR" -d 'domain=app.localhost' "$BASE/https/check")
 echo "$out" | has 'Check: app.localhost' && pass "checking a domain explains what it found" || fail "no check result"

@@ -78,6 +78,7 @@ pub fn router(state: AppState) -> Router {
         .route("/https", get(crate::https_ui::page_get))
         .route("/https/enable", post(crate::https_ui::enable))
         .route("/https/disable", post(crate::https_ui::disable))
+        .route("/https/dashboard", post(crate::https_ui::dashboard))
         .route("/https/check", post(crate::https_ui::check))
         .route("/api/v1/https", get(crate::https_ui::api_status))
         .route("/alerts/settings", post(save_alert_settings))

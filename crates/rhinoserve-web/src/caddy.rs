@@ -52,7 +52,7 @@ impl Default for CaddyOptions {
     fn default() -> Self {
         Self {
             dashboard: "127.0.0.1:8080".into(),
-            upstream: "127.0.0.1:8081".into(),
+            upstream: "127.0.0.1:480".into(),
             email: None,
             internal: false,
             http_port: None,
@@ -109,7 +109,10 @@ pub fn caddyfile(o: &CaddyOptions) -> Result<String, String> {
         None => global.push_str(
             "\t# Caddy's control port is off: any program on this machine could use it to change where\n\
              \t# requests go. After editing this file, restart Caddy (a reload needs the control port).\n\
-             \tadmin off\n",
+             \tadmin off\n\
+             \t# `reverse_proxy` below must be the address of `rhinoserve serve --proxy-bind`. Use a port below\n\
+             \t# 1024: any program here can take a higher one while Rhino Serve restarts, and would then\n\
+             \t# get every visitor's requests.\n",
         ),
     }
     if let Some(p) = o.http_port {
@@ -190,7 +193,7 @@ mod tests {
     fn the_caddyfile_has_on_demand_tls_a_permission_check_and_an_upstream() {
         let text = caddyfile(&CaddyOptions::default()).unwrap();
         assert!(text.contains("ask http://127.0.0.1:8080/api/v1/caddy/ask"), "{text}");
-        assert!(text.contains("reverse_proxy 127.0.0.1:8081"));
+        assert!(text.contains("reverse_proxy 127.0.0.1:480"));
         assert!(text.contains("https:// {") && text.contains("on_demand") && text.contains("grace_period 10s"));
         assert!(text.contains("redir https://{host}{uri} permanent"), "{text}");
         assert!(!text.contains("email") && !text.contains("local_certs") && !text.contains("http_port"));
@@ -200,6 +203,7 @@ mod tests {
     fn caddys_control_port_is_never_open_to_other_programs() {
         let by_hand = caddyfile(&CaddyOptions::default()).unwrap();
         assert!(by_hand.contains("\tadmin off\n") && by_hand.contains("restart Caddy"), "{by_hand}");
+        assert!(by_hand.contains("Use a port below") && CaddyOptions::default().upstream.ends_with(&format!(":{}", crate::https::internal_port(false))), "{by_hand}");
         let managed = caddyfile(&CaddyOptions { admin_socket: Some("/run/x/admin.sock".into()), ..Default::default() }).unwrap();
         assert!(managed.contains("\tadmin unix//run/x/admin.sock\n") && !managed.contains("admin off"), "{managed}");
         assert!(caddyfile(&CaddyOptions { admin_socket: Some("/run/x }".into()), ..Default::default() }).is_err());
@@ -246,7 +250,7 @@ mod tests {
             assert!(text.contains(expected), "missing {expected}:\n{text}");
         }
         assert!(!text.contains("redir "), "no HTTP->HTTPS redirect at the origin behind Cloudflare:\n{text}");
-        assert_eq!(text.matches("reverse_proxy 127.0.0.1:8081").count(), 2, "both the https and http sites forward");
+        assert_eq!(text.matches("reverse_proxy 127.0.0.1:480").count(), 2, "both the https and http sites forward");
         // Not behind Cloudflare: nothing of that.
         let plain = caddyfile(&CaddyOptions::default()).unwrap();
         assert!(!plain.contains("trusted_proxies") && !plain.contains("header_up") && plain.contains("redir "));

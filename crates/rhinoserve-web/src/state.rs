@@ -66,8 +66,8 @@ impl AppState {
     pub fn new(db: Db, paths: Paths, runner: Arc<dyn Runner>, proxy: Arc<Proxy>, opts: Opts) -> Self {
         let host = crate::https::Host::for_mode(opts.dev_mode, paths.root());
         // The loopback port rhinoserve's proxy uses while Caddy is in front. Overridable for tests and
-        // for the rare machine where 8081 is taken.
-        let internal = std::env::var("RHINOSERVE_HTTPS_INTERNAL_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::https::INTERNAL_PROXY_PORT);
+        // for the rare machine where it is taken; keep it below 1024 there (see `internal_port`).
+        let internal = std::env::var("RHINOSERVE_HTTPS_INTERNAL_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| crate::https::internal_port(opts.dev_mode));
         Self::new_with_host(db, paths, runner, proxy, opts, host, internal)
     }
 
