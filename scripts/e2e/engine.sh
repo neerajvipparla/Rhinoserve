@@ -350,9 +350,10 @@ SH
 D=$(deploy "$W"); goes_live "$D"
 check "a build cannot have logind keep its user's processes running" stays_in
 tell "$D"
-# Besides logging and DNS: uuidd only hands out numbers. Names with an @ are not files and cannot be
+# Besides logging and DNS: uuidd only hands out numbers, and acpid (on some machines) only reports
+# power events. Names with an @ are not files and cannot be
 # hidden; iSCSI and multipath take orders from root only.
-HARMLESS='^reachable: (/run/systemd/(journal|resolve)/.*|/run/uuidd/request|@/org/kernel/linux/storage/multipathd|@ISCSIADM_ABSTRACT_NAMESPACE)$'
+HARMLESS='^reachable: (/run/systemd/(journal|resolve)/.*|/run/uuidd/request|/run/acpid\.socket|@/org/kernel/linux/storage/multipathd|@ISCSIADM_ABSTRACT_NAMESPACE)$'
 REACHABLE=$(build_log "$W" "$D" | grep '^reachable: ' | grep -v -E "$HARMLESS" || true)
 check "it cannot connect to anything that does things for it ($REACHABLE)" [ -z "$REACHABLE" ]
 check "a build can look up names" has '.' <<<"$(build_log "$W" "$D" | grep '^dns: ' | cut -d' ' -f3-)"
