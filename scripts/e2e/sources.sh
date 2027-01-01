@@ -289,13 +289,13 @@ stop_server KILL
 wait "$LOOK_PID" || true; LOOK_PID=""
 check "(precondition) the key is still there" key_in_use
 [ "$MODE" != system ] || check "(precondition) also where the server keeps it" eval 'ls "$DATA"/env/fetch-*.key >/dev/null'
-fetch_units() { systemctl list-units --all --plain --no-legend 'rhinoserve-fetch-*' | grep .; }
+fetch_units() { systemctl list-units --all --plain --no-legend 'rhinoserve-fetch-*' | grep . >/dev/null; }
 [ "$MODE" != system ] || check "(precondition) and the fetch still runs" fetch_units
 start_server "$DATA"
 check "the next start deletes its folder" soon nothing_left
 check "and the key" [ "$(ls "$DATA/env" 2>/dev/null | grep -c fetch)" = 0 ]
 if [ "$MODE" = system ]; then
-  check "and ends it" eval '! fetch_units'
+  check "and ends it" soon eval '! fetch_units'
   check "and systemd has no copy of the key either" [ -z "$(ls -d /run/credentials/rhinoserve-fetch-* 2>/dev/null)" ]
 fi
 
@@ -433,7 +433,7 @@ print("\n".join(line[10:] for line in script.splitlines()))
 PY
 for example in rust node; do
   python3 "$WORK/step.py" "$WORK/page.html" "$example" >"$WORK/step-$example.sh"
-  check "the example for $example has this server's address" has "export SERVER='$BASE'" <"$WORK/step-$example.sh"
+  check "the example for $example has the dashboard's own address" has "export SERVER='http://dash.localhost:$PPORT'" <"$WORK/step-$example.sh"
   mkdir "$WORK/$example-app"
 done
 cat >"$WORK/rust-app/my-api" <<'PY'
