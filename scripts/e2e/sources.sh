@@ -184,7 +184,9 @@ def search():
         for part in ("environ", "cmdline"): read(f"/proc/{pid}/{part}")
         try:
             for fd in os.listdir(f"/proc/{pid}/fd"):
-                if os.path.isfile(f"/proc/{pid}/fd/{fd}"): read(f"/proc/{pid}/fd/{fd}")
+                # Not the kernel's own: /proc/kmsg, which a system log keeps open, never ends.
+                path = f"/proc/{pid}/fd/{fd}"
+                if os.path.isfile(path) and not os.readlink(path).startswith(("/proc/", "/sys/")): read(path)
             for folder, _, files in os.walk(f"/proc/{pid}/root/run/credentials"):
                 for name in files: read(os.path.join(folder, name))
         except OSError: pass
